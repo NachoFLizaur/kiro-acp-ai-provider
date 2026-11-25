@@ -513,6 +513,12 @@ function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
   return indexes.length > 0 ? indexes : lastUserIndex === undefined ? [] : [lastUserIndex]
 }
 
+function hasReplayableHistory(prompt: LanguageModelV3Prompt): boolean {
+  const queryIndexes = new Set(userQueryIndexes(prompt))
+  return prompt.some((message, index) =>
+    message.role !== "system" && !queryIndexes.has(index) && !isToolMediaMessage(prompt, index))
+}
+
 // kiro-cli keeps assistant/tool history; only fresh user messages belong in the query.
 function extractPrompt(prompt: LanguageModelV3Prompt): {
   systemPrompt: string | undefined
@@ -565,30 +571,10 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
 function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
-  let lastUserIndex = -1
-  for (let i = 0; i < prompt.length; i++) {
-    if (prompt[i].role === "user") lastUserIndex = i
-  }
+  const queryIndexes = new Set(userQueryIndexes(prompt))
+  const queryMessages: string[] = []
 
-  const renderUser = (message: Extract<LanguageModelV3Message, { role: "user" }>): string => {
-    const parts: string[] = []
-    for (const part of message.content) {
-      if (part.type === "text") {
-        parts.push(part.text)
-        continue
-      }
-      if (part.type === "file" && isImageMediaType(part.mediaType)) {
-        parts.push(`[Image: ${normalizeMediaType(part.mediaType)}]`)
-      } else if (part.type === "file") {
-        parts.push(`[File: ${part.mediaType}]`)
-      }
-    }
-    return parts.join("\n")
-  }
-
-  for (let i = 0; i < prompt.length; i++) {
-    const message = prompt[i]
-
+  for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
       systemParts.push(message.content)
       continue
@@ -596,13 +582,27 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
 
     // User messages are history like any other and stay where they stand:
     // deferring each one to the next flushed the task below the replies it
-    // produced. Only the LAST user message is the query, appended at the end.
+    // produced. Only the trailing user messages are the query, appended at the end.
     if (message.role === "user") {
-      const text = renderUser(message)
-      if (i === lastUserIndex) {
-        continue
+      const toolMedia = isToolMediaMessage(prompt, index)
+      const parts: string[] = []
+      const renderUser = (message: Extract<LanguageModelV3Message, { role: "user" }>): string => {
+        for (const part of message.content) {
+          if (part.type === "text") {
+            parts.push(toolMedia ? TOOL_MEDIA_QUERY_TEXT : part.text)
+            continue
+          }
+          if (part.type === "file" && isImageMediaType(part.mediaType)) {
+            parts.push(`[Image: ${normalizeMediaType(part.mediaType)}]`)
+          } else if (part.type === "file") {
+            parts.push(`[File: ${part.mediaType}]`)
+          }
+        }
+        return parts.join("\n")
       }
-      if (text) historyParts.push(`User: ${text}`)
+      const text = renderUser(message)
+      if (queryIndexes.has(index)) queryMessages.push(parts.join("\n"))
+      else if (text) historyParts.push(`User: ${text}`)
       continue
     }
 
@@ -681,15 +681,9 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
     sections.push(`<context>\n${historyParts.join("\n\n")}\n</context>`)
   }
 
-  const lastUserMessage =
-    lastUserIndex >= 0 && prompt[lastUserIndex].role === "user"
-      ? renderUser(prompt[lastUserIndex] as Extract<LanguageModelV3Message, { role: "user" }>)
-      : ""
-
-  sections.push(`Resume and act on the following message.\n\n${lastUserMessage}`)
+  sections.push(`Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`)
 
   return sections.join("\n\n")
-
 }
 
 // Image-only results can fall back to JSON containing base64 image data.
@@ -2207,12 +2201,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // A freshly created kiro session has no history of its own, and a reset
     // one is about to lose it: both must carry the full conversation. A
     // loaded session keeps its history in kiro-cli, so only the incremental
-    // parts go over the wire there. Anything preceding the last user message
-    // counts as history — including an earlier user message with no assistant
-    // reply yet, which extractPrompt used to drop entirely (issue #7).
-    const lastUserIndex = options.prompt.reduce((last, m, i) => (m.role === "user" ? i : last), -1)
-    const hasPriorContent = options.prompt.some((m, i) => m.role !== "system" && i < lastUserIndex)
-    const hasHistory = (reset || created) && hasPriorContent
+    // parts go over the wire there. Everything except system messages and the
+    // query counts as history, including the assistant and tool messages of a
+    // turn that a fresh session joins midway.
+    const hasHistory = (reset || created) && hasReplayableHistory(options.prompt)
 
     if (hasHistory) {
       const compositeText = formatConversationReplay(options.prompt)

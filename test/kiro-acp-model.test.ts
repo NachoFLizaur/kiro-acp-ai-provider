@@ -198,11 +198,13 @@ describe("trailing user messages (#7)", () => {
         return { stopReason: "end_turn" }
       }),
     })
-    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, stall: { afterMs: 0 } })
+    // A loaded session keeps its kiro-cli history, so only the query is sent;
+    // a created one would get the full replay.
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, sessionId: "sess-1", stall: { afterMs: 0 } })
     const send = async (prompt: LanguageModelV3Prompt, reset = false) => {
-      await collectStream((await model.doStream(makeCallOptions(prompt,
-        reset ? { headers: { "x-session-reset": "true" } } : {},
-      ))).stream)
+      await collectStream((await model.doStream(makeCallOptions(prompt, {
+        headers: { "x-session-affinity": "trailing-users", ...(reset ? { "x-session-reset": "true" } : {}) },
+      }))).stream)
     }
     return { client, model, calls, send }
   }
@@ -323,8 +325,8 @@ describe("trailing user messages (#7)", () => {
         image ? imageUser("hello", "imgdata", "image/png") : user("hello", "second part"),
       ], true)
       expect(calls[0].prompt).toEqual([{
-        type: "text", text: `${systemBlock}\n\n<context>\nAssistant: first answer\n\nUser: first question\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
-      }])
+        type: "text", text: `${systemBlock}\n\n<context>\nUser: first question\n\nAssistant: first answer\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
+      }, ...(image ? [{ type: "image", data: "imgdata", mimeType: "image/png" }] : [])])
     })
 
     test(`user-only reset of a single message sends ${image ? "a text block and a native image block" : "one text block joining all text parts"}`, async () => {
@@ -363,7 +365,7 @@ describe("trailing user messages (#7)", () => {
       ], true)
       expect(calls[0].prompt).toEqual([{
         type: "text", text: `<context>\nUser: previous reminder\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
-      }])
+      }, ...(image ? [{ type: "image", data: "imgdata", mimeType: "image/png" }] : [])])
     })
   }
 
@@ -374,7 +376,7 @@ describe("trailing user messages (#7)", () => {
       user("reminder", "reminder part two"), { role: "system", content: "A" }, user("request"),
     ], true)
     expect(calls[0].prompt).toEqual([{
-      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n\nAssistant: older answer\n\nUser: older continuation\n</context>\n\nResume and act on the following message.\n\nreminder\nreminder part two${separator}request`,
+      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n\nUser: older continuation\n\nAssistant: older answer\n</context>\n\nResume and act on the following message.\n\nreminder\nreminder part two${separator}request`,
     }])
   })
 
@@ -389,8 +391,9 @@ describe("trailing user messages (#7)", () => {
       ] },
     ], true)
     expect(calls[0].prompt).toEqual([{
-      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n</context>\n\nResume and act on the following message.\n\nfirst\n[Image: image/png]${separator}[Image: image/jpeg]\nsecond\n[Image: image/gif]`,
-    }])
+      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n\nTool output:\ntext-result\n</context>\n\nResume and act on the following message.\n\nfirst\n[Image: image/png]${separator}[Image: image/jpeg]\nsecond\n[Image: image/gif]`,
+    }, { type: "image", data: "png-data", mimeType: "image/png" }, { type: "image", data: "jpeg-data", mimeType: "image/jpeg" },
+    { type: "image", data: "gif-data", mimeType: "image/gif" }])
   })
 
   for (const image of [false, true]) {
@@ -415,8 +418,8 @@ describe("trailing user messages (#7)", () => {
       fileUser("image/png"), user(), user("request"), user(""),
     ], true)
     expect(calls[0].prompt).toEqual([{
-      type: "text", text: `<context>\nAssistant: older answer\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\nreminder${separator}[Image: image/png]${separator}request`,
-    }])
+      type: "text", text: `<context>\nUser: older task\n\nAssistant: older answer\n</context>\n\nResume and act on the following message.\n\nreminder${separator}[Image: image/png]${separator}request`,
+    }, { type: "image", data: "file-data", mimeType: "image/png" }])
   })
 
   test("single-empty and all-empty replay queries send an empty query after the history", async () => {
@@ -425,7 +428,7 @@ describe("trailing user messages (#7)", () => {
       await send([user("older task"), assistant("older answer"), ...query], true)
     }
     expect(calls.map((opts) => opts.prompt)).toEqual(Array.from({ length: 2 }, () => [{
-      type: "text", text: "<context>\nAssistant: older answer\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\n",
+      type: "text", text: "<context>\nUser: older task\n\nAssistant: older answer\n</context>\n\nResume and act on the following message.\n\n",
     }]))
   })
 
