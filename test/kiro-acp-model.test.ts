@@ -1,7 +1,7 @@
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test"
 import { KiroACPLanguageModel, type KiroACPModelConfig } from "../src/kiro-acp-model"
 import { resetAuthCache } from "../src/kiro-auth"
-import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, isKiroNotLoggedInError } from "../src/acp-client"
+import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, isKiroNotLoggedInError } from "../src/acp-client"
 import type { ACPClient, ACPSession, SessionUpdate, PromptOptions } from "../src/acp-client"
 import { InstructionDeliveryLedger, INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT, type InstructionDeliveryToken } from "../src/delivery-ledger"
 import type { IPCServer, PendingToolCall, ToolResultRequest } from "../src/ipc-server"
@@ -1709,6 +1709,8 @@ describe("KiroACPLanguageModel", () => {
     test("AC2/AC5: isolated child consults its clone's empty ledger, not the parent's", async () => {
       const main = deliveryFixture()
       const isolated = deliveryFixture()
+      main.client.getAgentName = mock(() => "agent")
+      isolated.client.getAgentName = mock(() => "agent")
       await finish(main.model)
       main.client.clone = mock(() => isolated.client)
       const options = deliveryOptions()
@@ -2824,6 +2826,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -2908,6 +2911,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -2987,6 +2991,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -3035,6 +3040,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -3081,6 +3087,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFiles: string[] = []
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock((id: string) => {
           const path = join(toolsDir, `tools-${id}.json`)
           toolsFiles.push(path)
@@ -3141,6 +3148,7 @@ describe("KiroACPLanguageModel", () => {
 
       let fileCount = 0
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         isRunning: mock(() => true),
         createSessionToolsFilePath: mock((id: string) => join(toolsDir, `tools-${id}.json`)),
         getCwd: mock(() => "/tmp/project"),
@@ -3211,6 +3219,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         isRunning: mock(() => false),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
@@ -5065,6 +5074,7 @@ describe("KiroACPLanguageModel", () => {
       const { client, startCalls, resolveStart, getStartedToolless, getStopCalls } =
         createDeferredStartClient()
 
+      client.getAgentName = mock(() => "agent")
       const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
 
       const tool: LanguageModelV3FunctionTool = {
@@ -5177,6 +5187,7 @@ describe("KiroACPLanguageModel", () => {
       })
 
       const mainClient = createMockClient({
+        getAgentName: mock(() => "agent"),
         prompt: mainPrompt,
         createSessionToolsFilePath: mock((id: string) => join(createTempToolsDir(), `tools-${id}.json`)),
       } as unknown as Partial<ACPClient>)
@@ -5227,6 +5238,145 @@ describe("KiroACPLanguageModel", () => {
       expect(mainPrompt.mock.calls.length).toBe(1)
       expect(ephemeralPrompt.mock.calls.length).toBe(1) // unchanged
     })
+  })
+})
+
+
+describe("host tools require an agent (opencode-kiro#8)", () => {
+  const tool: LanguageModelV3FunctionTool = {
+    type: "function", name: "bash", inputSchema: { type: "object" },
+  }
+  const providerTool: NonNullable<LanguageModelV3CallOptions["tools"]>[number] = {
+    type: "provider", id: "openai.code_interpreter", name: "code_interpreter", args: {},
+  }
+  const prompt: LanguageModelV3Prompt = [
+    { role: "user", content: [{ type: "text", text: "hello" }] },
+  ]
+
+  function rejectionFixture(ephemeralRouting = false) {
+    const client = createMockClient({ clone: mock(() => createMockClient()) })
+    const getEphemeralClient = mock(() => createMockClient())
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", {
+      client,
+      ...(ephemeralRouting ? { getEphemeralClient } : {}),
+    })
+    const ensureClient = spyOn(model as any, "ensureClient")
+    const writeToolsFile = spyOn(model as any, "writeToolsToFile")
+    const expectNoWork = () => {
+      for (const fn of [
+        ensureClient, writeToolsFile, getEphemeralClient,
+        client.withEnsureClientLock, client.start, client.stop, client.clone,
+        client.createSession, client.createSessionWithToolsPath, client.loadSession,
+        client.createSessionToolsFilePath, client.prompt,
+      ]) {
+        expect(fn).toHaveBeenCalledTimes(0)
+      }
+    }
+    return { model, expectNoWork }
+  }
+
+  async function expectAgentError(promise: Promise<unknown>, hostToolCount = 1) {
+    const error = await promise.catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(KiroACPError)
+    if (!(error instanceof KiroACPError)) throw error
+    expect(error.code).toBe(-1)
+    expect(error.data).toEqual({ reason: KIRO_TOOLS_REQUIRE_AGENT_REASON })
+    expect(error.message).toContain(`${hostToolCount} host tool`)
+    expect(error.message).toContain("no `agent` is configured")
+    expect(error.message).toContain("Kiro would run its own built-in tools instead of the host's")
+    expect(error.message).toContain("Set `agent` in createKiroAcp settings (provider options)")
+    expect(error.message).toContain("Toolless calls without an agent are supported")
+  }
+
+  test("rejects main function tools without an agent before any process/session work, with reason and remedy", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doStream(makeCallOptions(prompt, {
+      tools: [tool, providerTool, { ...tool, name: "read" }],
+    })), 2)
+    expectNoWork()
+  })
+
+  test("rejects doGenerate function tools without an agent before any process/session work", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doGenerate(makeCallOptions(prompt, { tools: [tool] })))
+    expectNoWork()
+  })
+
+  test("rejects a child without an agent before cloning an isolated client", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doStream(makeCallOptions(prompt, {
+      tools: [tool],
+      headers: { "x-parent-session-id": "parent", "x-session-affinity": "child" },
+    })))
+    expectNoWork()
+  })
+
+  test("rejects a child without affinity or an agent before any process/session work", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doStream(makeCallOptions(prompt, {
+      tools: [tool], headers: { "x-parent-session-id": "parent" },
+    })))
+    expectNoWork()
+  })
+
+  test("rejects function tools without an agent even when ephemeral routing is available", async () => {
+    const { model, expectNoWork } = rejectionFixture(true)
+    await expectAgentError(model.doStream(makeCallOptions(prompt, { tools: [tool] })))
+    expectNoWork()
+  })
+
+  test("toolless calls without an agent still complete on the ephemeral client", async () => {
+    const mainClient = createMockClient()
+    const ephemeralClient = createMockClient()
+    const getEphemeralClient = mock(() => ephemeralClient)
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", {
+      client: mainClient, getEphemeralClient,
+    })
+    for (const tools of [undefined, []]) {
+      const parts = await collectStream((await model.doStream(makeCallOptions(prompt, { tools }))).stream)
+      expect(parts.some((part) => part.type === "finish")).toBe(true)
+      expect(parts.some((part) => part.type === "error")).toBe(false)
+    }
+    expect(getEphemeralClient).toHaveBeenCalledTimes(1)
+    expect(ephemeralClient.prompt).toHaveBeenCalledTimes(2)
+    expect(mainClient.start).toHaveBeenCalledTimes(0)
+    expect(mainClient.prompt).toHaveBeenCalledTimes(0)
+  })
+
+  test("provider-type-only tools without an agent still complete without changing routing", async () => {
+    const toolsDir = createTempToolsDir()
+    const client = createMockClient({
+      createSessionToolsFilePath: mock((id: string) => join(toolsDir, `tools-${id}.json`)),
+    })
+    const getEphemeralClient = mock(() => createMockClient())
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, getEphemeralClient })
+    const parts = await collectStream((await model.doStream(makeCallOptions(prompt, {
+      tools: [providerTool],
+    }))).stream)
+    expect(parts.some((part) => part.type === "finish")).toBe(true)
+    expect(parts.some((part) => part.type === "error")).toBe(false)
+    expect(client.prompt).toHaveBeenCalledTimes(1)
+    expect(client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
+    expect(getEphemeralClient).toHaveBeenCalledTimes(0)
+  })
+
+  test("function tools with an agent still reach the host tools file and prompt", async () => {
+    const toolsDir = createTempToolsDir()
+    const toolsFile = join(toolsDir, "tools.json")
+    const client = createMockClient({
+      getAgentName: mock(() => "agent"),
+      createSessionToolsFilePath: mock(() => toolsFile),
+    })
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
+    const parts = await collectStream((await model.doStream(makeCallOptions(prompt, {
+      tools: [tool],
+    }))).stream)
+    expect(parts.some((part) => part.type === "finish")).toBe(true)
+    expect(parts.some((part) => part.type === "error")).toBe(false)
+    expect(client.start).toHaveBeenCalledTimes(1)
+    expect(client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
+    expect(client.prompt).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(readFileSync(toolsFile, "utf-8")).tools.map((tool: { name: string }) => tool.name)).toEqual(["bash"])
   })
 })
 

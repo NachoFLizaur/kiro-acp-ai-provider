@@ -14,7 +14,7 @@ import type {
 } from "@ai-sdk/provider"
 import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
 import { randomBytes } from "node:crypto"
-import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
+import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
@@ -1273,6 +1273,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const isChild = typeof options.headers?.["x-parent-session-id"] === "string"
     const hasTools = (options.tools ?? []).length > 0
+
+    // Without an agent bridge, kiro-cli would run built-ins instead of the host's tools.
+    if ((options.tools ?? []).some((t) => t.type === "function") && !this.client.getAgentName()) {
+      const hostToolCount = (options.tools ?? []).filter((t) => t.type === "function").length
+      throw new KiroACPError(
+        `Supplied ${hostToolCount} host tool${hostToolCount === 1 ? "" : "s"}, but no \`agent\` is configured. Kiro would run its own built-in tools instead of the host's. Set \`agent\` in createKiroAcp settings (provider options) to use host tools. Toolless calls without an agent are supported.`,
+        -1,
+        { reason: KIRO_TOOLS_REQUIRE_AGENT_REASON },
+      )
+    }
 
     // Toolless calls (e.g. title generation) → route to an isolated
     // ephemeral kiro-cli process so they can't be killed by a tooled call's

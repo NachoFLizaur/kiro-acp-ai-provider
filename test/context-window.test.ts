@@ -47,7 +47,7 @@ function patchClientForStream(client: ACPClient, modelId: string): void {
   })) as ACPClient["start"]
   client.createSessionWithToolsPath = (async () => ({
     sessionId: `sess-${randomBytes(4).toString("hex")}`,
-    modes: { currentModeId: "agent", availableModes: [] },
+    modes: { currentModeId: client.getAgentName()!, availableModes: [] },
     models: { currentModelId: modelId, availableModels: [] },
   })) as ACPClient["createSessionWithToolsPath"]
   client.waitForSessionTools = (async () => true) as ACPClient["waitForSessionTools"]
@@ -68,7 +68,7 @@ async function observedWindowTokens(
   modelId: string,
   overrides?: KiroACPModelOverrides,
 ): Promise<number | undefined> {
-  const provider = createKiroAcp({ cwd: tmpdir(), ...settings })
+  const provider = createKiroAcp({ cwd: tmpdir(), agent: "agent", ...settings })
   patchClientForStream(provider.getClient(), modelId)
 
   const model = provider.languageModel(modelId, overrides)

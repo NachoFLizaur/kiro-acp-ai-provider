@@ -4,6 +4,7 @@ export {
   KiroACPError,
   KiroACPConnectionError,
   KIRO_NOT_LOGGED_IN_REASON,
+  KIRO_TOOLS_REQUIRE_AGENT_REASON,
   isKiroNotLoggedInError,
   type ACPClientOptions,
   type ACPSession,

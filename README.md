@@ -58,7 +58,7 @@ The provider translates AI SDK calls into ACP messages sent to a `kiro-cli` subp
 const kiro = createKiroAcp({
   cwd: "/path/to/project",        // Working directory (default: process.cwd())
   model: "claude-sonnet-4.6",     // Default model ID
-  agent: "my-agent",              // Custom agent name (--agent flag)
+  agent: "my-agent",              // Custom agent name (--agent flag); required for host tools
   trustAllTools: true,            // Auto-approve all tool calls
   agentPrompt: "You are a ...",   // Custom system prompt
   contextWindow: 200_000,         // Max context window in tokens (default: 1_000_000)
@@ -224,6 +224,8 @@ failures remain fail-soft and do not change the turn result.
 
 Tools work through the standard AI SDK contract. The provider includes an MCP bridge that reads tool definitions from a JSON file and relays calls to your application via IPC. Pass custom tools through the AI SDK as usual; the provider handles the MCP bridge plumbing.
 
+Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
+
 ## Image Support
 
 The provider supports images in two paths:
@@ -256,6 +258,8 @@ This is necessary because kiro-cli's MCP tool result path doesn't reliably handl
 - **Tool-returned images**: Uses a follow-up prompt approach which adds ~1-2s latency and an extra synthetic message in kiro-cli's session history
 
 ## Errors
+
+Host function tools without an `agent` raise a `KiroACPError` with `data.reason === KIRO_TOOLS_REQUIRE_AGENT_REASON` (`"tools-require-agent"`, exported from `kiro-acp-ai-provider`); set `agent` in `createKiroAcp` before retrying.
 
 When kiro-cli returns a JSON-RPC `-32603` internal error and `kiro-cli whoami` reports you are logged out, the provider raises an actionable error asking you to re-authenticate with `kiro-cli login` (run `kiro-cli doctor` to help diagnose). Recent kiro-cli stderr is appended to the message to aid diagnosis.
 

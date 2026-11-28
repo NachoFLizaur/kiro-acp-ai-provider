@@ -235,6 +235,9 @@ export class KiroACPConnectionError extends Error {
  */
 export const KIRO_NOT_LOGGED_IN_REASON = "not-logged-in" as const
 
+/** Error reason for host tools supplied without a configured agent. */
+export const KIRO_TOOLS_REQUIRE_AGENT_REASON = "tools-require-agent" as const
+
 /**
  * Message written on the initialize / session-new timeout path when whoami
  * reports logged out (kiro-cli hangs silently when not authenticated).
