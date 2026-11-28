@@ -13,6 +13,7 @@ export {
   type Mode,
   type Model,
   type SessionUpdate,
+  type PermissionOption,
   type PermissionRequest,
   type PermissionDecision,
   type InitializeResult,

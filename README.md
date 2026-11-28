@@ -77,11 +77,15 @@ const kiro = createKiroAcp({
   sessionId: "previous-id",       // Resume an existing session
   env: { MY_VAR: "value" },       // Extra env vars for kiro-cli
   clientInfo: { name: "my-app", version: "1.0.0" },
-  onPermission: (request) => ({   // Custom permission handler
-    outcome: { outcome: "selected", optionId: "allow_once" },
-  }),
+  onPermission: ({ options }) => {
+    const allow = options.find(o => o.kind === "allow_once")
+    const optionId = allow?.optionId ?? allow?.id
+    return { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } }
+  },
 })
 ```
+
+Without `onPermission`, permission requests are answered with `reject_once` when an `agent` is set and `allow_once` otherwise (cancelled if that option isn't offered); `trustAllTools` does not change this.
 
 ## Session Management
 
