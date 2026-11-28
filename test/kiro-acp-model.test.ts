@@ -4896,19 +4896,23 @@ describe("KiroACPLanguageModel", () => {
       expectNormalFinish(parts)
     })
 
-    test("skips the wait without an agent but still creates the tooled session and prompts", async () => {
+    test("rejects host tools without an agent before any session or tools wait", async () => {
       const { client, model, options, toolsFilePath } = fixture({ getAgentName: mock(() => undefined) })
 
-      const parts = await collectStream((await model.doStream(options)).stream)
+      const error = await model.doStream(options).catch((error: unknown) => error)
+      expect(error).toBeInstanceOf(KiroACPError)
+      if (!(error instanceof KiroACPError)) throw error
+      expect(error.code).toBe(-1)
+      expect(error.data).toEqual({ reason: KIRO_TOOLS_REQUIRE_AGENT_REASON })
+      expect(error.message).toContain("Set `agent` in createKiroAcp settings")
 
-      expect(client.start).toHaveBeenCalledWith(toolsFilePath)
-      expect(client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
-      expect(client.createSessionWithToolsPath).toHaveBeenCalledWith(toolsFilePath)
-      expect(JSON.parse(readFileSync(toolsFilePath, "utf-8")).tools.map((tool: { name: string }) => tool.name))
-        .toEqual(["zebra", "alpha"])
+      expect(client.start).not.toHaveBeenCalled()
+      expect(client.createSession).not.toHaveBeenCalled()
+      expect(client.createSessionWithToolsPath).not.toHaveBeenCalled()
+      expect(client.createSessionToolsFilePath).not.toHaveBeenCalled()
+      expect(existsSync(toolsFilePath)).toBe(false)
       expect(client.waitForSessionTools).not.toHaveBeenCalled()
-      expect(client.prompt).toHaveBeenCalledTimes(1)
-      expectNormalFinish(parts)
+      expect(client.prompt).not.toHaveBeenCalled()
     })
 
     for (const source of ["configured", "persisted"] as const) {
