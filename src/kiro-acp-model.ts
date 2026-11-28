@@ -474,26 +474,43 @@ function debugLogEffortFailure(
   }
 }
 
-/**
- * Extract system prompt and latest user message from a LanguageModelV3Prompt.
- *
- * Assistant and tool messages are skipped — kiro-cli's ACP session maintains
- * its own conversation history. Including them would duplicate every turn.
- */
+const USER_MESSAGE_SEPARATOR = "\n\n---\n\n"
+
+function joinUserMessageText(messages: string[]): string {
+  const nonEmpty = messages.length > 1 ? messages.filter((text) => text.length > 0) : messages
+  return nonEmpty.join(USER_MESSAGE_SEPARATOR)
+}
+
+function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
+  let indexes: number[] = []
+  let lastUserIndex: number | undefined
+  for (const [index, message] of prompt.entries()) {
+    if (message.role === "assistant" || message.role === "tool") indexes = []
+    else if (message.role === "user") {
+      indexes.push(index)
+      lastUserIndex = index
+    }
+  }
+  return indexes.length > 0 ? indexes : lastUserIndex === undefined ? [] : [lastUserIndex]
+}
+
+// kiro-cli keeps assistant/tool history; only fresh user messages belong in the query.
 function extractPrompt(prompt: LanguageModelV3Prompt): {
   systemPrompt: string | undefined
   userParts: ContentBlock[]
+  userText: string
 } {
   const systemParts: string[] = []
-  let lastUserParts: ContentBlock[] = []
+  const userGroups: ContentBlock[][] = []
+  const queryIndexes = new Set(userQueryIndexes(prompt))
 
-  for (const message of prompt) {
+  for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
       systemParts.push(message.content)
       continue
     }
 
-    if (message.role === "user") {
+    if (message.role === "user" && queryIndexes.has(index)) {
       const parts: ContentBlock[] = []
       for (const part of message.content) {
         if (part.type === "text") {
@@ -508,32 +525,31 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
           })
         }
       }
-      lastUserParts = parts
+      userGroups.push(parts)
     }
   }
 
   const systemPrompt = systemParts.length > 0 ? systemParts.join("\n\n") : undefined
+  const blockGroups = userGroups.length > 1 ? userGroups.filter((parts) => parts.length > 0) : userGroups
 
   return {
     systemPrompt,
-    userParts: lastUserParts,
+    userParts: blockGroups.flatMap((parts, index) => index === 0
+      ? parts : [{ type: "text" as const, text: "---" }, ...parts]),
+    userText: joinUserMessageText(userGroups.map((parts) => parts
+      .filter((p) => p.type === "text").map((p) => p.text ?? "").join("\n"))),
   }
 }
 
-/**
- * Format a full conversation prompt as a single message for session replay.
- *
- * Used when resetting a session (revert/fork): the AI SDK prompt contains
- * the full conversation history, but kiro-cli has no session state. We format
- * everything as a single user message with the history as context and the
- * last user message as the actual query.
- */
+// Session resets lose kiro-cli history, so replay it as context for the fresh user query.
 function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
   let lastUserMessage = ""
+  const queryIndexes = new Set(userQueryIndexes(prompt))
+  const queryMessages: string[] = []
 
-  for (const message of prompt) {
+  for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
       systemParts.push(message.content)
       continue
@@ -544,6 +560,7 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
       if (lastUserMessage) {
         historyParts.push(`User: ${lastUserMessage}`)
       }
+      lastUserMessage = ""
       const parts: string[] = []
       for (const part of message.content) {
         if (part.type === "text") {
@@ -556,7 +573,8 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
           parts.push(`[File: ${part.mediaType}]`)
         }
       }
-      lastUserMessage = parts.join("\n")
+      if (queryIndexes.has(index)) queryMessages.push(parts.join("\n"))
+      else lastUserMessage = parts.join("\n")
       continue
     }
 
@@ -593,9 +611,41 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
     sections.push(`<context>\n${historyParts.join("\n\n")}\n</context>`)
   }
 
-  sections.push(`Resume and act on the following message.\n\n${lastUserMessage}`)
+  sections.push(`Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`)
 
   return sections.join("\n\n")
+}
+
+// Tool results may include older rounds; pending call IDs identify the requesting user group.
+function requestingUserText(prompt: LanguageModelV3Prompt, pendingCallIds: Iterable<string>): string {
+  const callIds = new Set(pendingCallIds)
+  let callIndex = -1
+  for (const [index, message] of prompt.entries()) {
+    if (message.role === "assistant" && message.content.some(
+      (part) => part.type === "tool-call" && callIds.has(part.toolCallId),
+    )) callIndex = index
+  }
+  if (callIndex >= 0) {
+    for (let index = callIndex - 1; index >= 0; index--) {
+      if (prompt[index].role !== "user") continue
+      const prefix = prompt.slice(0, index + 1)
+      return joinUserMessageText(userQueryIndexes(prefix).map((userIndex) => {
+        const message = prefix[userIndex]
+        return message.role === "user"
+          ? message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")
+          : ""
+      }))
+    }
+  }
+  let lastUserText = ""
+  for (const message of prompt) {
+    if (message.role === "user") {
+      for (const part of message.content) {
+        if (part.type === "text") lastUserText = part.text
+      }
+    }
+  }
+  return lastUserText
 }
 
 // ---------------------------------------------------------------------------
@@ -1962,7 +2012,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
 
-    const { systemPrompt, userParts } = extractPrompt(options.prompt)
+    const { systemPrompt, userParts, userText } = extractPrompt(options.prompt)
     let deliversInstructions = false
     let promptBlocks: ContentBlock[]
 
@@ -1989,7 +2039,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           : [...userParts]
       } else {
         // Text-only: keep kiro-cli's single-block format, omitting proven instructions.
-        const userText = userParts.map((p) => p.text ?? "").join("\n")
         const compositeText = deliversInstructions
           ? `<system_instructions>\n${systemPrompt}\n</system_instructions>\n\n${userText}`
           : userText
@@ -2191,16 +2240,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // 6. Send follow-up prompt with images as ContentBlocks
 
     // Extract the original user request for context in the follow-up
-    let lastUserText = ""
-    for (const msg of options.prompt) {
-      if (msg.role === "user") {
-        for (const part of msg.content) {
-          if (part.type === "text") {
-            lastUserText = part.text
-          }
-        }
-      }
-    }
+    const lastUserText = requestingUserText(options.prompt, turn.pendingToolCalls.keys())
 
     // Build tool context: which tools returned images
     const imageToolNames = toolResults
