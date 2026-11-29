@@ -1,7 +1,7 @@
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test"
 import { KiroACPLanguageModel, type KiroACPModelConfig } from "../src/kiro-acp-model"
 import { resetAuthCache } from "../src/kiro-auth"
-import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, isKiroNotLoggedInError } from "../src/acp-client"
+import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, isKiroNotLoggedInError } from "../src/acp-client"
 import type { ACPClient, ACPSession, SessionUpdate, PromptOptions } from "../src/acp-client"
 import { InstructionDeliveryLedger, INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT, type InstructionDeliveryToken } from "../src/delivery-ledger"
 import type { IPCServer, PendingToolCall, ToolResultRequest } from "../src/ipc-server"
@@ -161,6 +161,419 @@ function createTempToolsDir(): string {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+describe("trailing user messages (#7)", () => {
+  const separator = "\n\n---\n\n"
+  const systemBlock = "<system_instructions>\nA\n\nB\n</system_instructions>"
+  const user = (...texts: string[]): LanguageModelV3Prompt[number] => ({
+    role: "user", content: texts.map((text) => ({ type: "text", text })),
+  })
+  const assistant = (text: string): LanguageModelV3Prompt[number] => ({
+    role: "assistant", content: [{ type: "text", text }],
+  })
+  const imageUser = (text: string, data: string, mediaType: string): LanguageModelV3Prompt[number] => ({
+    role: "user", content: [{ type: "text", text }, { type: "file", data, mediaType }],
+  })
+  const fileUser = (mediaType: string, data = "file-data"): LanguageModelV3Prompt[number] => ({
+    role: "user", content: [{ type: "file", data, mediaType }],
+  })
+  const call = (id: string): LanguageModelV3Prompt[number] => ({
+    role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "screenshot", input: "{}" }],
+  })
+  const result = (id: string, image = false): LanguageModelV3Prompt[number] => ({
+    role: "tool", content: [{
+      type: "tool-result", toolCallId: id, toolName: "screenshot",
+      output: image
+        ? { type: "content", value: [{ type: "image-data", data: "image-result", mediaType: "image/png" }] }
+        : { type: "text", value: "text-result" },
+    }],
+  })
+
+  function fixture() {
+    const calls: PromptOptions[] = []
+    const client = createMockClient({
+      prompt: mock(async (opts: PromptOptions) => {
+        calls.push(opts)
+        return { stopReason: "end_turn" }
+      }),
+    })
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, stall: { afterMs: 0 } })
+    const send = async (prompt: LanguageModelV3Prompt, reset = false) => {
+      await collectStream((await model.doStream(makeCallOptions(prompt,
+        reset ? { headers: { "x-session-reset": "true" } } : {},
+      ))).stream)
+    }
+    return { client, model, calls, send }
+  }
+
+  for (const [first, second] of [["plan reminder", "prompt"], ["task", "continuation"]]) {
+    test(`fresh user-only group forwards ${first} and ${second}, with instructions once`, async () => {
+      const { calls, client, send } = fixture()
+      const prompt: LanguageModelV3Prompt = [
+        { role: "system", content: "A" }, user(first, "second part"),
+        { role: "system", content: "B" }, user(second),
+      ]
+      await send(prompt)
+      await send(prompt)
+      const query = `${first}\nsecond part${separator}${second}`
+      expect(calls.map((opts) => opts.prompt)).toEqual([
+        [{ type: "text", text: `${systemBlock}\n\n${query}` }],
+        [{ type: "text", text: query }],
+      ])
+      expect(client.openInstructionDelivery).toHaveBeenCalledTimes(1)
+      expect(client.acknowledgeInstructionDelivery).toHaveBeenCalledTimes(1)
+    })
+  }
+
+  for (const boundary of ["assistant", "tool"] as const) {
+    test(`build→plan history forwards both texts after the ${boundary} boundary without replaying older turns`, async () => {
+      const { calls, send } = fixture()
+      await send([
+        user("older task"), user("older continuation"),
+        boundary === "assistant" ? assistant("older answer") : result("not-pending"),
+        user("plan reminder"), { role: "system", content: "A" }, user("prompt"),
+      ])
+      expect(calls[0].prompt).toEqual([{
+        type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\nplan reminder${separator}prompt`,
+      }])
+    })
+  }
+
+  test("fresh mixed-content group preserves text/image/message order and suppresses older images", async () => {
+    const { calls, client, send } = fixture()
+    const prompt: LanguageModelV3Prompt = [
+      imageUser("older task", "old-image", "image/gif"), assistant("older answer"),
+      { role: "system", content: "A" }, imageUser("reminder", "first-image", "image/png"),
+      { role: "system", content: "B" }, imageUser("request", "second-image", "image/*"),
+    ]
+    await send(prompt)
+    await send(prompt)
+    expect(calls[0].prompt).toEqual([
+      { type: "text", text: systemBlock },
+      { type: "text", text: "reminder" }, { type: "image", data: "first-image", mimeType: "image/png" },
+      { type: "text", text: "---" },
+      { type: "text", text: "request" }, { type: "image", data: "second-image", mimeType: "image/jpeg" },
+    ])
+    expect(calls[1].prompt).toEqual(calls[0].prompt.slice(1))
+    expect(client.openInstructionDelivery).toHaveBeenCalledTimes(1)
+  })
+
+  test("fresh PDF-only messages do not add leading, doubled, or trailing text separators", async () => {
+    const { calls, send } = fixture()
+    for (const index of [0, 1, 2]) {
+      const prompt = [user("reminder"), user("request")]
+      prompt.splice(index, 0, fileUser("application/pdf"))
+      await send(prompt)
+    }
+    expect(calls.map((opts) => opts.prompt)).toEqual(Array.from({ length: 3 }, () => [
+      { type: "text", text: `reminder${separator}request` },
+    ]))
+  })
+
+  test("fresh image-only users count as blocks while PDF-only users add no separator blocks", async () => {
+    const { calls, send } = fixture()
+    await send([
+      fileUser("application/pdf"), user("reminder"), fileUser("application/pdf"),
+      fileUser("image/png", "native-image"), fileUser("application/pdf"),
+      user("request"), fileUser("application/pdf"),
+    ])
+    expect(calls[0].prompt).toEqual([
+      { type: "text", text: "reminder" }, { type: "text", text: "---" },
+      { type: "image", data: "native-image", mimeType: "image/png" },
+      { type: "text", text: "---" }, { type: "text", text: "request" },
+    ])
+  })
+
+  test("all-empty fresh groups send an empty prompt without separators", async () => {
+    const { calls, send } = fixture()
+    await send([fileUser("application/pdf"), user(), user("")])
+    expect(calls[0].prompt).toEqual([{ type: "text", text: "" }])
+  })
+
+  test("single PDF-only and empty-text messages send an empty text block; two empty parts send a newline", async () => {
+    const { calls, send } = fixture()
+    await send([fileUser("application/pdf")])
+    await send([user("")])
+    await send([user("", "")])
+    expect(calls.map((opts) => opts.prompt)).toEqual([
+      [{ type: "text", text: "" }], [{ type: "text", text: "" }], [{ type: "text", text: "\n" }],
+    ])
+  })
+
+  for (const image of [false, true]) {
+    test(`a single trailing user sends ${image ? "separate instruction and user text blocks plus an image" : "one text block with instructions and user text"}`, async () => {
+      const { calls, send } = fixture()
+      await send([
+        user("older"), assistant("answer"), { role: "system", content: "A" },
+        { role: "system", content: "B" },
+        image ? imageUser("hello", "imgdata", "image/png") : user("hello", "second part"),
+      ])
+      expect(calls[0].prompt).toEqual(image ? [
+        { type: "text", text: systemBlock }, { type: "text", text: "hello" },
+        { type: "image", data: "imgdata", mimeType: "image/png" },
+      ] : [{ type: "text", text: `${systemBlock}\n\nhello\nsecond part` }])
+    })
+
+    test(`reset replay of a single trailing user sends one text block with history and ${image ? "an image placeholder" : "all user text parts"}`, async () => {
+      const { calls, send } = fixture()
+      await send([
+        { role: "system", content: "A" }, { role: "system", content: "B" },
+        user("first question"), assistant("first answer"),
+        image ? imageUser("hello", "imgdata", "image/png") : user("hello", "second part"),
+      ], true)
+      expect(calls[0].prompt).toEqual([{
+        type: "text", text: `${systemBlock}\n\n<context>\nAssistant: first answer\n\nUser: first question\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
+      }])
+    })
+
+    test(`user-only reset of a single message sends ${image ? "a text block and a native image block" : "one text block joining all text parts"}`, async () => {
+      const { calls, send } = fixture()
+      await send([image ? imageUser("hello", "imgdata", "image/png") : user("hello", "second part")], true)
+      expect(calls[0].prompt).toEqual(image ? [
+        { type: "text", text: "hello" }, { type: "image", data: "imgdata", mimeType: "image/png" },
+      ] : [{ type: "text", text: "hello\nsecond part" }])
+    })
+
+    test(`empty fresh group after a tool result falls back to the last user message (${image ? "image" : "text"})`, async () => {
+      const { calls, send } = fixture()
+      const prompt: LanguageModelV3Prompt = [
+        { role: "system", content: "A" },
+        user("must not re-send reminder"),
+        image ? imageUser("hello", "imgdata", "image/png") : user("hello", "second part"),
+        call("not-pending"), result("not-pending"), { role: "system", content: "B" },
+      ]
+      await send(prompt)
+      await send(prompt)
+      expect(calls[0].prompt).toEqual(image ? [
+        { type: "text", text: systemBlock }, { type: "text", text: "hello" },
+        { type: "image", data: "imgdata", mimeType: "image/png" },
+      ] : [{ type: "text", text: `${systemBlock}\n\nhello\nsecond part` }])
+      expect(calls[1].prompt).toEqual(image ? [
+        { type: "text", text: "hello" }, { type: "image", data: "imgdata", mimeType: "image/png" },
+      ] : [{ type: "text", text: "hello\nsecond part" }])
+    })
+
+    test(`empty reset group falls back to replaying the last user message (${image ? "image" : "text"})`, async () => {
+      const { calls, send } = fixture()
+      await send([
+        user("previous reminder"),
+        image ? imageUser("hello", "imgdata", "image/png") : user("hello", "second part"),
+        call("not-pending"), result("not-pending"),
+      ], true)
+      expect(calls[0].prompt).toEqual([{
+        type: "text", text: `<context>\nUser: previous reminder\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
+      }])
+    })
+  }
+
+  test("reset replay keeps earlier users in history and the whole trailing text group in the query", async () => {
+    const { calls, send } = fixture()
+    await send([
+      user("older task"), user("older continuation"), assistant("older answer"),
+      user("reminder", "reminder part two"), { role: "system", content: "A" }, user("request"),
+    ], true)
+    expect(calls[0].prompt).toEqual([{
+      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n\nAssistant: older answer\n\nUser: older continuation\n</context>\n\nResume and act on the following message.\n\nreminder\nreminder part two${separator}request`,
+    }])
+  })
+
+  test("reset replay preserves image placeholder order across multiple trailing users after a tool boundary", async () => {
+    const { calls, send } = fixture()
+    await send([
+      user("older task"), call("old-call"), result("old-call"),
+      imageUser("first", "png-data", "image/png"), { role: "system", content: "A" },
+      { role: "user", content: [
+        { type: "file", data: "jpeg-data", mediaType: "image/*" },
+        { type: "text", text: "second" }, { type: "file", data: "gif-data", mediaType: "image/gif" },
+      ] },
+    ], true)
+    expect(calls[0].prompt).toEqual([{
+      type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\n<context>\nUser: older task\n</context>\n\nResume and act on the following message.\n\nfirst\n[Image: image/png]${separator}[Image: image/jpeg]\nsecond\n[Image: image/gif]`,
+    }])
+  })
+
+  for (const image of [false, true]) {
+    test(`user-only reset sends all users without replay (${image ? "images" : "text"})`, async () => {
+      const { calls, send } = fixture()
+      await send([
+        image ? imageUser("reminder", "first", "image/png") : user("reminder", "part two"),
+        { role: "system", content: "A" }, user("request"),
+      ], true)
+      expect(calls[0].prompt).toEqual(image ? [
+        { type: "text", text: "<system_instructions>\nA\n</system_instructions>" },
+        { type: "text", text: "reminder" }, { type: "image", data: "first", mimeType: "image/png" },
+        { type: "text", text: "---" }, { type: "text", text: "request" },
+      ] : [{ type: "text", text: `<system_instructions>\nA\n</system_instructions>\n\nreminder\npart two${separator}request` }])
+    })
+  }
+
+  test("reset replay skips empty query messages without changing history or image placeholders", async () => {
+    const { calls, send } = fixture()
+    await send([
+      user("older task"), assistant("older answer"), user(), user("reminder"), user(""),
+      fileUser("image/png"), user(), user("request"), user(""),
+    ], true)
+    expect(calls[0].prompt).toEqual([{
+      type: "text", text: `<context>\nAssistant: older answer\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\nreminder${separator}[Image: image/png]${separator}request`,
+    }])
+  })
+
+  test("single-empty and all-empty replay queries send an empty query after the history", async () => {
+    const { calls, send } = fixture()
+    for (const query of [[user("")], [user(), user("")]]) {
+      await send([user("older task"), assistant("older answer"), ...query], true)
+    }
+    expect(calls.map((opts) => opts.prompt)).toEqual(Array.from({ length: 2 }, () => [{
+      type: "text", text: "<context>\nAssistant: older answer\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\n",
+    }]))
+  })
+
+  function pendingFixture(laterRound = false) {
+    const calls: PromptOptions[] = []
+    const results: ToolResultRequest[] = []
+    const laneRouter = new LaneRouter()
+    let settle!: (value: { stopReason: string }) => void
+    let advanced = false
+    const ipc = createMockIPCServer({
+      resolveToolResult: mock((request: ToolResultRequest) => {
+        results.push(request)
+        if (laterRound && request.callId === "call1" && !advanced) {
+          advanced = true
+          laneRouter.route({ callId: "call2", toolName: "screenshot", args: {} })
+        }
+      }),
+    })
+    const cwd = createTempToolsDir()
+    const client = createMockClient({
+      getAgentName: mock(() => "agent"),
+      getCwd: mock(() => cwd),
+      createSessionToolsFilePath: mock((id: string) => join(cwd, `tools-${id}.json`)),
+      getIPCServer: mock(() => ipc), getLaneRouter: mock(() => laneRouter),
+      prompt: mock((opts: PromptOptions) => {
+        calls.push(opts)
+        if (calls.length > 1) return Promise.resolve({ stopReason: "end_turn" })
+        const promise = new Promise<{ stopReason: string }>((resolve) => { settle = resolve })
+        opts.signal?.addEventListener("abort", () => settle({ stopReason: "cancelled" }), { once: true })
+        laneRouter.route({ callId: "call1", toolName: "screenshot", args: {} })
+        return promise
+      }),
+    })
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, stall: { afterMs: 0 } })
+    const options = (prompt: LanguageModelV3Prompt) => makeCallOptions(prompt, {
+      tools: [{ type: "function", name: "screenshot", inputSchema: { type: "object" } }],
+    })
+    const send = async (prompt: LanguageModelV3Prompt) => collectStream((await model.doStream(options(prompt))).stream)
+    return { calls, client, results, model, options, send, settle: () => settle({ stopReason: "end_turn" }) }
+  }
+
+  const requestingGroup = (): LanguageModelV3Prompt => [
+    user("older user turn"), assistant("older answer"), user("plan reminder", "reminder part two"),
+    { role: "system", content: "A" }, user("request", "request part two"),
+  ]
+  const requestedText = `plan reminder\nreminder part two${separator}request\nrequest part two`
+  const followUpText = (text: string) => `The user asked: "${text}"\nYou called the screenshot tool which returned these images. Answer the user's original request based on the images:`
+
+  test("image follow-up uses the requesting group, suppresses older turns, and excludes post-result users", async () => {
+    const f = pendingFixture()
+    const prompt = requestingGroup()
+    await f.send(prompt)
+    await f.send([...prompt, call("call1"), result("call1", true), user("appended reminder"), user("appended request")])
+    expect(f.calls[1].prompt).toEqual([
+      { type: "text", text: followUpText(requestedText) },
+      { type: "image", data: "image-result", mimeType: "image/png" },
+    ])
+  })
+
+  test("image-only requesting users do not add leading, doubled, or trailing separators to the \"The user asked\" text", async () => {
+    for (const index of [0, 1, 2]) {
+      const f = pendingFixture()
+      const prompt = [user("reminder"), user("request")]
+      prompt.splice(index, 0, fileUser("image/png"))
+      await f.send(prompt)
+      await f.send([...prompt, call("call1"), result("call1", true)])
+      expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText(`reminder${separator}request`) })
+    }
+  })
+
+  test("all-nontext requesting groups keep the legacy image follow-up without the \"The user asked\" text", async () => {
+    const f = pendingFixture()
+    const prompt = [fileUser("image/png"), fileUser("image/jpeg")]
+    await f.send(prompt)
+    await f.send([...prompt, call("call1"), result("call1", true)])
+    expect(f.calls[1].prompt).toEqual([
+      { type: "text", text: "You called the screenshot tool which returned these images. Describe and analyze them:" },
+      { type: "image", data: "image-result", mimeType: "image/png" },
+    ])
+  })
+
+  test("later-tool-round image follow-up retains both requesting texts", async () => {
+    const f = pendingFixture(true)
+    const prompt = requestingGroup()
+    await f.send(prompt)
+    const firstRound = [...prompt, call("call1"), result("call1")]
+    const roundParts = await f.send(firstRound)
+    expect(roundParts.some((part) => part.type === "tool-call" && part.toolCallId === "call2")).toBe(true)
+    await f.send([...firstRound, call("call2"), result("call2", true), user("appended reminder"), user("appended request")])
+    expect(f.calls).toHaveLength(2)
+    expect(f.calls[1].prompt).toEqual([
+      { type: "text", text: followUpText(requestedText) },
+      { type: "image", data: "image-result", mimeType: "image/png" },
+    ])
+  })
+
+  test("image follow-up with no matching assistant call falls back to the last text part", async () => {
+    const f = pendingFixture()
+    await f.send(requestingGroup())
+    await f.send([...requestingGroup(), call("different-call"), result("call1", true), user("first part", "last part")])
+    expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText("last part") })
+  })
+
+  test("pending call IDs select the latest requesting group when old results also contain a matching call", async () => {
+    const f = pendingFixture(true)
+    const prompt = requestingGroup()
+    await f.send(prompt)
+    const firstRound = [...prompt, call("call1"), result("call1")]
+    await f.send(firstRound)
+    await f.send([
+      ...firstRound, user("new reminder"), { role: "system", content: "A" }, user("new request"),
+      call("call2"), result("call2", true), user("post-result request"),
+    ])
+    expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText(`new reminder${separator}new request`) })
+  })
+
+  test("single-message image follow-up sends the plain follow-up text and returned image", async () => {
+    const f = pendingFixture()
+    await f.send([user("request")])
+    await f.send([user("request"), call("call1"), result("call1", true)])
+    expect(f.calls[1].prompt).toEqual([
+      { type: "text", text: followUpText("request") },
+      { type: "image", data: "image-result", mimeType: "image/png" },
+    ])
+  })
+
+  for (const appended of [false, true]) {
+    test(`${appended ? "appended-user" : "result-only"} pending resume sends tool results over IPC without replaying older turns`, async () => {
+      const f = pendingFixture()
+      const prompt = requestingGroup()
+      await f.send(prompt)
+      const resumePrompt = [...prompt, call("call1"), result("call1")]
+      if (appended) resumePrompt.push(user("appended reminder"), user("appended request"))
+      // TODO: appended user messages are not delivered during pending tool-result resumption.
+      const resume = await f.model.doStream(f.options(resumePrompt))
+      const collected = collectStream(resume.stream)
+      expect(resume.request?.body).toBe("[tool result resumption]")
+      expect(f.calls).toHaveLength(1)
+      expect(f.client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
+      expect(f.client.setPromptCallback).toHaveBeenCalledTimes(1)
+      expect(f.results).toEqual([{ callId: "call1", result: "text-result", isError: false }])
+      expect(JSON.stringify(f.results)).not.toContain("older user turn")
+      expect(resume.request?.body).not.toContain("older user turn")
+      f.settle()
+      await collected
+      expect(f.calls).toHaveLength(1)
+    })
+  }
+})
 
 describe("KiroACPLanguageModel", () => {
   describe("metadata", () => {
@@ -1296,6 +1709,8 @@ describe("KiroACPLanguageModel", () => {
     test("AC2/AC5: isolated child consults its clone's empty ledger, not the parent's", async () => {
       const main = deliveryFixture()
       const isolated = deliveryFixture()
+      main.client.getAgentName = mock(() => "agent")
+      isolated.client.getAgentName = mock(() => "agent")
       await finish(main.model)
       main.client.clone = mock(() => isolated.client)
       const options = deliveryOptions()
@@ -2411,6 +2826,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -2495,6 +2911,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -2574,6 +2991,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -2622,6 +3040,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
         prompt: mock(async (opts: PromptOptions) => {
@@ -2668,6 +3087,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFiles: string[] = []
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         createSessionToolsFilePath: mock((id: string) => {
           const path = join(toolsDir, `tools-${id}.json`)
           toolsFiles.push(path)
@@ -2728,6 +3148,7 @@ describe("KiroACPLanguageModel", () => {
 
       let fileCount = 0
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         isRunning: mock(() => true),
         createSessionToolsFilePath: mock((id: string) => join(toolsDir, `tools-${id}.json`)),
         getCwd: mock(() => "/tmp/project"),
@@ -2798,6 +3219,7 @@ describe("KiroACPLanguageModel", () => {
       const toolsFile = join(toolsDir, "tools.json")
 
       const client = createMockClient({
+        getAgentName: mock(() => "agent"),
         isRunning: mock(() => false),
         createSessionToolsFilePath: mock(() => toolsFile),
         getCwd: mock(() => "/tmp/project"),
@@ -4474,19 +4896,23 @@ describe("KiroACPLanguageModel", () => {
       expectNormalFinish(parts)
     })
 
-    test("skips the wait without an agent but still creates the tooled session and prompts", async () => {
+    test("rejects host tools without an agent before any session or tools wait", async () => {
       const { client, model, options, toolsFilePath } = fixture({ getAgentName: mock(() => undefined) })
 
-      const parts = await collectStream((await model.doStream(options)).stream)
+      const error = await model.doStream(options).catch((error: unknown) => error)
+      expect(error).toBeInstanceOf(KiroACPError)
+      if (!(error instanceof KiroACPError)) throw error
+      expect(error.code).toBe(-1)
+      expect(error.data).toEqual({ reason: KIRO_TOOLS_REQUIRE_AGENT_REASON })
+      expect(error.message).toContain("Set `agent` in createKiroAcp settings")
 
-      expect(client.start).toHaveBeenCalledWith(toolsFilePath)
-      expect(client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
-      expect(client.createSessionWithToolsPath).toHaveBeenCalledWith(toolsFilePath)
-      expect(JSON.parse(readFileSync(toolsFilePath, "utf-8")).tools.map((tool: { name: string }) => tool.name))
-        .toEqual(["zebra", "alpha"])
+      expect(client.start).not.toHaveBeenCalled()
+      expect(client.createSession).not.toHaveBeenCalled()
+      expect(client.createSessionWithToolsPath).not.toHaveBeenCalled()
+      expect(client.createSessionToolsFilePath).not.toHaveBeenCalled()
+      expect(existsSync(toolsFilePath)).toBe(false)
       expect(client.waitForSessionTools).not.toHaveBeenCalled()
-      expect(client.prompt).toHaveBeenCalledTimes(1)
-      expectNormalFinish(parts)
+      expect(client.prompt).not.toHaveBeenCalled()
     })
 
     for (const source of ["configured", "persisted"] as const) {
@@ -4652,6 +5078,7 @@ describe("KiroACPLanguageModel", () => {
       const { client, startCalls, resolveStart, getStartedToolless, getStopCalls } =
         createDeferredStartClient()
 
+      client.getAgentName = mock(() => "agent")
       const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
 
       const tool: LanguageModelV3FunctionTool = {
@@ -4764,6 +5191,7 @@ describe("KiroACPLanguageModel", () => {
       })
 
       const mainClient = createMockClient({
+        getAgentName: mock(() => "agent"),
         prompt: mainPrompt,
         createSessionToolsFilePath: mock((id: string) => join(createTempToolsDir(), `tools-${id}.json`)),
       } as unknown as Partial<ACPClient>)
@@ -4814,6 +5242,145 @@ describe("KiroACPLanguageModel", () => {
       expect(mainPrompt.mock.calls.length).toBe(1)
       expect(ephemeralPrompt.mock.calls.length).toBe(1) // unchanged
     })
+  })
+})
+
+
+describe("host tools require an agent (opencode-kiro#8)", () => {
+  const tool: LanguageModelV3FunctionTool = {
+    type: "function", name: "bash", inputSchema: { type: "object" },
+  }
+  const providerTool: NonNullable<LanguageModelV3CallOptions["tools"]>[number] = {
+    type: "provider", id: "openai.code_interpreter", name: "code_interpreter", args: {},
+  }
+  const prompt: LanguageModelV3Prompt = [
+    { role: "user", content: [{ type: "text", text: "hello" }] },
+  ]
+
+  function rejectionFixture(ephemeralRouting = false) {
+    const client = createMockClient({ clone: mock(() => createMockClient()) })
+    const getEphemeralClient = mock(() => createMockClient())
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", {
+      client,
+      ...(ephemeralRouting ? { getEphemeralClient } : {}),
+    })
+    const ensureClient = spyOn(model as any, "ensureClient")
+    const writeToolsFile = spyOn(model as any, "writeToolsToFile")
+    const expectNoWork = () => {
+      for (const fn of [
+        ensureClient, writeToolsFile, getEphemeralClient,
+        client.withEnsureClientLock, client.start, client.stop, client.clone,
+        client.createSession, client.createSessionWithToolsPath, client.loadSession,
+        client.createSessionToolsFilePath, client.prompt,
+      ]) {
+        expect(fn).toHaveBeenCalledTimes(0)
+      }
+    }
+    return { model, expectNoWork }
+  }
+
+  async function expectAgentError(promise: Promise<unknown>, hostToolCount = 1) {
+    const error = await promise.catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(KiroACPError)
+    if (!(error instanceof KiroACPError)) throw error
+    expect(error.code).toBe(-1)
+    expect(error.data).toEqual({ reason: KIRO_TOOLS_REQUIRE_AGENT_REASON })
+    expect(error.message).toContain(`${hostToolCount} host tool`)
+    expect(error.message).toContain("no `agent` is configured")
+    expect(error.message).toContain("Kiro would run its own built-in tools instead of the host's")
+    expect(error.message).toContain("Set `agent` in createKiroAcp settings (provider options)")
+    expect(error.message).toContain("Toolless calls without an agent are supported")
+  }
+
+  test("rejects main function tools without an agent before any process/session work, with reason and remedy", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doStream(makeCallOptions(prompt, {
+      tools: [tool, providerTool, { ...tool, name: "read" }],
+    })), 2)
+    expectNoWork()
+  })
+
+  test("rejects doGenerate function tools without an agent before any process/session work", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doGenerate(makeCallOptions(prompt, { tools: [tool] })))
+    expectNoWork()
+  })
+
+  test("rejects a child without an agent before cloning an isolated client", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doStream(makeCallOptions(prompt, {
+      tools: [tool],
+      headers: { "x-parent-session-id": "parent", "x-session-affinity": "child" },
+    })))
+    expectNoWork()
+  })
+
+  test("rejects a child without affinity or an agent before any process/session work", async () => {
+    const { model, expectNoWork } = rejectionFixture()
+    await expectAgentError(model.doStream(makeCallOptions(prompt, {
+      tools: [tool], headers: { "x-parent-session-id": "parent" },
+    })))
+    expectNoWork()
+  })
+
+  test("rejects function tools without an agent even when ephemeral routing is available", async () => {
+    const { model, expectNoWork } = rejectionFixture(true)
+    await expectAgentError(model.doStream(makeCallOptions(prompt, { tools: [tool] })))
+    expectNoWork()
+  })
+
+  test("toolless calls without an agent still complete on the ephemeral client", async () => {
+    const mainClient = createMockClient()
+    const ephemeralClient = createMockClient()
+    const getEphemeralClient = mock(() => ephemeralClient)
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", {
+      client: mainClient, getEphemeralClient,
+    })
+    for (const tools of [undefined, []]) {
+      const parts = await collectStream((await model.doStream(makeCallOptions(prompt, { tools }))).stream)
+      expect(parts.some((part) => part.type === "finish")).toBe(true)
+      expect(parts.some((part) => part.type === "error")).toBe(false)
+    }
+    expect(getEphemeralClient).toHaveBeenCalledTimes(1)
+    expect(ephemeralClient.prompt).toHaveBeenCalledTimes(2)
+    expect(mainClient.start).toHaveBeenCalledTimes(0)
+    expect(mainClient.prompt).toHaveBeenCalledTimes(0)
+  })
+
+  test("provider-type-only tools without an agent still complete without changing routing", async () => {
+    const toolsDir = createTempToolsDir()
+    const client = createMockClient({
+      createSessionToolsFilePath: mock((id: string) => join(toolsDir, `tools-${id}.json`)),
+    })
+    const getEphemeralClient = mock(() => createMockClient())
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, getEphemeralClient })
+    const parts = await collectStream((await model.doStream(makeCallOptions(prompt, {
+      tools: [providerTool],
+    }))).stream)
+    expect(parts.some((part) => part.type === "finish")).toBe(true)
+    expect(parts.some((part) => part.type === "error")).toBe(false)
+    expect(client.prompt).toHaveBeenCalledTimes(1)
+    expect(client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
+    expect(getEphemeralClient).toHaveBeenCalledTimes(0)
+  })
+
+  test("function tools with an agent still reach the host tools file and prompt", async () => {
+    const toolsDir = createTempToolsDir()
+    const toolsFile = join(toolsDir, "tools.json")
+    const client = createMockClient({
+      getAgentName: mock(() => "agent"),
+      createSessionToolsFilePath: mock(() => toolsFile),
+    })
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
+    const parts = await collectStream((await model.doStream(makeCallOptions(prompt, {
+      tools: [tool],
+    }))).stream)
+    expect(parts.some((part) => part.type === "finish")).toBe(true)
+    expect(parts.some((part) => part.type === "error")).toBe(false)
+    expect(client.start).toHaveBeenCalledTimes(1)
+    expect(client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
+    expect(client.prompt).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(readFileSync(toolsFile, "utf-8")).tools.map((tool: { name: string }) => tool.name)).toEqual(["bash"])
   })
 })
 

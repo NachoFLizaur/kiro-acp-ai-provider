@@ -76,6 +76,11 @@ describe("root export surface", () => {
     expect("resetAuthCache" in root).toBe(false)
   })
 
+  test("exports the tools-require-agent reason without changing factory discovery", () => {
+    expect(root.KIRO_TOOLS_REQUIRE_AGENT_REASON).toBe("tools-require-agent")
+    expect(Object.keys(root).filter((key) => key.startsWith("create"))).toEqual(["createKiroAcp"])
+  })
+
   test("exports the required runtime model and one opaque effort contract", () => {
     const runtimeEffort: KiroEffort = "Future/MAX.v2+Beta!"
     const options = { cwd: "/runtime-catalog" } satisfies ListModelsOptions
