@@ -573,6 +573,125 @@ describe("trailing user messages (#7)", () => {
       expect(f.calls).toHaveLength(1)
     })
   }
+
+  describe("media in OpenCode's synthetic user message", () => {
+    const placeholder = "Media attached in the following user message."
+    const mediaResult = (id: string, toolName = "screenshot", value = placeholder): LanguageModelV3Prompt[number] => ({
+      role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName, output: { type: "text", value } }],
+    })
+    const mediaUser = (...files: Array<{ data: string | Uint8Array | URL; mediaType: string }>): LanguageModelV3Prompt[number] => ({
+      role: "user", content: [
+        { type: "text", text: "Attached media from tool result:" },
+        ...files.map((file) => ({ type: "file" as const, ...file })),
+      ],
+    })
+    const png = { data: "png-data", mediaType: "image/png" }
+
+    test("an image in the synthetic message triggers the follow-up with that image", async () => {
+      const f = pendingFixture()
+      const prompt = [user("request")]
+      await f.send(prompt)
+      const resume = await f.model.doStream(f.options([...prompt, call("call1"), mediaResult("call1"), mediaUser(png)]))
+      expect(resume.request?.body).toBe("[tool result resumption with FUP images]")
+      expect(f.results).toEqual([{ callId: "call1", result: placeholder, isError: false }])
+      expect(f.calls[1].prompt).toEqual([
+        { type: "text", text: followUpText("request") },
+        { type: "image", data: "png-data", mimeType: "image/png" },
+      ])
+    })
+
+    test("string, Uint8Array and URL data become image blocks and non-image files are skipped", async () => {
+      const f = pendingFixture()
+      const prompt = [user("request")]
+      await f.send(prompt)
+      await f.send([...prompt, call("call1"), mediaResult("call1"), mediaUser(
+        { data: "b64", mediaType: "image/*" },
+        { data: new Uint8Array([1, 2, 3]), mediaType: "image/jpeg" },
+        { data: new URL("data:image/gif;base64,R0lG"), mediaType: "image/gif" },
+        { data: "pdf-data", mediaType: "application/pdf" },
+      )])
+      expect(f.calls[1].prompt.slice(1)).toEqual([
+        { type: "image", data: "b64", mimeType: "image/jpeg" },
+        { type: "image", data: "AQID", mimeType: "image/jpeg" },
+        { type: "image", data: "R0lG", mimeType: "image/gif" },
+      ])
+    })
+
+    test("images go to the result with the placeholder text, otherwise to the last result of the run", async () => {
+      const text = "plain text"
+      // [first result, last result (pending call1)] -> does the follow-up run?
+      for (const [first, last, followUp] of [
+        [text, placeholder, true], [placeholder, text, false], [text, text, true], [placeholder, placeholder, true],
+      ] as const) {
+        const f = pendingFixture()
+        await f.send([user("request")])
+        const resume = await f.model.doStream(f.options([
+          user("request"), call("call1"),
+          { role: "tool", content: [
+            { type: "tool-result", toolCallId: "other", toolName: "other", output: { type: "text", value: first } },
+            { type: "tool-result", toolCallId: "call1", toolName: "screenshot", output: { type: "text", value: last } },
+          ] },
+          mediaUser(png),
+        ]))
+        expect(resume.request?.body).toBe(followUp ? "[tool result resumption with FUP images]" : "[tool result resumption]")
+        if (!followUp) {
+          f.settle()
+          await collectStream(resume.stream)
+        }
+      }
+    })
+
+    test("an image from an older round does not re-trigger the follow-up or resend old results", async () => {
+      const f = pendingFixture()
+      const prompt = [user("request")]
+      await f.send(prompt)
+      const resume = await f.model.doStream(f.options([
+        ...prompt, call("old"), mediaResult("old"), mediaUser(png), call("call1"), result("call1"),
+      ]))
+      expect(resume.request?.body).toBe("[tool result resumption]")
+      expect(f.calls).toHaveLength(1)
+      expect(f.results).toEqual([{ callId: "call1", result: "text-result", isError: false }])
+      f.settle()
+      await collectStream(resume.stream)
+    })
+
+    test("the follow-up asks the real request, not the synthetic message, even without a matching call", async () => {
+      for (const callId of ["call1", "different-call"]) {
+        const f = pendingFixture()
+        await f.send([user("request")])
+        await f.send([user("request"), call(callId), mediaResult("call1"), mediaUser(png)])
+        expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText("request") })
+      }
+    })
+
+    test("images inside the tool result still trigger the follow-up", async () => {
+      const f = pendingFixture()
+      await f.send([user("request")])
+      await f.send([user("request"), call("call1"), result("call1", true)])
+      expect(f.calls[1].prompt).toEqual([
+        { type: "text", text: followUpText("request") },
+        { type: "image", data: "image-result", mimeType: "image/png" },
+      ])
+    })
+
+    test("a fresh prompt with no pending turn keeps the real request and drops the synthetic message", async () => {
+      const { calls, send } = fixture()
+      await send([user("request"), call("call1"), mediaResult("call1"), mediaUser(png)])
+      expect(calls[0].prompt).toEqual([{ type: "text", text: "request" }])
+    })
+
+    test("reset replay does not list the synthetic message as history", async () => {
+      const { calls, send } = fixture()
+      await send([
+        user("older task"), call("call1"), mediaResult("call1"), mediaUser(png),
+        assistant("looked at it"), user("request"),
+      ], true)
+      expect(calls[0].prompt).toEqual([{
+        type: "text",
+        text: "<context>\nAssistant: looked at it\n\nUser: older task\n</context>\n\nResume and act on the following message.\n\nrequest",
+      }])
+    })
+  })
 })
 
 describe("KiroACPLanguageModel", () => {
