@@ -629,36 +629,25 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   return sections.join("\n\n")
 }
 
-// Tool results may include older rounds; pending call IDs identify the requesting user group.
-function requestingUserText(prompt: LanguageModelV3Prompt, pendingCallIds: Iterable<string>): string {
-  const callIds = new Set(pendingCallIds)
-  let callIndex = -1
-  for (const [index, message] of prompt.entries()) {
-    if (message.role === "assistant" && message.content.some(
-      (part) => part.type === "tool-call" && callIds.has(part.toolCallId),
-    )) callIndex = index
-  }
-  if (callIndex >= 0) {
-    for (let index = callIndex - 1; index >= 0; index--) {
-      if (prompt[index].role !== "user") continue
-      const prefix = prompt.slice(0, index + 1)
-      return joinUserMessageText(userQueryIndexes(prefix).map((userIndex) => {
-        const message = prefix[userIndex]
-        return message.role === "user"
-          ? message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")
-          : ""
-      }))
-    }
-  }
-  let lastUserText = ""
-  for (const [index, message] of prompt.entries()) {
-    if (message.role === "user" && !isToolMediaMessage(prompt, index)) {
-      for (const part of message.content) {
-        if (part.type === "text") lastUserText = part.text
-      }
-    }
-  }
-  return lastUserText
+// Text of a tool result without its images. The `result` fallback of an
+// image-only result is the JSON of the whole output, base64 data included.
+function toolResultText(r: { result: string; content?: IPCContentBlock[] }): string {
+  if (!r.content) return r.result
+  const text = r.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n")
+  return text || "(no text output)"
+}
+
+// Text of the image follow-up prompt. It continues the interrupted turn
+// instead of restating the user's request.
+function imageFollowUpText(toolResults: Array<{ toolName: string; result: string; content?: IPCContentBlock[] }>): string {
+  const results = toolResults
+    .map((r) => `<tool_result tool="${r.toolName}">\n${toolResultText(r)}\n</tool_result>`)
+    .join("\n")
+  return [
+    "Your last tool calls were interrupted only so that the images they returned could be attached here. The user did not cancel them. They completed with these results:",
+    results,
+    "The images follow. Continue the task you were working on from where you left off. Do not start it over.",
+  ].join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -2243,7 +2232,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Only strip content from results that actually have images
     for (const result of toolResults) {
       const hasImageContent = result.content?.some(b => b.type === "image")
-      this.sendToolResult(result.toolCallId, result.result, false, hasImageContent ? undefined : result.content)
+      this.sendToolResult(result.toolCallId, hasImageContent ? toolResultText(result) : result.result, false, hasImageContent ? undefined : result.content)
     }
 
     // 3. Abort the first response — we don't need the text-only hallucination.
@@ -2294,21 +2283,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // 6. Send follow-up prompt with images as ContentBlocks
 
-    // Extract the original user request for context in the follow-up
-    const lastUserText = requestingUserText(options.prompt, turn.pendingToolCalls.keys())
-
-    // Build tool context: which tools returned images
-    const imageToolNames = toolResults
-      .filter(r => r.content?.some(b => b.type === "image"))
-      .map(r => r.toolName)
-    const toolContext = imageToolNames.length === 1
-      ? `the ${imageToolNames[0]} tool`
-      : `the following tools: ${imageToolNames.join(", ")}`
-
+    // The abort above makes kiro-cli record these tool calls as cancelled by
+    // the user, so restate their results and ask the model to carry on.
+    // Repeating the user's request here made subagents start their task over.
     const followUpBlocks: ContentBlock[] = [
-      { type: "text", text: lastUserText
-        ? `The user asked: "${lastUserText}"\nYou called ${toolContext} which returned these images. Answer the user's original request based on the images:`
-        : `You called ${toolContext} which returned these images. Describe and analyze them:` },
+      { type: "text", text: imageFollowUpText(toolResults) },
       ...imageBlocks,
     ]
 

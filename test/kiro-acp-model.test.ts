@@ -470,83 +470,42 @@ describe("trailing user messages (#7)", () => {
     user("older user turn"), assistant("older answer"), user("plan reminder", "reminder part two"),
     { role: "system", content: "A" }, user("request", "request part two"),
   ]
-  const requestedText = `plan reminder\nreminder part two${separator}request\nrequest part two`
-  const followUpText = (text: string) => `The user asked: "${text}"\nYou called the screenshot tool which returned these images. Answer the user's original request based on the images:`
+  const followUpText = (...results: Array<[tool: string, text: string]>) => [
+    "Your last tool calls were interrupted only so that the images they returned could be attached here. The user did not cancel them. They completed with these results:",
+    ...results.map(([tool, text]) => `<tool_result tool="${tool}">\n${text}\n</tool_result>`),
+    "The images follow. Continue the task you were working on from where you left off. Do not start it over.",
+  ].join("\n")
 
-  test("image follow-up uses the requesting group, suppresses older turns, and excludes post-result users", async () => {
+  test("image follow-up restates the pending results and does not repeat the user's request", async () => {
     const f = pendingFixture()
     const prompt = requestingGroup()
     await f.send(prompt)
     await f.send([...prompt, call("call1"), result("call1", true), user("appended reminder"), user("appended request")])
     expect(f.calls[1].prompt).toEqual([
-      { type: "text", text: followUpText(requestedText) },
+      { type: "text", text: followUpText(["screenshot", "(no text output)"]) },
       { type: "image", data: "image-result", mimeType: "image/png" },
     ])
+    expect(JSON.stringify(f.calls[1].prompt)).not.toContain("request")
   })
 
-  test("image-only requesting users do not add leading, doubled, or trailing separators to the \"The user asked\" text", async () => {
-    for (const index of [0, 1, 2]) {
-      const f = pendingFixture()
-      const prompt = [user("reminder"), user("request")]
-      prompt.splice(index, 0, fileUser("image/png"))
-      await f.send(prompt)
-      await f.send([...prompt, call("call1"), result("call1", true)])
-      expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText(`reminder${separator}request`) })
-    }
-  })
-
-  test("all-nontext requesting groups keep the legacy image follow-up without the \"The user asked\" text", async () => {
+  test("image follow-up sends the text of an image-only result instead of its JSON", async () => {
     const f = pendingFixture()
-    const prompt = [fileUser("image/png"), fileUser("image/jpeg")]
-    await f.send(prompt)
-    await f.send([...prompt, call("call1"), result("call1", true)])
-    expect(f.calls[1].prompt).toEqual([
-      { type: "text", text: "You called the screenshot tool which returned these images. Describe and analyze them:" },
-      { type: "image", data: "image-result", mimeType: "image/png" },
-    ])
+    await f.send([user("request")])
+    await f.send([user("request"), call("call1"), result("call1", true)])
+    expect(f.results).toEqual([{ callId: "call1", result: "(no text output)", isError: false }])
   })
 
-  test("later-tool-round image follow-up retains both requesting texts", async () => {
+  test("later-tool-round image follow-up only restates that round's results", async () => {
     const f = pendingFixture(true)
     const prompt = requestingGroup()
     await f.send(prompt)
     const firstRound = [...prompt, call("call1"), result("call1")]
     const roundParts = await f.send(firstRound)
     expect(roundParts.some((part) => part.type === "tool-call" && part.toolCallId === "call2")).toBe(true)
-    await f.send([...firstRound, call("call2"), result("call2", true), user("appended reminder"), user("appended request")])
+    await f.send([...firstRound, call("call2"), result("call2", true)])
     expect(f.calls).toHaveLength(2)
     expect(f.calls[1].prompt).toEqual([
-      { type: "text", text: followUpText(requestedText) },
-      { type: "image", data: "image-result", mimeType: "image/png" },
-    ])
-  })
-
-  test("image follow-up with no matching assistant call falls back to the last text part", async () => {
-    const f = pendingFixture()
-    await f.send(requestingGroup())
-    await f.send([...requestingGroup(), call("different-call"), result("call1", true), user("first part", "last part")])
-    expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText("last part") })
-  })
-
-  test("pending call IDs select the latest requesting group when old results also contain a matching call", async () => {
-    const f = pendingFixture(true)
-    const prompt = requestingGroup()
-    await f.send(prompt)
-    const firstRound = [...prompt, call("call1"), result("call1")]
-    await f.send(firstRound)
-    await f.send([
-      ...firstRound, user("new reminder"), { role: "system", content: "A" }, user("new request"),
-      call("call2"), result("call2", true), user("post-result request"),
-    ])
-    expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText(`new reminder${separator}new request`) })
-  })
-
-  test("single-message image follow-up sends the plain follow-up text and returned image", async () => {
-    const f = pendingFixture()
-    await f.send([user("request")])
-    await f.send([user("request"), call("call1"), result("call1", true)])
-    expect(f.calls[1].prompt).toEqual([
-      { type: "text", text: followUpText("request") },
+      { type: "text", text: followUpText(["screenshot", "(no text output)"]) },
       { type: "image", data: "image-result", mimeType: "image/png" },
     ])
   })
@@ -595,7 +554,7 @@ describe("trailing user messages (#7)", () => {
       expect(resume.request?.body).toBe("[tool result resumption with FUP images]")
       expect(f.results).toEqual([{ callId: "call1", result: placeholder, isError: false }])
       expect(f.calls[1].prompt).toEqual([
-        { type: "text", text: followUpText("request") },
+        { type: "text", text: followUpText(["screenshot", placeholder]) },
         { type: "image", data: "png-data", mimeType: "image/png" },
       ])
     })
@@ -655,12 +614,12 @@ describe("trailing user messages (#7)", () => {
       await collectStream(resume.stream)
     })
 
-    test("the follow-up asks the real request, not the synthetic message, even without a matching call", async () => {
+    test("the follow-up does not quote the synthetic message, even without a matching call", async () => {
       for (const callId of ["call1", "different-call"]) {
         const f = pendingFixture()
         await f.send([user("request")])
         await f.send([user("request"), call(callId), mediaResult("call1"), mediaUser(png)])
-        expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText("request") })
+        expect(f.calls[1].prompt[0]).toEqual({ type: "text", text: followUpText(["screenshot", placeholder]) })
       }
     })
 
@@ -669,7 +628,7 @@ describe("trailing user messages (#7)", () => {
       await f.send([user("request")])
       await f.send([user("request"), call("call1"), result("call1", true)])
       expect(f.calls[1].prompt).toEqual([
-        { type: "text", text: followUpText("request") },
+        { type: "text", text: followUpText(["screenshot", "(no text output)"]) },
         { type: "image", data: "image-result", mimeType: "image/png" },
       ])
     })
