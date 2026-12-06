@@ -356,7 +356,7 @@ describe("trailing user messages (#7)", () => {
       ] : [{ type: "text", text: "hello\nsecond part" }])
     })
 
-    test(`empty reset group falls back to replaying the last user message (${image ? "image" : "text"})`, async () => {
+    test(`empty reset group keeps the last user message in place and asks to continue (${image ? "image" : "text"})`, async () => {
       const { calls, send } = fixture()
       await send([
         user("previous reminder"),
@@ -364,7 +364,7 @@ describe("trailing user messages (#7)", () => {
         call("not-pending"), result("not-pending"),
       ], true)
       expect(calls[0].prompt).toEqual([{
-        type: "text", text: `<context>\nUser: previous reminder\n</context>\n\nResume and act on the following message.\n\nhello\n${image ? "[Image: image/png]" : "second part"}`,
+        type: "text", text: `<context>\nUser: previous reminder\n\nUser: hello\n${image ? "[Image: image/png]" : "second part"}\n\nTool output:\ntext-result\n</context>\n\nResume the conversation above: continue the task from where it left off. Do not start it over.`,
       }, ...(image ? [{ type: "image", data: "imgdata", mimeType: "image/png" }] : [])])
     })
   }
@@ -7204,5 +7204,49 @@ describe("conversation replay on fresh sessions", () => {
     const blocks = (captured ?? []) as Array<{ type: string }>
     expect(sentText(captured)).toContain("CUR_MARKER")
     expect(blocks.some((b) => b.type === "image")).toBe(true)
+  })
+
+  test("joins a turn midway: keeps the task in place and asks to continue", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "TASK_MARKER do the thing" }] },
+      { role: "assistant", content: [{ type: "text", text: "A1_MARKER step one" }] },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "tc-1", toolName: "bash", output: { type: "text", value: "T1_MARKER" } },
+        ],
+      },
+    ]))
+    const order = ["TASK_MARKER", "A1_MARKER", "T1_MARKER"].map((m) => sent.indexOf(m))
+    expect(order.every((i) => i >= 0)).toBe(true)
+    expect([...order].sort((a, b) => a - b)).toEqual(order)
+    expect(sent.split("TASK_MARKER").length).toBe(2)
+    expect(sent).toContain("continue the task from where it left off")
+    expect(sent).not.toContain("Resume and act on the following message")
+  })
+
+  test("leaves OpenCode's synthetic media message out of the replay", async () => {
+    const sent = sentText(await replayOf([
+      { role: "system", content: "You are a test agent." },
+      { role: "user", content: [{ type: "text", text: "TASK_MARKER" }] },
+      { role: "assistant", content: [{ type: "text", text: "A1_MARKER" }] },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "tc-1", toolName: "read", output: { type: "text", value: "Image read successfully" } },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Attached media from tool result:" },
+          { type: "file", data: "aW1n", mediaType: "image/png" },
+        ],
+      },
+    ]))
+    expect(sent).toContain("TASK_MARKER")
+    expect(sent).not.toContain("Attached media from tool result:")
+    expect(sent).toContain("continue the task from where it left off")
   })
 })

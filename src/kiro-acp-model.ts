@@ -571,7 +571,14 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
 function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
-  const queryIndexes = new Set(userQueryIndexes(prompt))
+  const queryIndexes = userQueryIndexes(prompt)
+  // When the prompt ends with tool results, the fallback query is the task the
+  // replies below already answer. It stays in place and the model is told to
+  // continue, instead of being handed the task again after its own progress.
+  const midTurn = queryIndexes.length > 0 && prompt
+    .slice(queryIndexes[0] + 1)
+    .some((m) => m.role === "assistant" || m.role === "tool")
+  const queryOnly = new Set(midTurn ? [] : queryIndexes)
   const queryMessages: string[] = []
 
   for (const [index, message] of prompt.entries()) {
@@ -601,7 +608,7 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
         return parts.join("\n")
       }
       const text = renderUser(message)
-      if (queryIndexes.has(index)) queryMessages.push(parts.join("\n"))
+      if (queryOnly.has(index)) queryMessages.push(text)
       else if (text) historyParts.push(`User: ${text}`)
       continue
     }
@@ -681,7 +688,9 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
     sections.push(`<context>\n${historyParts.join("\n\n")}\n</context>`)
   }
 
-  sections.push(`Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`)
+  sections.push(midTurn
+    ? "Resume the conversation above: continue the task from where it left off. Do not start it over."
+    : `Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`)
 
   return sections.join("\n\n")
 }
