@@ -114,6 +114,15 @@ interface PendingTurnState {
   stallReason: string | undefined
 }
 
+/** An isolated subagent client (separate kiro-cli process) and its idle cleanup state. */
+interface SubClientEntry {
+  client: ACPClient
+  model: KiroACPLanguageModel
+  timer: ReturnType<typeof setTimeout> | null
+  /** Streams returned to the host that have not finished yet. */
+  openStreams: number
+}
+
 /**
  * Stall watchdog settings. A turn is "stalled" when kiro-cli has sent no
  * session/update for `afterMs`; this typically means the model backend is
@@ -658,6 +667,34 @@ const TOOL_CALL_DEBOUNCE_MS = 100
 // ---------------------------------------------------------------------------
 
 /**
+ * Pass `source` through unchanged and call `onSettled` once when it ends,
+ * errors or is cancelled by the reader.
+ */
+function onStreamSettled<T>(source: ReadableStream<T>, onSettled: () => void): ReadableStream<T> {
+  const reader = source.getReader()
+  return new ReadableStream<T>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          onSettled()
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+      } catch (error) {
+        onSettled()
+        controller.error(error)
+      }
+    },
+    async cancel(reason) {
+      onSettled()
+      await reader.cancel(reason)
+    },
+  })
+}
+
+/**
  * LanguageModelV3 implementation backed by kiro-cli via ACP.
  *
  * Each doStream() creates a new ACP session with its own tools file.
@@ -701,11 +738,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Each subagent gets its own process to prevent tool leakage between parent
    * and child sessions that would otherwise share the same kiro-cli process.
    */
-  private subClients = new Map<string, {
-    client: ACPClient
-    model: KiroACPLanguageModel
-    timer: ReturnType<typeof setTimeout> | null
-  }>()
+  private subClients = new Map<string, SubClientEntry>()
 
   /**
    * Cached ephemeral child model (lazy-initialized on first toolless call).
@@ -1350,14 +1383,25 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // Subagent isolation — separate kiro-cli process per subagent
   // -------------------------------------------------------------------------
 
+  /** Idle time after an isolated subagent's last stream finished with no turn waiting for tool results. */
   private static readonly SUB_CLIENT_IDLE_MS = 180_000
+
+  /**
+   * Idle time while an isolated subagent's turn waits for host tool results.
+   * Host tools (e.g. long shell commands) can run far longer than
+   * SUB_CLIENT_IDLE_MS, and stopping the client then loses the turn.
+   */
+  private static readonly SUB_CLIENT_PENDING_IDLE_MS = 1_800_000
 
   /**
    * Route a subagent doStream() call to an isolated KiroACPLanguageModel
    * backed by its own ACPClient (separate kiro-cli process).
    *
    * The isolated client is reused across turns for the same affinityId
-   * (tool call → tool result → continuation) and cleaned up after 3 minutes idle.
+   * (tool call → tool result → continuation). The idle countdown starts only
+   * once the returned stream finishes, so a long model step is never cut off.
+   * After that the client is stopped after SUB_CLIENT_IDLE_MS, or after
+   * SUB_CLIENT_PENDING_IDLE_MS while a turn waits for tool results.
    */
   private async doStreamIsolated(
     options: LanguageModelV3CallOptions,
@@ -1374,7 +1418,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         effort: this.config.effort,
         stall: this.config.stall,
       })
-      entry = { client, model, timer: null }
+      entry = { client, model, timer: null, openStreams: 0 }
       this.subClients.set(affinityId, entry)
     }
 
@@ -1394,17 +1438,43 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       },
     }
 
-    const result = await entry.model.doStream(isolatedOptions)
-
-    // Schedule cleanup — shutdown isolated client after idle timeout
     const capturedEntry = entry
-    const capturedId = affinityId
-    capturedEntry.timer = setTimeout(() => {
-      void capturedEntry.client.stop()
-      this.subClients.delete(capturedId)
-    }, KiroACPLanguageModel.SUB_CLIENT_IDLE_MS)
+    capturedEntry.openStreams++
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      capturedEntry.openStreams--
+      this.scheduleSubClientCleanup(affinityId, capturedEntry)
+    }
 
-    return result
+    let result: LanguageModelV3StreamResult
+    try {
+      result = await capturedEntry.model.doStream(isolatedOptions)
+    } catch (error) {
+      release()
+      throw error
+    }
+
+    return { ...result, stream: onStreamSettled(result.stream, release) }
+  }
+
+  /** Start the idle countdown for an isolated client once none of its streams is open. */
+  private scheduleSubClientCleanup(
+    affinityId: string,
+    entry: SubClientEntry,
+  ): void {
+    if (entry.openStreams > 0 || this.subClients.get(affinityId) !== entry) return
+    if (entry.timer) clearTimeout(entry.timer)
+    const idleMs = entry.model.pendingTurns.size > 0
+      ? KiroACPLanguageModel.SUB_CLIENT_PENDING_IDLE_MS
+      : KiroACPLanguageModel.SUB_CLIENT_IDLE_MS
+    entry.timer = setTimeout(() => {
+      entry.timer = null
+      if (this.subClients.get(affinityId) !== entry) return
+      this.subClients.delete(affinityId)
+      void entry.client.stop()
+    }, idleMs)
   }
 
   /**

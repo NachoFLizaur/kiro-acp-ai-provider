@@ -1,4 +1,4 @@
-import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test"
+import { describe, test, expect, mock, beforeEach, afterEach, spyOn, jest } from "bun:test"
 import { KiroACPLanguageModel, type KiroACPModelConfig } from "../src/kiro-acp-model"
 import { resetAuthCache } from "../src/kiro-auth"
 import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, isKiroNotLoggedInError } from "../src/acp-client"
@@ -6356,5 +6356,88 @@ describe("doStream() - turnWallMs", () => {
     const kiro = kiroOf(partsOfType(parts, "finish")[0])!
     expect(kiro.turnDurationMs).toBeNull()
     expect(typeof kiro.turnWallMs).toBe("number")
+  })
+})
+
+describe("isolated subagent client idle cleanup", () => {
+  const IDLE_MS = 180_000
+  const PENDING_IDLE_MS = 1_800_000
+  const tool: LanguageModelV3FunctionTool = { type: "function", name: "bash", inputSchema: { type: "object" } }
+
+  function childOptions(): LanguageModelV3CallOptions {
+    return makeCallOptions([{ role: "user", content: [{ type: "text", text: "go" }] }], {
+      tools: [tool],
+      headers: { "x-session-affinity": "child", "x-parent-session-id": "parent" },
+    })
+  }
+
+  function fixture(onPrompt: (opts: PromptOptions, laneRouter: LaneRouter) => Promise<{ stopReason: string }>) {
+    const cwd = createTempToolsDir()
+    const laneRouter = new LaneRouter()
+    const child = createMockClient({
+      isRunning: mock(() => true),
+      getCwd: mock(() => cwd),
+      getAgentName: mock(() => "agent"),
+      getLaneRouter: mock(() => laneRouter),
+      createSessionToolsFilePath: mock((id: string) => join(cwd, `tools-${id}.json`)),
+      prompt: mock((opts: PromptOptions) => onPrompt(opts, laneRouter)),
+    })
+    const main = createMockClient({
+      getCwd: mock(() => cwd),
+      getAgentName: mock(() => "agent"),
+      clone: mock(() => child),
+    } as unknown as Partial<ACPClient>)
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client: main, stall: { afterMs: 0 } })
+    return { model, child }
+  }
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  test("does not stop the client while a step's stream is still open", async () => {
+    jest.useFakeTimers()
+    let endStep!: (result: { stopReason: string }) => void
+    const { model, child } = fixture(async (opts) => {
+      opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "thinking" } })
+      return new Promise((resolve) => { endStep = resolve })
+    })
+
+    const result = await model.doStream(childOptions())
+    const parts = collectStream(result.stream)
+    jest.advanceTimersByTime(10 * 60_000)
+    expect(child.stop).not.toHaveBeenCalled()
+
+    endStep({ stopReason: "end_turn" })
+    await parts
+    jest.advanceTimersByTime(IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("waits longer while a turn waits for tool results", async () => {
+    jest.useFakeTimers()
+    let toolRouted!: () => void
+    const routed = new Promise<void>((resolve) => { toolRouted = resolve })
+    const { model, child } = fixture((_opts, laneRouter) => {
+      laneRouter.route({ callId: "tc-long", toolName: "bash", args: { command: "sleep 600" } })
+      toolRouted()
+      return new Promise(() => {})
+    })
+
+    const result = await model.doStream(childOptions())
+    const partsPromise = collectStream(result.stream)
+    await routed
+    jest.advanceTimersByTime(100)
+    const parts = await partsPromise
+    expect(parts.some((p) => p.type === "tool-call")).toBe(true)
+
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(PENDING_IDLE_MS - IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
   })
 })
