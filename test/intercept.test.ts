@@ -1,5 +1,6 @@
-import { describe, test, expect, mock } from "bun:test"
+import { describe, test, expect, mock, beforeAll, afterAll } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
 import {
   interceptSessionAffinity,
   hashPromptMessages,
@@ -17,6 +18,20 @@ import type {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { loadPromptHashes, persistPromptHashes } from "../src/session-storage"
+
+// Keep persisted session mappings and prompt hashes out of the real data dir.
+let dataHome: string
+let prevXdg: string | undefined
+beforeAll(() => {
+  prevXdg = process.env.XDG_DATA_HOME
+  dataHome = mkdtempSync(join(tmpdir(), "kiro-intercept-"))
+  process.env.XDG_DATA_HOME = dataHome
+})
+afterAll(() => {
+  if (prevXdg === undefined) delete process.env.XDG_DATA_HOME
+  else process.env.XDG_DATA_HOME = prevXdg
+  rmSync(dataHome, { recursive: true, force: true })
+})
 
 // ---------------------------------------------------------------------------
 // Session-affinity intercept — behavioral parity with opencode core's custom
