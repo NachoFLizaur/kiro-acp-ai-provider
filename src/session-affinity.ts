@@ -79,6 +79,31 @@ export function diverged(prev: string[], msgs: string[]): boolean {
   return false
 }
 
+/** Persistence for tracked message hashes, so they survive a host restart. */
+export interface AffinityHashStore {
+  load(key: string): string[] | undefined
+  save(key: string, hashes: string[]): void
+}
+
+/**
+ * Persisted hashes for `key` when the prompt continues them with a new user
+ * turn; undefined otherwise, so the caller falls back to its first-call rule.
+ */
+function restoredPrefix(
+  store: AffinityHashStore | undefined,
+  key: string,
+  prompt: LanguageModelV3Prompt,
+  msgs: string[],
+): string[] | undefined {
+  const stored = store?.load(key)
+  if (!stored || stored.length === 0 || diverged(stored, msgs)) return undefined
+  const turn = prompt.filter((m) => m.role !== "system")
+  let i = turn.length - 1
+  if (i < 0 || turn[i].role !== "user") return undefined
+  while (i >= 0 && turn[i].role === "user") i--
+  return i < 0 || turn[i].role === "assistant" ? stored : undefined
+}
+
 /**
  * Session-affinity/reset intercept, applied as a pre-step to
  * `doStream`/`doGenerate`.
@@ -93,15 +118,24 @@ export function diverged(prev: string[], msgs: string[]): boolean {
  *   key's new messages diverge from the previous prefix, or (b) the FIRST
  *   tracked call already contains assistant/tool history (e.g. the host
  *   restarted mid-conversation, or a fork/revert landed on a fresh key).
+ * - After a host restart the in-memory state is empty. With a `store`, the
+ *   message hashes persisted for the key replace it: if they are a prefix of
+ *   the new prompt and the prompt starts a new user turn (its trailing user
+ *   messages follow an assistant message), the call is a continuation and the
+ *   persisted kiro session can be loaded instead of replaying the history.
+ *   A prompt that ends mid-turn (tool results last) still resets, because
+ *   the kiro-cli turn it belongs to died with the old process.
  * - Pure continuation on a non-ephemeral key returns the ORIGINAL options
  *   object untouched — preserves reference equality.
  *
  * @param prompts Provider-level shared affinity state: tracked message hashes
  *                per affinity key. Mutated on every intercepted call.
+ * @param store   Optional persistence of the tracked hashes for non-ephemeral keys.
  */
 export function interceptSessionAffinity(
   options: LanguageModelV3CallOptions,
   prompts: Map<string, string[]>,
+  store?: AffinityHashStore,
 ): LanguageModelV3CallOptions {
   const affinity = options.headers?.["x-session-affinity"]
   if (typeof affinity !== "string") return options
@@ -112,10 +146,11 @@ export function interceptSessionAffinity(
   const key = ephemeral ? `${affinity}:ephemeral` : affinity
 
   const msgs = hashPromptMessages(options.prompt)
-  const prev = prompts.get(key)
+  const prev = prompts.get(key) ?? (ephemeral ? undefined : restoredPrefix(store, key, options.prompt, msgs))
   const hasHistory = options.prompt.some((m) => m.role === "assistant" || m.role === "tool")
   const reset = prev ? diverged(prev, msgs) : hasHistory
   prompts.set(key, msgs)
+  if (!ephemeral) store?.save(key, msgs)
 
   if (!reset && !ephemeral) return options
 

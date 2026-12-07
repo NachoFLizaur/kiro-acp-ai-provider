@@ -15,6 +15,8 @@ import type {
   LanguageModelV3StreamPart,
 } from "@ai-sdk/provider"
 import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { loadPromptHashes, persistPromptHashes } from "../src/session-storage"
 
 // ---------------------------------------------------------------------------
 // Session-affinity intercept — behavioral parity with opencode core's custom
@@ -222,6 +224,83 @@ describe("interceptSessionAffinity — first call semantics", () => {
     const result = interceptSessionAffinity(options, prompts)
 
     expect(result.headers?.["x-session-reset"]).toBe("true")
+  })
+})
+
+describe("interceptSessionAffinity — persisted hashes after a host restart", () => {
+  const tool = { type: "tool-call", toolCallId: "c1", toolName: "bash", input: "{}" } as const
+  const toolCall: LanguageModelV3Prompt[number] = { role: "assistant", content: [tool] }
+  const toolResult: LanguageModelV3Prompt[number] = {
+    role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "bash", output: { type: "text", value: "out" } }],
+  }
+
+  function memoryStore() {
+    const saved = new Map<string, string[]>()
+    return { saved, store: { load: (key: string) => saved.get(key), save: (key: string, h: string[]) => { saved.set(key, h) } } }
+  }
+
+  /** One host lifetime: a fresh in-memory map over the same store. */
+  function call(store: ReturnType<typeof memoryStore>["store"], prompt: LanguageModelV3Prompt, affinity = "aff-r") {
+    return interceptSessionAffinity(makeOptions(prompt, { headers: { "x-session-affinity": affinity }, tools: [TOOL] }), new Map(), store)
+  }
+
+  const first: LanguageModelV3Prompt = [system("s"), user("q1"), assistant("a1"), user("q2")]
+
+  test("a new user turn continuing the persisted prompt does not reset", () => {
+    const { store } = memoryStore()
+    call(store, first)
+    const options = makeOptions([...first, assistant("a2"), user("q3")], { headers: { "x-session-affinity": "aff-r" }, tools: [TOOL] })
+    expect(interceptSessionAffinity(options, new Map(), store)).toBe(options)
+  })
+
+  test("several trailing user messages after an assistant reply still count as a new turn", () => {
+    const { store } = memoryStore()
+    call(store, first)
+    expect(call(store, [...first, assistant("a2"), user("q3"), user("q4")]).headers?.["x-session-reset"]).toBeUndefined()
+  })
+
+  test("a rewritten history resets", () => {
+    const { store } = memoryStore()
+    call(store, first)
+    expect(call(store, [system("s"), user("other"), assistant("a1"), user("q3")]).headers?.["x-session-reset"]).toBe("true")
+  })
+
+  test("a prompt that ends mid-turn resets even when it continues the persisted prompt", () => {
+    const { store } = memoryStore()
+    call(store, first)
+    expect(call(store, [...first, toolCall, toolResult]).headers?.["x-session-reset"]).toBe("true")
+    const { store: store2 } = memoryStore()
+    call(store2, first)
+    expect(call(store2, [...first, toolCall, toolResult, user("sent mid-run")]).headers?.["x-session-reset"]).toBe("true")
+  })
+
+  test("without persisted hashes the first call with history still resets", () => {
+    const { store } = memoryStore()
+    expect(call(store, first).headers?.["x-session-reset"]).toBe("true")
+  })
+
+  test("the in-memory state wins over the store within one host lifetime", () => {
+    const { store, saved } = memoryStore()
+    const prompts = new Map<string, string[]>()
+    const opts = (p: LanguageModelV3Prompt) => makeOptions(p, { headers: { "x-session-affinity": "aff-r" }, tools: [TOOL] })
+    interceptSessionAffinity(opts(first), prompts, store)
+    saved.set("aff-r", hashPromptMessages([user("unrelated")]))
+    expect(interceptSessionAffinity(opts([...first, toolCall, toolResult]), prompts, store).headers?.["x-session-reset"]).toBeUndefined()
+  })
+
+  test("ephemeral keys are neither restored nor persisted", () => {
+    const { store, saved } = memoryStore()
+    interceptSessionAffinity(makeOptions(first, { headers: { "x-session-affinity": "aff-e" } }), new Map(), store)
+    expect(saved.size).toBe(0)
+  })
+
+  test("hashes round-trip through session storage", () => {
+    const cwd = join(tmpdir(), `kiro-hashes-${randomBytes(4).toString("hex")}`)
+    const affinity = uniqueAffinity()
+    const hashes = hashPromptMessages(first)
+    persistPromptHashes(cwd, affinity, hashes)
+    expect(loadPromptHashes(cwd, affinity)).toEqual(hashes)
+    expect(loadPromptHashes(cwd, uniqueAffinity())).toBeNull()
   })
 })
 

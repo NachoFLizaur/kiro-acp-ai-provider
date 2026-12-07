@@ -18,7 +18,7 @@ import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASO
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
-import { interceptSessionAffinity } from "./session-affinity"
+import { interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
@@ -164,6 +164,11 @@ export interface KiroACPModelConfig {
    * never on inner models.
    */
   affinityPrompts?: Map<string, string[]>
+  /**
+   * Persistence for `affinityPrompts`, so a restarted host keeps loading the
+   * persisted kiro session for a continued conversation instead of resetting it.
+   */
+  affinityStore?: AffinityHashStore
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,7 +1259,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    */
   private interceptOptions(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
     if (!this.config.affinityPrompts) return options
-    const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts)
+    const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts, this.config.affinityStore)
     debugLogIntercept(this.modelId, options, intercepted)
     return intercepted
   }

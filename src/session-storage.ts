@@ -74,6 +74,44 @@ export function clearPersistedSession(cwd: string, affinityId?: string): void {
   }
 }
 
+interface PersistedPromptHashes {
+  hashes: string[]
+  lastUsed: number
+}
+
+function getPromptHashesFilePath(cwd: string, affinityId: string): string {
+  return getSessionFilePath(cwd, affinityId).replace(/\.json$/, ".prompt.json")
+}
+
+/**
+ * Persist the message hashes of the last prompt seen for an affinity key, so a
+ * restarted host can tell a continuation from a rewritten history (best-effort).
+ */
+export function persistPromptHashes(cwd: string, affinityId: string, hashes: string[]): void {
+  try {
+    const filePath = getPromptHashesFilePath(cwd, affinityId)
+    mkdirSync(join(filePath, ".."), { recursive: true, mode: 0o700 })
+    const data: PersistedPromptHashes = { hashes, lastUsed: Date.now() }
+    const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
+    renameSync(tmpPath, filePath)
+  } catch {
+    // Best-effort
+  }
+}
+
+/** Load persisted prompt hashes. Returns null if missing, invalid, or older than 24 hours. */
+export function loadPromptHashes(cwd: string, affinityId: string): string[] | null {
+  try {
+    const data = JSON.parse(readFileSync(getPromptHashesFilePath(cwd, affinityId), "utf-8")) as PersistedPromptHashes
+    if (Date.now() - data.lastUsed > SESSION_TTL_MS) return null
+    if (!Array.isArray(data.hashes) || !data.hashes.every((h) => typeof h === "string")) return null
+    return data.hashes
+  } catch {
+    return null
+  }
+}
+
 /**
  * Load a persisted session from disk.
  * Returns null if missing, invalid, or older than 24 hours.
