@@ -244,7 +244,7 @@ When a tool (e.g., a file read tool) returns an image, the provider uses a follo
 
 1. The tool result is sent via IPC as text-only (so the MCP bridge flow completes)
 2. The first model response is aborted
-3. A follow-up `session/prompt` is sent with the images as `ContentBlock[]`, including the original user request for context
+3. A follow-up `session/prompt` is sent with the images as `ContentBlock[]`, restating the tool calls' text results and asking the model to continue the task instead of starting over
 
 This is necessary because kiro-cli's MCP tool result path doesn't reliably handle large images; sending them through the user-message path (`session/prompt`) ensures proper image processing.
 
