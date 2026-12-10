@@ -1423,12 +1423,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return this.doStreamIsolated(options, affinityId)
     }
 
-    // Session reset: clear persisted mapping so acquireSession() creates a fresh session
-    const reset = options.headers?.["x-session-reset"] === "true"
-    if (reset && affinityId) {
-      clearPersistedSession(this.client.getCwd(), affinityId)
-    }
-
     const toolResults = this.extractToolResults(options.prompt)
 
     if (toolResults.length > 0) {
@@ -1436,6 +1430,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (pendingEntry) {
         return this.resumeWithToolResults(pendingEntry.sessionId, options)
       }
+    }
+
+    // Session reset: clear persisted mapping so acquireSession() creates a fresh session
+    const reset = options.headers?.["x-session-reset"] === "true"
+    if (reset && affinityId) {
+      clearPersistedSession(this.client.getCwd(), affinityId)
     }
 
     return this.startFreshPrompt(options, reset)

@@ -2316,6 +2316,76 @@ describe("KiroACPLanguageModel", () => {
       expect(ipc.resolveToolResult).not.toHaveBeenCalled()
     })
 
+    test.each([false, true])("resuming a pending turn preserves the saved session after a side request (reset: %s)", async (reset) => {
+      const cwd = createTempToolsDir()
+      toolsDirs.push(cwd)
+      const laneRouter = new LaneRouter()
+      const calls: PromptOptions[] = []
+      const toolsPaths: string[] = []
+      let finishPrimary!: () => void
+      const ipc = createMockIPCServer({
+        resolveToolResult: mock(() => finishPrimary()),
+      })
+      const client = createMockClient({
+        getCwd: mock(() => cwd),
+        getAgentName: mock(() => "agent"),
+        getLaneRouter: mock(() => laneRouter),
+        getIPCServer: mock(() => ipc),
+        createSessionToolsFilePath: mock((id: string) => join(cwd, `tools-${id}.json`)),
+        createSessionWithToolsPath: mock(async (path: string) => {
+          toolsPaths.push(path)
+          return {
+            sessionId: `sess-${toolsPaths.length}`,
+            modes: { currentModeId: "agent", availableModes: [] },
+            models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+          }
+        }),
+        removeSessionToolsFile: mock((path: string) => rmSync(path)),
+        prompt: mock((opts: PromptOptions) => {
+          calls.push(opts)
+          if (calls.length > 1) return Promise.resolve({ stopReason: "end_turn" })
+          opts.onUpdate({ sessionUpdate: "tool_call", toolCallId: "tc-primary", title: "Running: @host/write", rawInput: {} })
+          laneRouter.route({ callId: "tc-primary", toolName: "write", args: {} })
+          return new Promise<{ stopReason: string }>((resolve) => {
+            finishPrimary = () => resolve({ stopReason: "end_turn" })
+          })
+        }),
+      })
+      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, affinityPrompts: new Map() })
+      const headers = { "x-session-affinity": "aff-primary" }
+      const tools: LanguageModelV3FunctionTool[] = [
+        { type: "function", name: "write", inputSchema: { type: "object" } },
+      ]
+      const task: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "port it" }] }]
+      await collectStream((await model.doStream(makeCallOptions(task, { headers, tools }))).stream)
+      await collectStream((await model.doStream(makeCallOptions([
+        ...task,
+        { role: "assistant", content: [{ type: "text", text: "working" }] },
+        { role: "user", content: [{ type: "text", text: reset ? "continue another history" : "summarize" }] },
+      ], { headers: { ...headers, ...(reset ? { "x-session-reset": "true" } : {}) }, tools }))).stream)
+      const saved = loadPersistedSession(cwd, "aff-primary")!
+      expect(saved.kiroSessionId).toBe(calls[reset ? 1 : 0].sessionId)
+      expect(calls[1].sessionId).not.toBe(calls[0].sessionId)
+      expect(existsSync(toolsPaths[1])).toBe(reset)
+      const resumed = await model.doStream(makeCallOptions([
+        ...task,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc-primary", toolName: "write", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "tc-primary", toolName: "write", output: { type: "text", value: "done" } }] },
+      ], { headers, tools }))
+      const parts = await collectStream(resumed.stream)
+      expect(resumed.request?.body).toBe("[tool result resumption]")
+      expect(parts.filter(part => part.type === "error")).toEqual([])
+      expect(parts).toContainEqual(expect.objectContaining({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" } }))
+      expect(ipc.resolveToolResult).toHaveBeenCalledWith({ callId: "tc-primary", result: "done", isError: false })
+      expect(client.setPromptCallback).toHaveBeenCalledWith(calls[0].sessionId, expect.any(Function))
+      expect(calls).toHaveLength(2)
+      expect({
+        session: loadPersistedSession(cwd, "aff-primary")?.kiroSessionId,
+        primaryToolsExist: existsSync(toolsPaths[0]),
+        sideToolsExist: existsSync(toolsPaths[1]),
+      }).toEqual({ session: saved.kiroSessionId, primaryToolsExist: !reset, sideToolsExist: reset })
+    })
+
     test.each(["text", "image"])("a beside turn resumed with %s keeps its one-shot ownership", async (kind) => {
       const cwd = createTempToolsDir()
       toolsDirs.push(cwd)
