@@ -1,6 +1,6 @@
 import { open } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 
 // ---------------------------------------------------------------------------
 // kiro-cli chat log hint reader
@@ -50,18 +50,14 @@ interface StallHintDetail {
 
 /** Absolute path of the kiro-cli chat log for the current user. */
 export function kiroChatLogPath(): string {
-  // kiro-cli writes to $XDG_RUNTIME_DIR/kiro-log on Linux (where the variable
-  // is set); tmpdir() is the fallback for platforms without XDG.
-  return join(process.env.XDG_RUNTIME_DIR || tmpdir(), "kiro-log", "kiro-chat.log")
+  const xdg = process.env.XDG_RUNTIME_DIR
+  const logDir = process.platform === "linux" && xdg && isAbsolute(xdg) ? xdg : tmpdir()
+  return join(logDir, "kiro-log", "kiro-chat.log")
 }
 
 const OVERLOAD_REASON_PATTERN = /Overload|Throttl|ServiceUnavailable|TooManyRequests|RateLimit/i
 
-/**
- * Whether a derived reason names an overload-class failure. Only these justify
- * the "may be overloaded and kiro-cli is retrying" claim; other reasons are
- * quoted as-is without it (opencode-kiro#9).
- */
+/** Whether a reason supports attributing the stall to overload rather than silence alone. */
 export function isOverloadReason(reason: string): boolean {
   return OVERLOAD_REASON_PATTERN.test(reason)
 }
@@ -190,6 +186,7 @@ function truncate(value: string, maxChars: number): string {
 // ---------------------------------------------------------------------------
 
 const ERROR_SUFFIX = "Error"
+const STALL_REASON_MAX_CHARS = 64
 
 /** `kind: ModelOverloadedError` as serialized by kiro-cli's request errors. */
 const KIND_TOKEN_PATTERN = /\bkind:\s*([A-Z][A-Za-z0-9]*)/
@@ -198,18 +195,8 @@ const KIND_TOKEN_PATTERN = /\bkind:\s*([A-Z][A-Za-z0-9]*)/
 const ERROR_TOKEN_PATTERN = /\b([A-Z][A-Za-z0-9]*Error)\b/
 
 /**
- * Short, recognizable reason derived from a stall hint (a kiro-cli ERROR log
- * line as returned by `readStallHint`). Prefers the `kind:` value when the
- * line carries one (e.g. `kind: ModelOverloadedError`), otherwise the first
- * error-kind-like word (e.g. `ConverseStreamError`); either way a trailing
- * `Error` is dropped, so both examples yield `ModelOverloaded` and
- * `ConverseStream`. Returns `undefined` when the hint is absent or carries no
- * such token. After matching, a token immediately followed by `...` is
- * rejected before suffix removal: it may be incomplete, so the reason is
- * omitted rather than guessed (with no fallback for a rejected `kind:`).
- * Tokens separated from the marker are unaffected. Pure: never throws for
- * any input.
- *
+ * Derive a reason from `kind:` or the first error token, dropping a trailing `Error`.
+ * Return `undefined` for absent, incomplete, empty, or over-64-character reasons.
  * @since 3.3.0
  */
 export function stallReason(hint: string | undefined): string | undefined {
@@ -219,5 +206,5 @@ export function stallReason(hint: string | undefined): string | undefined {
   if (hint.startsWith(TRUNCATION_MARKER, match.index + match[0].length)) return undefined
   const token = match[1]
   const reason = token.endsWith(ERROR_SUFFIX) ? token.slice(0, -ERROR_SUFFIX.length) : token
-  return reason.length > 0 ? reason : undefined
+  return reason.length > 0 && reason.length <= STALL_REASON_MAX_CHARS ? reason : undefined
 }

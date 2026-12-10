@@ -123,7 +123,7 @@ providerMetadata.kiro.status = {
 }
 ```
 
-`hint` is best-effort: it is read from kiro-cli's log file (`kiro-log/kiro-chat.log` under `$XDG_RUNTIME_DIR`, falling back to the OS temp directory), ANSI-stripped and truncated to about 160 characters, and is omitted when the log is missing or unreadable. It never blocks or fails the stream.
+`hint` is best-effort: it is read from kiro-cli's log file (`kiro-log/kiro-chat.log` under `$XDG_RUNTIME_DIR` on Linux when that path is absolute, otherwise in the OS temp directory), ANSI-stripped and truncated to about 160 characters, and is omitted when the log is missing or unreadable. It never blocks or fails the stream.
 
 `reason` is derived by `stallReason` from the full ANSI-stripped, whitespace-collapsed kiro-cli ERROR log line before `hint` is truncated. It prefers the `kind:` value (`kind: ModelOverloadedError`), otherwise the first error-kind-like word (`ConverseStreamError`), and drops a trailing `Error`, giving `ModelOverloaded` and `ConverseStream`. It is omitted when no qualifying log line is available or no reason can be derived. `stallReason` is also exported for your own use, but calling `stallReason(hint)` on the displayed, truncated hint may return a different reason or `undefined`. The same captured reason is used in the closing line of the live notice; inside the notice text itself, only a reason captured during the current silence window is used, so a stale error from earlier in the turn cannot narrate a fresh stall.
 

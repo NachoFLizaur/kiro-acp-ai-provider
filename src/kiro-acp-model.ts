@@ -116,9 +116,7 @@ interface PendingTurnState {
 
 /**
  * Stall watchdog settings. A turn is "stalled" when kiro-cli has sent no
- * session/update for `afterMs`. Silence alone does not say why: it can be an
- * ordinary slow first chunk, a mid-turn wait, or a genuine wedge, and the
- * notice wording reflects only what kiro-cli's own log evidences.
+ * session/update for `afterMs`; notices attribute overload only with log evidence.
  *
  * @since 3.2.0
  */
@@ -1510,11 +1508,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     /** Distinct id per narrated window so a resumed turn never re-opens a closed part. */
     let stallWindows = 0
     let stallFragmentId: string | null = null
-    // Reason (if any) already narrated in the current window; gates the one
-    // evidence line so bare ticks stay quiet.
     let noticeReason: string | undefined = undefined
-    // Reason captured inside the current window only; the turn-level
-    // `stallReason` outlives windows and stays for the closing line/metadata.
+    // Turn-level reasons survive output; notice wording must not reuse them.
     let windowReason: string | undefined = undefined
 
     const clearStallTimer = (): void => {
@@ -1535,14 +1530,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
      * stall tick. After the read, check for a closed stream or missing detail
      * before updating either value; in those cases keep the previous pair.
      * The lookup is best-effort and is not run when the watchdog is disabled.
+     * The pre-read window start owns narration: if the window changes, keep
+     * turn-level evidence but omit the window reason.
      */
     const captureStallHint = (): void => {
-      readStallHintDetail(stallWindowStart ?? promptStartedAt)
+      const readWindowStart = stallWindowStart
+      readStallHintDetail(readWindowStart ?? promptStartedAt)
         .then((detail) => {
           if (streamClosed || detail === undefined) return
           stallHint = detail.hint
           stallReason = detail.reason
-          windowReason = detail.reason
+          if (stallWindowStart === readWindowStart) windowReason = detail.reason
         })
         .catch(() => {
           // The reader never rejects; this guard keeps the promise settled anyway.
@@ -1561,9 +1559,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
       if (stallLive === "reasoning") {
         const silence = formatSeconds(stallNotices * stallAfterMs)
-        // The overload claim is asserted only when kiro-cli's own log produced
-        // a reason for this turn; without evidence the notice stays a neutral
-        // observation (opencode-kiro#9).
         const evidence = windowReason
         const notice =
           evidence === undefined
@@ -1590,9 +1585,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           writePart({ type: "reasoning-delta", id: stallFragmentId, delta: notice })
           noticeReason = evidence
         } else if (hasNewEvidence) {
-          // One upgrade line when log evidence arrives mid-window. The silence
-          // duration is reported by the closing line, so bare ticks stay quiet
-          // instead of appending a line every afterMs (opencode-kiro#9).
           writePart({ type: "reasoning-delta", id: stallFragmentId, delta: `\n${notice}` })
           noticeReason = evidence
         }
