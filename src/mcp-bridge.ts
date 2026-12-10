@@ -133,7 +133,7 @@ function loadToolsFile(toolsPath: string): MCPToolsFile {
 // HTTP client for IPC delegation
 // ---------------------------------------------------------------------------
 
-function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: string): Promise<ToolExecuteResponse> {
+function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: string, signal?: AbortSignal): Promise<ToolExecuteResponse> {
   const MAX_RESPONSE_SIZE = 10 * 1024 * 1024 // 10 MB
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body)
@@ -155,6 +155,7 @@ function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: str
         method: "POST",
         headers,
         timeout: timeoutMs,
+        signal,
       },
       (res) => {
         let settled = false
@@ -208,6 +209,7 @@ class MCPBridgeServer {
   private ipcSecret: string | undefined
   private ipcHealthy = false
   private initialized = false
+  private readonly inFlight = new Map<number | string, AbortController>()
 
   constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
     private readonly timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
@@ -264,9 +266,13 @@ class MCPBridgeServer {
       case "notifications/initialized":
         log("info", "Client sent initialized notification")
         break
-      case "notifications/cancelled":
-        log("info", "Client cancelled request:", JSON.stringify(msg.params))
+      case "notifications/cancelled": {
+        const requestId = (msg.params as { requestId?: unknown } | undefined)?.requestId
+        if (typeof requestId === "string" || typeof requestId === "number") {
+          this.inFlight.get(requestId)?.abort()
+        }
         break
+      }
       default:
         log("debug", `Ignoring notification: ${msg.method}`)
     }
@@ -421,6 +427,8 @@ class MCPBridgeServer {
       }
     }
 
+    const controller = new AbortController()
+    this.inFlight.set(requestId, controller)
     try {
       if (!this.ipcHealthy) {
         const healthy = await this.checkHealth()
@@ -449,6 +457,7 @@ class MCPBridgeServer {
         { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args },
         this.timeoutMs,
         this.ipcSecret,
+        controller.signal,
       )
 
       if (response.status === "success") {
@@ -498,6 +507,8 @@ class MCPBridgeServer {
           isError: true,
         } satisfies MCPToolResult,
       }
+    } finally {
+      if (this.inFlight.get(requestId) === controller) this.inFlight.delete(requestId)
     }
   }
 }

@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach, jest } from "bun:test"
+import { describe, test, expect, afterEach, spyOn, jest } from "bun:test"
 import { createConnection } from "node:net"
 import {
   createIPCServer,
@@ -84,6 +84,33 @@ describe("IPCServer", () => {
         }
       })
     }
+    test("releases a pending entry and its timer when the bridge disconnects", async () => {
+      server = createIPCServer({ callMs: 100 })
+      port = await server.start()
+      let routed!: () => void
+      const registered = new Promise<void>(resolve => { routed = resolve })
+      server.getLaneRouter().register("closed", routed)
+      const socket = createConnection({ host: "127.0.0.1", port })
+      await new Promise<void>(resolve => socket.once("connect", resolve))
+      const body = JSON.stringify({ callId: "closed-call", toolName: "bash", args: {} })
+      socket.write(`POST /tool/pending HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${server.getSecret()}\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
+      await registered
+      const entry = (server as any).pendingCalls.get("closed-call")
+      expect(server.getPendingCount()).toBe(1)
+      const clear = spyOn(globalThis, "clearTimeout")
+      try {
+        socket.destroy()
+        for (let i = 0; i < 50 && server.getPendingCount(); i++) {
+          await new Promise(resolve => setTimeout(resolve, 5))
+        }
+        expect(server.getPendingCount()).toBe(0)
+        expect(clear).toHaveBeenCalledWith(entry.timer)
+      } finally {
+        clear.mockRestore()
+      }
+      server.resolveToolResult({ callId: "closed-call", result: "late" })
+      expect(server.getPendingCount()).toBe(0)
+    })
     test("expires a call at the configured limit and names the tool", async () => {
       server = createIPCServer({ callMs: 20 })
       port = await server.start()

@@ -47,12 +47,39 @@ async function bridge(args: string[], pending: (res: ServerResponse) => void) {
     responses.get(message.id)?.(message)
   })
   return {
+    cancel(id: number | string) {
+      child!.stdin.write(JSON.stringify({
+        jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id },
+      }) + "\n")
+    },
     call(id: number | string) {
       const result = new Promise<any>(resolve => responses.set(id, resolve))
       child!.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "bash" } }) + "\n")
       return result
     },
   }
+}
+
+for (const id of [7, "7"]) {
+  test(`cancels only the pending HTTP request for ${typeof id} ids`, async () => {
+    let received!: () => void
+    let closed!: () => void
+    let closedCount = 0
+    const pending = new Promise<void>(resolve => { received = resolve })
+    const gone = new Promise<void>(resolve => { closed = resolve })
+    const client = await bridge([], res => {
+      res.once("close", () => { closedCount++; closed() })
+      received()
+    })
+    const result = client.call(id)
+    await pending
+    client.cancel(typeof id === "number" ? String(id) : Number(id))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(closedCount).toBe(0)
+    client.cancel(id)
+    await gone
+    expect((await result).result.isError).toBe(true)
+  })
 }
 
 test("uses the bridge timeout supplied on the command line", async () => {

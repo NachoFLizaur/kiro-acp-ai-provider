@@ -304,8 +304,10 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
+    let entry!: PendingCallEntry
     const resultPromise = new Promise<ToolExecuteResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (this.pendingCalls.get(callId) !== entry) return
         this.pendingCalls.delete(callId)
         resolve({
           status: "error",
@@ -314,14 +316,24 @@ class IPCServerImpl implements IPCServer {
         })
       }, this.callMs)
 
-      this.pendingCalls.set(callId, { resolve, reject, toolName, timer })
+      entry = { resolve, reject, toolName, timer }
+      this.pendingCalls.set(callId, entry)
     })
+
+    const release = (): void => {
+      if (this.pendingCalls.get(callId) !== entry) return
+      clearTimeout(entry.timer)
+      this.pendingCalls.delete(callId)
+      entry.resolve({ status: "error", code: "TOOL_CANCELLED", error: "Bridge request closed" })
+    }
+    res.once("close", release)
 
     const pendingCall: PendingToolCall = { callId, toolName, args }
     this.laneRouter.route(pendingCall)
 
     const result = await resultPromise
-    respond(res, 200, result)
+    res.off("close", release)
+    if (!res.destroyed) respond(res, 200, result)
   }
 
   // -------------------------------------------------------------------------
