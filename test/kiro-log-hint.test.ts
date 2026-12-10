@@ -248,8 +248,42 @@ describe("readStallHint", () => {
     expect(hint).toBeUndefined()
   })
 
-  test("defaults to the kiro-cli chat log under the system temp directory", () => {
-    expect(kiroChatLogPath()).toBe(join(tmpdir(), "kiro-log", "kiro-chat.log"))
+  test("falls back to the system temp directory without XDG_RUNTIME_DIR", () => {
+    const oldXdg = process.env.XDG_RUNTIME_DIR
+    try {
+      delete process.env.XDG_RUNTIME_DIR
+      expect(kiroChatLogPath()).toBe(join(tmpdir(), "kiro-log", "kiro-chat.log"))
+    } finally {
+      if (oldXdg === undefined) delete process.env.XDG_RUNTIME_DIR
+      else process.env.XDG_RUNTIME_DIR = oldXdg
+    }
+  })
+})
+
+describe("kiroChatLogPath", () => {
+  test.each([
+    ["linux", "relative/xdg-run-test"],
+    ["linux", ""],
+    ["linux", undefined],
+    ["darwin", "/xdg-run-test"],
+    ["win32", "/xdg-run-test"],
+  ])("uses tmpdir on %s with XDG_RUNTIME_DIR=%s", (platform, xdg) => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const oldXdg = process.env.XDG_RUNTIME_DIR
+    const oldTmp = process.env.TMPDIR
+    try {
+      Object.defineProperty(process, "platform", { value: platform })
+      if (xdg === undefined) delete process.env.XDG_RUNTIME_DIR
+      else process.env.XDG_RUNTIME_DIR = xdg
+      process.env.TMPDIR = "/tmp-test-x"
+      expect(kiroChatLogPath()).toBe(join(tmpdir(), "kiro-log", "kiro-chat.log"))
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform)
+      if (oldXdg === undefined) delete process.env.XDG_RUNTIME_DIR
+      else process.env.XDG_RUNTIME_DIR = oldXdg
+      if (oldTmp === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = oldTmp
+    }
   })
 })
 
@@ -338,6 +372,27 @@ describe("stallReason", () => {
     expect(stallReason("ERROR kind: Timeout")).toBe("Timeout")
   })
 
+  test("accepts a 64-character reason", () => {
+    const reason = "A".repeat(64)
+    expect(stallReason(`ERROR kind: ${reason}`)).toBe(reason)
+    expect(stallReason(`ERROR kind: ${reason}Error`)).toBe(reason)
+    expect(stallReason(`ERROR err=${reason}Error`)).toBe(reason)
+  })
+
+  test("rejects a 65-character reason without falling back", () => {
+    const reason = "A".repeat(65)
+    expect(stallReason(`ERROR err=ServiceError { kind: ${reason} }`)).toBeUndefined()
+    expect(stallReason(`ERROR kind: ${reason}Error`)).toBeUndefined()
+    expect(stallReason(`ERROR err=${reason}Error`)).toBeUndefined()
+  })
+
+  test("rejects a multi-kilobyte reason", () => {
+    const reason = "ModelOverloaded" + "A".repeat(4_096)
+    expect(stallReason(`ERROR kind: ${reason}`)).toBeUndefined()
+    expect(stallReason(`ERROR kind: ${reason}Error`)).toBeUndefined()
+    expect(stallReason(`ERROR err=${reason}Error`)).toBeUndefined()
+  })
+
   test("rejects a kind token abutting the truncation marker without falling back", () => {
     expect(stallReason("ERROR kind: ModelOverl...")).toBeUndefined()
     expect(stallReason("ERROR err=ConverseStreamError { kind:ModelOverl...")).toBeUndefined()
@@ -364,6 +419,26 @@ describe("stallReason", () => {
   test("returns undefined for an absent or empty hint", () => {
     expect(stallReason(undefined)).toBeUndefined()
     expect(stallReason("")).toBeUndefined()
+  })
+
+  test("kiroChatLogPath prefers absolute XDG_RUNTIME_DIR over tmpdir on Linux", () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!
+    const oldXdg = process.env.XDG_RUNTIME_DIR
+    const oldTmp = process.env.TMPDIR
+    try {
+      Object.defineProperty(process, "platform", { value: "linux" })
+      process.env.XDG_RUNTIME_DIR = "/xdg-run-test"
+      process.env.TMPDIR = "/tmp-test-x"
+      expect(kiroChatLogPath()).toBe(join("/xdg-run-test", "kiro-log", "kiro-chat.log"))
+      delete process.env.XDG_RUNTIME_DIR
+      expect(kiroChatLogPath()).toBe(join(tmpdir(), "kiro-log", "kiro-chat.log"))
+    } finally {
+      Object.defineProperty(process, "platform", originalPlatform)
+      if (oldXdg === undefined) delete process.env.XDG_RUNTIME_DIR
+      else process.env.XDG_RUNTIME_DIR = oldXdg
+      if (oldTmp === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = oldTmp
+    }
   })
 
   test("never throws for non-string input", () => {

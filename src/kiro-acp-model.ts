@@ -22,7 +22,7 @@ import { interceptSessionAffinity } from "./session-affinity"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
-import { readStallHintDetail } from "./kiro-log-hint"
+import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 
 // ---------------------------------------------------------------------------
@@ -123,8 +123,7 @@ interface SubClientEntry {
 
 /**
  * Stall watchdog settings. A turn is "stalled" when kiro-cli has sent no
- * session/update for `afterMs`; this typically means the model backend is
- * overloaded and kiro-cli is retrying without telling the client.
+ * session/update for `afterMs`; notices attribute overload only with log evidence.
  *
  * @since 3.2.0
  */
@@ -1671,6 +1670,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     /** Distinct id per narrated window so a resumed turn never re-opens a closed part. */
     let stallWindows = 0
     let stallFragmentId: string | null = null
+    let noticeReason: string | undefined = undefined
+    // Turn-level reasons survive output; notice wording must not reuse them.
+    let windowReason: string | undefined = undefined
 
     const clearStallTimer = (): void => {
       if (stallTimer) {
@@ -1690,13 +1692,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
      * stall tick. After the read, check for a closed stream or missing detail
      * before updating either value; in those cases keep the previous pair.
      * The lookup is best-effort and is not run when the watchdog is disabled.
+     * The pre-read window start owns narration: if the window changes, keep
+     * turn-level evidence but omit the window reason.
      */
     const captureStallHint = (): void => {
-      readStallHintDetail(promptStartedAt)
+      const readWindowStart = stallWindowStart
+      readStallHintDetail(readWindowStart ?? promptStartedAt)
         .then((detail) => {
           if (streamClosed || detail === undefined) return
           stallHint = detail.hint
           stallReason = detail.reason
+          if (stallWindowStart === readWindowStart) windowReason = detail.reason
         })
         .catch(() => {
           // The reader never rejects; this guard keeps the promise settled anyway.
@@ -1715,7 +1721,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
       if (stallLive === "reasoning") {
         const silence = formatSeconds(stallNotices * stallAfterMs)
-        const notice = `Kiro: no output for ${silence} - the model may be overloaded and kiro-cli is retrying.`
+        const evidence = windowReason
+        const notice =
+          evidence === undefined
+            ? `Kiro: no output for ${silence} - still waiting for output.`
+            : isOverloadReason(evidence)
+              ? `Kiro: no output for ${silence} - kiro-cli logged ${evidence}; the model may be overloaded and kiro-cli is retrying.`
+              : `Kiro: no output for ${silence} - kiro-cli logged ${evidence}.`
+        const hasNewEvidence = evidence !== undefined && evidence !== noticeReason
         if (stallFragmentId === null) {
           // Close whatever real block is open so the notice never lands inside
           // the model's own text or reasoning; the next real chunk re-opens it.
@@ -1732,8 +1745,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           ensureStreamStarted()
           writePart({ type: "reasoning-start", id: stallFragmentId })
           writePart({ type: "reasoning-delta", id: stallFragmentId, delta: notice })
-        } else {
+          noticeReason = evidence
+        } else if (hasNewEvidence) {
           writePart({ type: "reasoning-delta", id: stallFragmentId, delta: `\n${notice}` })
+          noticeReason = evidence
         }
       }
 
@@ -1748,6 +1763,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       stalledMs += windowMs
       stallWindowStart = null
       stallNotices = 0
+      noticeReason = undefined
+      windowReason = undefined
       return windowMs
     }
 
