@@ -52,6 +52,18 @@ export interface SessionUpdate {
   [key: string]: unknown
 }
 
+/** Return the exact user text confirmed by a steering injection update. */
+export function steeringInjectedContent(update: SessionUpdate): string | undefined {
+  if (update.sessionUpdate === "AgentExecutionSteeringInjected") {
+    return typeof update.content === "string" ? update.content : undefined
+  }
+  const meta = update._meta as { kiro?: { kind?: unknown; content?: unknown } } | undefined
+  if (update.sessionUpdate === "session_info_update" && meta?.kiro?.kind === "steering_injected") {
+    return typeof meta.kiro.content === "string" ? meta.kiro.content : undefined
+  }
+  return undefined
+}
+
 export interface PermissionOption {
   optionId?: string
   /** Fallback identifier when optionId is absent. */
@@ -785,6 +797,15 @@ export class ACPClient {
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
     await this.sendRequest("session/set_mode", { sessionId, modeId })
+  }
+
+  async steer(sessionId: string, text: string): Promise<boolean> {
+    const result = await this.sendRequest("_session/steer", { sessionId, message: text })
+    return typeof result === "object" && result !== null && (result as { queued?: unknown }).queued === true
+  }
+
+  async clearSteers(sessionId: string): Promise<void> {
+    await this.sendRequest("_session/steer/clear", { sessionId })
   }
 
   // -------------------------------------------------------------------------
