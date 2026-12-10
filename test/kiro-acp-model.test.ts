@@ -1,4 +1,4 @@
-import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test"
+import { describe, test, expect, mock, beforeEach, afterEach, spyOn, jest } from "bun:test"
 import { KiroACPLanguageModel, type KiroACPModelConfig } from "../src/kiro-acp-model"
 import { resetAuthCache } from "../src/kiro-auth"
 import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, isKiroNotLoggedInError } from "../src/acp-client"
@@ -6626,5 +6626,310 @@ describe("doStream() - turnWallMs", () => {
     const kiro = kiroOf(partsOfType(parts, "finish")[0])!
     expect(kiro.turnDurationMs).toBeNull()
     expect(typeof kiro.turnWallMs).toBe("number")
+  })
+})
+
+describe("isolated subagent client idle cleanup", () => {
+  const IDLE_MS = 180_000
+  const PENDING_IDLE_MS = 1_800_000
+  const tool: LanguageModelV3FunctionTool = { type: "function", name: "bash", inputSchema: { type: "object" } }
+  let testDir: string
+  let originalXdgDataHome: string | undefined
+  let models: KiroACPLanguageModel[]
+
+  beforeEach(() => {
+    testDir = createTempToolsDir()
+    originalXdgDataHome = process.env.XDG_DATA_HOME
+    process.env.XDG_DATA_HOME = testDir
+    models = []
+    jest.useFakeTimers()
+  })
+
+  function childOptions(): LanguageModelV3CallOptions {
+    return makeCallOptions([{ role: "user", content: [{ type: "text", text: "go" }] }], {
+      tools: [tool],
+      headers: { "x-session-affinity": "child", "x-parent-session-id": "parent" },
+    })
+  }
+
+  function fixture(
+    onPrompt: (opts: PromptOptions, laneRouter: LaneRouter) => Promise<{ stopReason: string }>,
+    overrides: Partial<ACPClient> = {},
+  ) {
+    const cwd = testDir
+    const laneRouter = new LaneRouter()
+    const child = createMockClient({
+      isRunning: mock(() => true),
+      getCwd: mock(() => cwd),
+      getAgentName: mock(() => "agent"),
+      getLaneRouter: mock(() => laneRouter),
+      createSessionToolsFilePath: mock((id: string) => join(cwd, `tools-${id}.json`)),
+      prompt: mock((opts: PromptOptions) => onPrompt(opts, laneRouter)),
+      ...overrides,
+    })
+    const main = createMockClient({
+      getCwd: mock(() => cwd),
+      getAgentName: mock(() => "agent"),
+      clone: mock(() => child),
+    } as unknown as Partial<ACPClient>)
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client: main, stall: { afterMs: 0 } })
+    models.push(model)
+    return { model, child }
+  }
+
+  async function flushMicrotasks(): Promise<void> {
+    for (let i = 0; i < 20; i++) await Promise.resolve()
+  }
+
+  function pendingFixture() {
+    let resolve!: (value: { stopReason: string }) => void
+    let reject!: (error: Error) => void
+    const turn = new Promise<{ stopReason: string }>((res, rej) => { resolve = res; reject = rej })
+    const result = fixture((_opts, laneRouter) => {
+      laneRouter.route({ callId: "tc-long", toolName: "bash", args: { command: "sleep 200" } })
+      return turn
+    })
+    return { ...result, resolve, reject }
+  }
+
+  async function drainToolCalls(model: KiroACPLanguageModel): Promise<void> {
+    const result = await model.doStream(childOptions())
+    const partsPromise = collectStream(result.stream)
+    await flushMicrotasks()
+    jest.advanceTimersByTime(100)
+    const parts = await partsPromise
+    expect(parts.some((part) => part.type === "tool-call")).toBe(true)
+  }
+
+  afterEach(async () => {
+    try {
+      for (const model of models) await model.shutdownSubClients()
+    } finally {
+      jest.clearAllTimers()
+      jest.useRealTimers()
+      if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = originalXdgDataHome
+      rmSync(testDir, { recursive: true, force: true })
+    }
+  })
+
+  test("does not stop the client while a step's stream is still open", async () => {
+    let endStep!: (result: { stopReason: string }) => void
+    const { model, child } = fixture(async (opts) => {
+      opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "thinking" } })
+      return new Promise((resolve) => { endStep = resolve })
+    })
+
+    const result = await model.doStream(childOptions())
+    const parts = collectStream(result.stream)
+    await flushMicrotasks()
+    jest.advanceTimersByTime(10 * 60_000)
+    expect(child.stop).not.toHaveBeenCalled()
+
+    endStep({ stopReason: "end_turn" })
+    await parts
+    jest.advanceTimersByTime(IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("waits longer while a turn waits for tool results", async () => {
+    const { model, child } = pendingFixture()
+    await drainToolCalls(model)
+
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(PENDING_IDLE_MS - IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("starts cleanup when a stream is never consumed", async () => {
+    const { model, child } = fixture(async (opts) => {
+      opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "answer" } })
+      return { stopReason: "end_turn" }
+    })
+    await model.doStream(childOptions())
+    await flushMicrotasks()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("starts cleanup for an unread stream even before the model produces output", async () => {
+    const { model, child } = fixture(() => new Promise(() => {}))
+    await model.doStream(childOptions())
+    await flushMicrotasks()
+    jest.advanceTimersByTime(2 * IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("starts cleanup when a reader abandons a buffered chunk", async () => {
+    const { model, child } = fixture(async (opts) => {
+      opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "answer" } })
+      return { stopReason: "end_turn" }
+    })
+    const result = await model.doStream(childOptions())
+    const reader = result.stream.getReader()
+    await reader.read()
+    await flushMicrotasks()
+    jest.advanceTimersByTime(2 * IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+    await reader.cancel()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("releases a cancelled stream only once", async () => {
+    const { model, child } = fixture(() => new Promise(() => {}))
+    const result = await model.doStream(childOptions())
+    const reader = result.stream.getReader()
+    await reader.cancel()
+    await reader.cancel()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("releases a stream after a prompt error", async () => {
+    const { model, child } = fixture(async () => { throw new Error("prompt failed") })
+    const result = await model.doStream(childOptions())
+    const parts = await collectStream(result.stream)
+    expect(parts.some((part) => part.type === "error")).toBe(true)
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("waits for both overlapping streams before starting cleanup", async () => {
+    const ends: Array<(value: { stopReason: string }) => void> = []
+    const { model, child } = fixture(() => new Promise((resolve) => { ends.push(resolve) }))
+    const first = await model.doStream(childOptions())
+    const firstParts = collectStream(first.stream)
+    const second = await model.doStream(childOptions())
+    const secondParts = collectStream(second.stream)
+    await flushMicrotasks()
+    ends[1]({ stopReason: "end_turn" })
+    await secondParts
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    ends[0]({ stopReason: "end_turn" })
+    await firstParts
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("starts cleanup when isolated session setup throws", async () => {
+    const { model, child } = fixture(async () => ({ stopReason: "end_turn" }), {
+      createSessionWithToolsPath: mock(async () => { throw new Error("session failed") }),
+    })
+    await expect(model.doStream(childOptions())).rejects.toThrow("session failed")
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("uses the normal idle window when a pending prompt settles after stream close", async () => {
+    const { model, child, resolve } = pendingFixture()
+    await drainToolCalls(model)
+    resolve({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    jest.advanceTimersByTime(IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("rechecks pending state when a prompt rejects after stream close", async () => {
+    const { model, child, reject } = pendingFixture()
+    await drainToolCalls(model)
+    reject(new Error("tool timed out"))
+    await flushMicrotasks()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("rechecks a pending prompt that settles after the first idle interval", async () => {
+    const { model, child, resolve } = pendingFixture()
+    await drainToolCalls(model)
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    resolve({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("returns to normal idle cleanup after a tool result resumes the turn", async () => {
+    const { model, child, resolve } = pendingFixture()
+    await drainToolCalls(model)
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    const options = childOptions()
+    options.prompt.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: "tc-long", toolName: "bash", input: "{}" }] })
+    options.prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: "tc-long", toolName: "bash", output: { type: "text", value: "done" } }] })
+    const result = await model.doStream(options)
+    const parts = collectStream(result.stream)
+    resolve({ stopReason: "end_turn" })
+    await parts
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("takes the fresh prompt path for a late result from a settled turn", async () => {
+    let resolve!: (value: { stopReason: string }) => void
+    let prompts = 0
+    const { model, child } = fixture((_opts, laneRouter) => {
+      if (++prompts > 1) return Promise.resolve({ stopReason: "end_turn" })
+      laneRouter.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise((res) => { resolve = res })
+    })
+    await drainToolCalls(model)
+    resolve({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    const options = childOptions()
+    options.prompt.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: "tc-long", toolName: "bash", input: "{}" }] })
+    options.prompt.push({ role: "tool", content: [{ type: "tool-result", toolCallId: "tc-long", toolName: "bash", output: { type: "text", value: "done" } }] })
+    const result = await model.doStream(options)
+    await collectStream(result.stream)
+    expect(child.prompt).toHaveBeenCalledTimes(2)
+  })
+
+  test("keeps a newer pending prompt when an older closed prompt settles", async () => {
+    const ends: Array<(value: { stopReason: string }) => void> = []
+    const { model, child } = fixture((_opts, laneRouter) => {
+      laneRouter.route({ callId: `tc-${ends.length}`, toolName: "bash", args: {} })
+      return new Promise((resolve) => { ends.push(resolve) })
+    })
+    await drainToolCalls(model)
+    await drainToolCalls(model)
+    ends[0]({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    ends[1]({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("removes isolated entries before awaiting client shutdown", async () => {
+    let finishStop!: () => void
+    const stopGate = new Promise<void>((resolve) => { finishStop = resolve })
+    const { model, child } = fixture(() => new Promise(() => {}), { stop: mock(() => stopGate) })
+    const result = await model.doStream(childOptions())
+    const shutdown = model.shutdownSubClients()
+    try {
+      expect(child.stop).toHaveBeenCalledTimes(1)
+      expect((Reflect.get(model, "subClients") as Map<string, unknown>).size).toBe(0)
+      await result.stream.cancel()
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      finishStop()
+      await shutdown
+    }
   })
 })

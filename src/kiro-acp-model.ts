@@ -114,6 +114,13 @@ interface PendingTurnState {
   stallReason: string | undefined
 }
 
+interface SubClientEntry {
+  client: ACPClient
+  model: KiroACPLanguageModel
+  timer: ReturnType<typeof setTimeout> | null
+  openStreams: number
+}
+
 /**
  * Stall watchdog settings. A turn is "stalled" when kiro-cli has sent no
  * session/update for `afterMs`; this typically means the model backend is
@@ -661,6 +668,42 @@ const TOOL_CALL_DEBOUNCE_MS = 100
 // KiroACPLanguageModel
 // ---------------------------------------------------------------------------
 
+function onStreamSettled<T>(source: ReadableStream<T>, onSettled: () => void, unreadMs: number): ReadableStream<T> {
+  const reader = source.getReader()
+  let settled = false
+  let unreadTimer: ReturnType<typeof setTimeout> | null = setTimeout(settle, unreadMs)
+  function settle(): void {
+    if (settled) return
+    settled = true
+    if (unreadTimer) clearTimeout(unreadTimer)
+    unreadTimer = null
+    onSettled()
+  }
+  return new ReadableStream<T>({
+    async pull(controller) {
+      if (unreadTimer) clearTimeout(unreadTimer)
+      unreadTimer = null
+      try {
+        const { done, value } = await reader.read()
+        if (done) {
+          settle()
+          controller.close()
+          return
+        }
+        controller.enqueue(value)
+        if (!settled) unreadTimer = setTimeout(settle, unreadMs)
+      } catch (error) {
+        settle()
+        controller.error(error)
+      }
+    },
+    async cancel(reason) {
+      settle()
+      await reader.cancel(reason)
+    },
+  }, { highWaterMark: 0 }) // No prefetch: each pull must be a real consumer read.
+}
+
 /**
  * LanguageModelV3 implementation backed by kiro-cli via ACP.
  *
@@ -705,11 +748,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Each subagent gets its own process to prevent tool leakage between parent
    * and child sessions that would otherwise share the same kiro-cli process.
    */
-  private subClients = new Map<string, {
-    client: ACPClient
-    model: KiroACPLanguageModel
-    timer: ReturnType<typeof setTimeout> | null
-  }>()
+  private subClients = new Map<string, SubClientEntry>()
 
   /**
    * Cached ephemeral child model (lazy-initialized on first toolless call).
@@ -1382,6 +1421,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private static readonly SUB_CLIENT_IDLE_MS = 180_000
 
+  // Host tools can outlast normal idle cleanup; stopping the client loses the turn.
+  private static readonly SUB_CLIENT_PENDING_IDLE_MS = 1_800_000
+
   /**
    * Route a subagent doStream() call to an isolated KiroACPLanguageModel
    * backed by its own ACPClient (separate kiro-cli process).
@@ -1404,7 +1446,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         effort: this.config.effort,
         stall: this.config.stall,
       })
-      entry = { client, model, timer: null }
+      entry = { client, model, timer: null, openStreams: 0 }
       this.subClients.set(affinityId, entry)
     }
 
@@ -1424,17 +1466,46 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       },
     }
 
-    const result = await entry.model.doStream(isolatedOptions)
-
-    // Schedule cleanup — shutdown isolated client after idle timeout
     const capturedEntry = entry
-    const capturedId = affinityId
-    capturedEntry.timer = setTimeout(() => {
-      void capturedEntry.client.stop()
-      this.subClients.delete(capturedId)
-    }, KiroACPLanguageModel.SUB_CLIENT_IDLE_MS)
+    capturedEntry.openStreams++
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      capturedEntry.openStreams--
+      this.scheduleSubClientCleanup(affinityId, capturedEntry)
+    }
 
-    return result
+    let result: LanguageModelV3StreamResult
+    try {
+      result = await capturedEntry.model.doStream(isolatedOptions)
+    } catch (error) {
+      release()
+      throw error
+    }
+
+    return { ...result, stream: onStreamSettled(result.stream, release, KiroACPLanguageModel.SUB_CLIENT_IDLE_MS) }
+  }
+
+  private scheduleSubClientCleanup(
+    affinityId: string,
+    entry: SubClientEntry,
+  ): void {
+    if (entry.openStreams > 0 || this.subClients.get(affinityId) !== entry) return
+    if (entry.timer) clearTimeout(entry.timer)
+    const pendingDeadline = Date.now() + KiroACPLanguageModel.SUB_CLIENT_PENDING_IDLE_MS
+    const cleanup = (): void => {
+      entry.timer = null
+      if (this.subClients.get(affinityId) !== entry) return
+      const remainingMs = pendingDeadline - Date.now()
+      if (entry.model.pendingTurns.size > 0 && remainingMs > 0) {
+        entry.timer = setTimeout(cleanup, Math.min(KiroACPLanguageModel.SUB_CLIENT_IDLE_MS, remainingMs))
+        return
+      }
+      this.subClients.delete(affinityId)
+      void entry.client.stop()
+    }
+    entry.timer = setTimeout(cleanup, KiroACPLanguageModel.SUB_CLIENT_IDLE_MS)
   }
 
   /**
@@ -1442,11 +1513,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Call this when the parent provider is shutting down.
    */
   async shutdownSubClients(): Promise<void> {
-    for (const [id, entry] of this.subClients) {
+    const entries = [...this.subClients.values()]
+    this.subClients.clear()
+    for (const entry of entries) {
       if (entry.timer) clearTimeout(entry.timer)
       await entry.client.stop()
     }
-    this.subClients.clear()
   }
 
   // -------------------------------------------------------------------------
@@ -1851,6 +1923,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       promptPromise
         .then(async (result) => {
           if (streamClosed) {
+            if (this.pendingTurns.get(sessionId)?.promptPromise === promptPromise) {
+              this.pendingTurns.delete(sessionId)
+            }
             clearStallTimer()
             return
           }
