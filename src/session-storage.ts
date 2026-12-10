@@ -29,6 +29,12 @@ export function getXdgDataHome(): string {
 const APP_DIR = "kiro-acp-ai-provider"
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000
 
+function hasFreshTimestamp(lastUsed: unknown): boolean {
+  if (typeof lastUsed !== "number") return false
+  const age = Date.now() - lastUsed
+  return age >= 0 && age <= SESSION_TTL_MS
+}
+
 function getSessionDir(cwd: string): string {
   const cwdHash = createHash("md5").update(cwd).digest("hex").slice(0, 8)
   return join(getXdgDataHome(), APP_DIR, "sessions", cwdHash)
@@ -104,8 +110,7 @@ export function persistPromptHashes(cwd: string, affinityId: string, hashes: str
 export function loadPromptHashes(cwd: string, affinityId: string): string[] | null {
   try {
     const data = JSON.parse(readFileSync(getPromptHashesFilePath(cwd, affinityId), "utf-8")) as PersistedPromptHashes
-    if (typeof data.lastUsed !== "number" || !Number.isFinite(data.lastUsed)) return null
-    if (Date.now() - data.lastUsed > SESSION_TTL_MS) return null
+    if (!hasFreshTimestamp(data.lastUsed)) return null
     if (!Array.isArray(data.hashes) || !data.hashes.every((h) => typeof h === "string")) return null
     return data.hashes
   } catch {
@@ -123,7 +128,7 @@ export function loadPersistedSession(cwd: string, affinityId?: string): Persiste
     const raw = readFileSync(filePath, "utf-8")
     const data = JSON.parse(raw) as PersistedSession
 
-    if (Date.now() - data.lastUsed > SESSION_TTL_MS) return null
+    if (!hasFreshTimestamp(data.lastUsed)) return null
     if (!data.kiroSessionId || typeof data.kiroSessionId !== "string") return null
 
     return data
