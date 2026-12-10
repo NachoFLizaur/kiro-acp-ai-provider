@@ -58,7 +58,7 @@ The provider translates AI SDK calls into ACP messages sent to a `kiro-cli` subp
 const kiro = createKiroAcp({
   cwd: "/path/to/project",        // Working directory (default: process.cwd())
   model: "claude-sonnet-4.6",     // Default model ID
-  agent: "my-agent",              // Custom agent name (--agent flag)
+  agent: "my-agent",              // Custom agent name (--agent flag); required for host tools
   trustAllTools: true,            // Auto-approve all tool calls
   agentPrompt: "You are a ...",   // Custom system prompt
   contextWindow: 200_000,         // Max context window in tokens (default: 1_000_000)
@@ -77,21 +77,25 @@ const kiro = createKiroAcp({
   sessionId: "previous-id",       // Resume an existing session
   env: { MY_VAR: "value" },       // Extra env vars for kiro-cli
   clientInfo: { name: "my-app", version: "1.0.0" },
-  onPermission: (request) => ({   // Custom permission handler
-    outcome: { outcome: "selected", optionId: "allow_once" },
-  }),
+  onPermission: ({ options }) => {
+    const allow = options.find(o => o.kind === "allow_once")
+    const optionId = allow?.optionId ?? allow?.id
+    return { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } }
+  },
 })
 ```
+
+Without `onPermission`, permission requests are answered with `reject_once` when an `agent` is set and `allow_once` otherwise (cancelled if that option isn't offered); `trustAllTools` does not change this.
 
 ## Session Management
 
 ### Subagent Process Isolation
 
-When the provider receives an `x-parent-session-id` header (indicating a subagent/child session), it spawns a **separate kiro-cli process** for that session. This prevents tool definitions from leaking between parent and child sessions. Isolated processes are auto-cleaned after 3 minutes idle.
+When the provider receives an `x-parent-session-id` header (indicating a subagent/child session), it spawns a **separate kiro-cli process** for that session. This prevents tool definitions from leaking between parent and child sessions. Isolated processes are stopped 3 minutes after their last response stream finishes or is cancelled, or after up to 30 minutes while a turn waits for tool results. A stream left unread for 3 minutes starts the cleanup countdown, but an active reader waiting for model output does not.
 
 ### Session Reset (Revert / Fork)
 
-The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. The full conversation history is replayed as `<context>` text in a single message, since ACP doesn't support native fork/truncate. The replay needs at least one assistant or tool message in the prompt; a prompt that contains only user messages (for example a host compaction checkpoint) is sent using only the latest user message, without replaying earlier history (see Known limitations in the changelog). This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
+The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. Since ACP doesn't support native fork/truncate, fresh reset prompts with assistant/tool messages replay earlier conversation text as `<context>` (images as placeholders), followed by the user messages after the last assistant/tool turn, or the last user message if none follow. User-only prompts send all user messages without replay, with images sent natively. Multiple query messages use `---` separators. This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
 
 ### MCP Timeout
 
@@ -224,6 +228,8 @@ failures remain fail-soft and do not change the turn result.
 
 Tools work through the standard AI SDK contract. The provider includes an MCP bridge that reads tool definitions from a JSON file and relays calls to your application via IPC. Pass custom tools through the AI SDK as usual; the provider handles the MCP bridge plumbing.
 
+Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
+
 ## Image Support
 
 The provider supports images in two paths:
@@ -238,7 +244,7 @@ When a tool (e.g., a file read tool) returns an image, the provider uses a follo
 
 1. The tool result is sent via IPC as text-only (so the MCP bridge flow completes)
 2. The first model response is aborted
-3. A follow-up `session/prompt` is sent with the images as `ContentBlock[]`, including the original user request for context
+3. A follow-up `session/prompt` is sent with the images as `ContentBlock[]`, restating the tool calls' text results and asking the model to continue the task instead of starting over
 
 This is necessary because kiro-cli's MCP tool result path doesn't reliably handle large images; sending them through the user-message path (`session/prompt`) ensures proper image processing.
 
@@ -256,6 +262,8 @@ This is necessary because kiro-cli's MCP tool result path doesn't reliably handl
 - **Tool-returned images**: Uses a follow-up prompt approach which adds ~1-2s latency and an extra synthetic message in kiro-cli's session history
 
 ## Errors
+
+Host function tools without an `agent` raise a `KiroACPError` with `data.reason === KIRO_TOOLS_REQUIRE_AGENT_REASON` (`"tools-require-agent"`, exported from `kiro-acp-ai-provider`); set `agent` in `createKiroAcp` before retrying.
 
 When kiro-cli returns a JSON-RPC `-32603` internal error and `kiro-cli whoami` reports you are logged out, the provider raises an actionable error asking you to re-authenticate with `kiro-cli login` (run `kiro-cli doctor` to help diagnose). Recent kiro-cli stderr is appended to the message to aid diagnosis.
 

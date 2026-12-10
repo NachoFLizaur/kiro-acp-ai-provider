@@ -178,6 +178,7 @@ describe("ensureToolsFileReady (tools file validation)", () => {
     const toolsFile = join(dir, "tools.json")
 
     const client = createMockClient({
+      getAgentName: mock(() => "agent"),
       createSessionToolsFilePath: mock(() => toolsFile),
       getCwd: mock(() => "/tmp/project"),
       getIpcPort: mock(() => 12345),

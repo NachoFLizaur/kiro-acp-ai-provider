@@ -52,13 +52,28 @@ export interface SessionUpdate {
   [key: string]: unknown
 }
 
+export interface PermissionOption {
+  optionId?: string
+  /** Fallback identifier when optionId is absent. */
+  id?: string
+  name?: string
+  label?: string
+  /** ACP permission kind; unknown values are preserved. */
+  kind?: string
+}
+
 export interface PermissionRequest {
+  sessionId?: string
   toolCall: {
     toolCallId: string
-    name: string
-    rawInput?: Record<string, unknown>
+    name?: string | null
+    title?: string | null
+    kind?: string | null
+    status?: string | null
+    rawInput?: unknown
+    [key: string]: unknown
   }
-  options: Array<{ id: string; label: string }>
+  options: PermissionOption[]
 }
 
 export interface PermissionDecision {
@@ -100,7 +115,7 @@ export interface ACPClientOptions {
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
-  /** Default: auto-approve with "allow_always". */
+  /** Without a handler, selects offered reject_once (agent) or allow_once (no agent), else cancels. */
   onPermission?: (request: PermissionRequest) => PermissionDecision
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void
@@ -234,6 +249,9 @@ export class KiroACPConnectionError extends Error {
  * @since 3.3.0
  */
 export const KIRO_NOT_LOGGED_IN_REASON = "not-logged-in" as const
+
+/** Error reason for host tools supplied without a configured agent. */
+export const KIRO_TOOLS_REQUIRE_AGENT_REASON = "tools-require-agent" as const
 
 /**
  * Message written on the initialize / session-new timeout path when whoami
@@ -1461,14 +1479,31 @@ export class ACPClient {
       const decision = this.options.onPermission(request)
       this.sendResponse(id, decision)
     } else {
-      const alwaysOption = request.options.find((o) => o.id === "allow_always")
-      const onceOption = request.options.find((o) => o.id === "allow_once")
-      const optionId = alwaysOption?.id ?? onceOption?.id ?? request.options[0]?.id ?? "allow_once"
-
-      this.sendResponse(id, {
-        outcome: { outcome: "selected", optionId },
-      })
+      const desiredKind = this.options.agent ? "reject_once" : "allow_once"
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, desiredKind))
     }
+  }
+
+  // ACP replies must select an offered option; an unavailable choice is cancelled.
+  private static selectPermissionDecision(
+    request: unknown,
+    desiredKind: "allow_once" | "reject_once",
+  ): PermissionDecision {
+    if (typeof request === "object" && request !== null && !Array.isArray(request)) {
+      const options = (request as { options?: unknown }).options
+      if (Array.isArray(options)) {
+        for (const option of options) {
+          if (typeof option !== "object" || option === null || Array.isArray(option)) continue
+          const optionId = option.optionId ?? option.id
+          if (typeof optionId !== "string") continue
+          const kind = option.kind !== undefined ? option.kind : optionId
+          if (kind === desiredKind) {
+            return { outcome: { outcome: "selected", optionId } }
+          }
+        }
+      }
+    }
+    return { outcome: { outcome: "cancelled" } }
   }
 
   private handleNotification(msg: JsonRpcNotification): void {
