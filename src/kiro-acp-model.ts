@@ -109,7 +109,6 @@ interface PendingTurnState {
   outputCharCount: number
   streamSegment: number
   promptAbort: AbortController
-  /** Conversation the turn belongs to; undefined for one-shot sessions. */
   affinityId?: string
   /** Stall accounting carried across tool-call segments of the same turn. */
   stalledMs: number
