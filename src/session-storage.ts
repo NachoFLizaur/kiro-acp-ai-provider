@@ -104,6 +104,7 @@ export function persistPromptHashes(cwd: string, affinityId: string, hashes: str
 export function loadPromptHashes(cwd: string, affinityId: string): string[] | null {
   try {
     const data = JSON.parse(readFileSync(getPromptHashesFilePath(cwd, affinityId), "utf-8")) as PersistedPromptHashes
+    if (typeof data.lastUsed !== "number" || !Number.isFinite(data.lastUsed)) return null
     if (Date.now() - data.lastUsed > SESSION_TTL_MS) return null
     if (!Array.isArray(data.hashes) || !data.hashes.every((h) => typeof h === "string")) return null
     return data.hashes

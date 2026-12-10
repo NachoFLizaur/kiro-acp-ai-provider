@@ -3,7 +3,7 @@ import { ACPClient, type ACPClientOptions, type PermissionRequest, type Permissi
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-model"
 import type { KiroEffort } from "./kiro-effort"
 import type { AffinityHashStore } from "./session-affinity"
-import { loadPromptHashes, persistPromptHashes } from "./session-storage"
+import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "./session-storage"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -118,7 +118,9 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   // one shared map per provider, never per model.
   const affinityPrompts = new Map<string, string[]>()
   const affinityStore: AffinityHashStore = {
-    load: (key) => loadPromptHashes(clientOptions.cwd, key) ?? undefined,
+    load: (key) => settings.sessionId || loadPersistedSession(clientOptions.cwd, key)
+      ? loadPromptHashes(clientOptions.cwd, key) ?? undefined
+      : undefined,
     save: (key, hashes) => persistPromptHashes(clientOptions.cwd, key, hashes),
   }
 

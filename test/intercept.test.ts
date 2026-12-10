@@ -1,6 +1,6 @@
 import { describe, test, expect, mock, beforeAll, afterAll } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import {
   interceptSessionAffinity,
   hashPromptMessages,
@@ -17,7 +17,8 @@ import type {
 } from "@ai-sdk/provider"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { loadPromptHashes, persistPromptHashes } from "../src/session-storage"
+import { getSessionFilePath, loadPersistedSession, loadPromptHashes, persistPromptHashes, persistSession } from "../src/session-storage"
+import type { AffinityHashStore } from "../src/session-affinity"
 
 // Keep persisted session mappings and prompt hashes out of the real data dir.
 let dataHome: string
@@ -316,6 +317,100 @@ describe("interceptSessionAffinity — persisted hashes after a host restart", (
     persistPromptHashes(cwd, affinity, hashes)
     expect(loadPromptHashes(cwd, affinity)).toEqual(hashes)
     expect(loadPromptHashes(cwd, uniqueAffinity())).toBeNull()
+  })
+})
+
+describe("provider affinity restoration", () => {
+  const first: LanguageModelV3Prompt = [user("first question")]
+  const continued: LanguageModelV3Prompt = [...first, assistant("first answer"), user("next question")]
+
+  function fixture(sessionId?: string) {
+    const cwd = join(dataHome, uniqueAffinity())
+    const affinity = uniqueAffinity()
+    const provider = createKiroAcp({ cwd, sessionId })
+    const client = createMockClient({
+      getCwd: mock(() => cwd),
+      getAgentName: mock(() => "agent"),
+      waitForSessionTools: mock(async () => true),
+      createSessionToolsFilePath: mock((id: string) => join(dataHome, `tools-${id}.json`)),
+      loadSession: mock(async (id: string) => ({
+        sessionId: id,
+        modes: { currentModeId: "agent", availableModes: [] },
+        models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+      })),
+      prompt: mock(async (opts: PromptOptions) => {
+        opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "ok" } })
+        return { stopReason: "end_turn" }
+      }),
+    } as unknown as Partial<ACPClient>)
+    expect(provider.getClient().getCwd()).toBe(cwd)
+    Object.assign(provider.getClient(), client)
+    const model = provider("claude-sonnet-4.6")
+    const options = makeOptions(continued, { headers: { "x-session-affinity": affinity }, tools: [TOOL] })
+    persistPromptHashes(cwd, affinity, hashPromptMessages(first))
+    return { cwd, affinity, provider, client, model, options }
+  }
+
+  test("persisted hashes without a mapping or configured session reset", () => {
+    const { cwd, affinity, model, options } = fixture()
+    expect(loadPersistedSession(cwd, affinity)).toBeNull()
+    const intercepted = (model as unknown as {
+      interceptOptions(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions
+    }).interceptOptions(options)
+    expect(intercepted.headers?.["x-session-reset"]).toBe("true")
+  })
+
+  test.each([
+    ["missing", '{"hashes":["h"]}'],
+    ["non-numeric", '{"hashes":["h"],"lastUsed":"invalid"}'],
+    ["numeric string", `{"hashes":["h"],"lastUsed":"${Date.now()}"}`],
+    ["non-finite", '{"hashes":["h"],"lastUsed":1e400}'],
+  ])("prompt hashes reject a %s lastUsed", (_label, raw) => {
+    const cwd = join(dataHome, uniqueAffinity())
+    const affinity = uniqueAffinity()
+    persistPromptHashes(cwd, affinity, ["h"])
+    writeFileSync(getSessionFilePath(cwd, affinity).replace(/\.json$/, ".prompt.json"), raw)
+    expect(loadPromptHashes(cwd, affinity)).toBeNull()
+  })
+
+  test("createKiroAcp consults and saves the affinity store with the client cwd", () => {
+    const { cwd, affinity, model } = fixture()
+    persistSession(cwd, "saved-session", affinity)
+    const store = (model as unknown as { config: { affinityStore: AffinityHashStore } }).config.affinityStore
+    expect(store.load(affinity)).toEqual(hashPromptMessages(first))
+    store.save(affinity, ["updated"])
+    expect(loadPromptHashes(cwd, affinity)).toEqual(["updated"])
+    expect(loadPromptHashes(join(cwd, "other"), affinity)).toBeNull()
+  })
+
+  test("a successfully restored continuation loads the persisted session and sends only the new turn", async () => {
+    const { cwd, affinity, provider, client, model, options } = fixture()
+    persistSession(cwd, "saved-session", affinity)
+    try {
+      const result = await model.doStream(options)
+      await drainStream(result.stream)
+      expect(client.loadSession).toHaveBeenCalledWith("saved-session", expect.stringContaining(join(dataHome, "tools-")))
+      expect(client.createSessionWithToolsPath).not.toHaveBeenCalled()
+      expect(client.prompt).toHaveBeenCalledTimes(1)
+      expect(result.request?.body).toBe("next question")
+    } finally {
+      await provider.shutdown()
+    }
+  })
+
+  test("a configured session with persisted hashes and no mapping sends only the new turn after loading", async () => {
+    const { cwd, affinity, provider, client, model, options } = fixture("configured-session")
+    expect(loadPersistedSession(cwd, affinity)).toBeNull()
+    try {
+      const result = await model.doStream(options)
+      await drainStream(result.stream)
+      expect(client.loadSession).toHaveBeenCalledWith("configured-session", expect.stringContaining(join(dataHome, "tools-")))
+      expect(client.createSessionWithToolsPath).not.toHaveBeenCalled()
+      expect(client.prompt).toHaveBeenCalledTimes(1)
+      expect(result.request?.body).toBe("next question")
+    } finally {
+      await provider.shutdown()
+    }
   })
 })
 
