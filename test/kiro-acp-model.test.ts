@@ -6,6 +6,7 @@ import type { ACPClient, ACPSession, SessionUpdate, PromptOptions } from "../src
 import { InstructionDeliveryLedger, INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT, type InstructionDeliveryToken } from "../src/delivery-ledger"
 import type { IPCServer, PendingToolCall, ToolResultRequest } from "../src/ipc-server"
 import { LaneRouter } from "../src/lane-router"
+import { deriveToolTimeLimits } from "../src/tool-time-limit"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes, persistSession } from "../src/session-storage"
 import { hashPromptMessages } from "../src/session-affinity"
 import type {
@@ -72,6 +73,7 @@ function createMockClient(
   let ensureClientLock: Promise<void> = Promise.resolve()
   return {
     startedToolless: false,
+    toolTimeLimits: deriveToolTimeLimits(),
     withEnsureClientLock: mock(async <T,>(fn: () => Promise<T>): Promise<T> => {
       const previousLock = ensureClientLock
       let releaseLock!: () => void
@@ -7257,7 +7259,7 @@ describe("stall notice", () => {
 
 describe("isolated subagent client idle cleanup", () => {
   const IDLE_MS = 180_000
-  const PENDING_IDLE_MS = 1_800_000
+  const PENDING_IDLE_MS = deriveToolTimeLimits().holdMs
   const tool: LanguageModelV3FunctionTool = { type: "function", name: "bash", inputSchema: { type: "object" } }
   let testDir: string
   let originalXdgDataHome: string | undefined
@@ -7367,6 +7369,19 @@ describe("isolated subagent client idle cleanup", () => {
     jest.advanceTimersByTime(IDLE_MS)
     expect(child.stop).not.toHaveBeenCalled()
     jest.advanceTimersByTime(PENDING_IDLE_MS - IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("uses the isolated client's configured hold limit", async () => {
+    const holdMs = 2 * IDLE_MS + 1_000
+    const { model, child } = fixture((_opts, router) => {
+      router.route({ callId: "tc-custom", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    }, { toolTimeLimits: { ...deriveToolTimeLimits(), holdMs } })
+    await drainToolCalls(model)
+    jest.advanceTimersByTime(holdMs - 1)
     expect(child.stop).not.toHaveBeenCalled()
     jest.advanceTimersByTime(1)
     expect(child.stop).toHaveBeenCalledTimes(1)

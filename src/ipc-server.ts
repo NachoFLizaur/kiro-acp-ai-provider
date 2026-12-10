@@ -13,6 +13,7 @@ import * as http from "node:http"
 import type * as net from "node:net"
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { LaneRouter } from "./lane-router"
+import { deriveToolTimeLimits } from "./tool-time-limit"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -51,6 +52,7 @@ export interface ToolExecuteResponse {
 
 export interface IPCServerOptions {
   host?: string
+  callMs?: number
 }
 
 export interface IPCServer {
@@ -106,7 +108,6 @@ interface PendingCallEntry {
   timer: ReturnType<typeof setTimeout>
 }
 
-const PENDING_CALL_TIMEOUT_MS = 300_000
 const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
 const MAX_PENDING_CALLS = 1_000
 
@@ -114,6 +115,7 @@ class IPCServerImpl implements IPCServer {
   private server: http.Server | null = null
   private port: number | null = null
   private readonly host: string
+  private readonly callMs: number
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
   private readonly laneRouter = new LaneRouter()
@@ -121,6 +123,7 @@ class IPCServerImpl implements IPCServer {
 
   constructor(options: IPCServerOptions = {}) {
     this.host = options.host ?? "127.0.0.1"
+    this.callMs = options.callMs ?? deriveToolTimeLimits().callMs
     this.secret = randomBytes(32).toString("hex")
   }
 
@@ -306,10 +309,10 @@ class IPCServerImpl implements IPCServer {
         this.pendingCalls.delete(callId)
         resolve({
           status: "error",
-          error: "Tool call timed out waiting for result from harness",
+          error: `Tool "${toolName}" did not finish within the ${this.callMs % 60_000 === 0 ? `${this.callMs / 60_000}-minute` : `${Math.round(this.callMs / 1_000)}-second`} tool time limit (mcpTimeout)`,
           code: "TOOL_TIMEOUT",
         })
-      }, PENDING_CALL_TIMEOUT_MS)
+      }, this.callMs)
 
       this.pendingCalls.set(callId, { resolve, reject, toolName, timer })
     })

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
 import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
 import { createIPCServer, type IPCServer } from "./ipc-server"
+import { deriveToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
@@ -124,7 +125,7 @@ export interface ACPClientOptions {
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void
   clientInfo?: { name: string; version: string; title?: string }
-  /** MCP tool call timeout in minutes (default: 30). */
+  /** Time limit for one tool call, in minutes (default: 45). */
   mcpTimeout?: number
 }
 
@@ -407,6 +408,7 @@ export interface AcpStdioMcpServer {
 
 export class ACPClient {
   private readonly options: ACPClientOptions
+  private readonly limits: ReturnType<typeof deriveToolTimeLimits>
   private process: ChildProcess | null = null
   private readline: ReadlineInterface | null = null
   private nextId = 0
@@ -459,6 +461,7 @@ export class ACPClient {
       mcpBridgePath: this.resolveBridgePath(),
       toolsFilePath,
       cwd: this.options.cwd,
+      timeoutMs: this.limits.bridgeMs,
     })
     return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env: [] }]
   }
@@ -476,6 +479,11 @@ export class ACPClient {
 
   constructor(options: ACPClientOptions) {
     this.options = options
+    this.limits = deriveToolTimeLimits(options.mcpTimeout)
+  }
+
+  get toolTimeLimits(): Readonly<ReturnType<typeof deriveToolTimeLimits>> {
+    return this.limits
   }
 
   // -------------------------------------------------------------------------
@@ -496,7 +504,7 @@ export class ACPClient {
     }
 
     // IPC server must start BEFORE setupAgentConfig so we have the port
-    this.ipcServer = createIPCServer()
+    this.ipcServer = createIPCServer({ callMs: this.limits.callMs })
     this.ipcPort = await this.ipcServer.start()
 
     if (this.options.agent) {

@@ -1473,9 +1473,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private static readonly SUB_CLIENT_IDLE_MS = 180_000
 
-  // Host tools can outlast normal idle cleanup; stopping the client loses the turn.
-  private static readonly SUB_CLIENT_PENDING_IDLE_MS = 1_800_000
-
   /**
    * Route a subagent doStream() call to an isolated KiroACPLanguageModel
    * backed by its own ACPClient (separate kiro-cli process).
@@ -1545,7 +1542,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   ): void {
     if (entry.openStreams > 0 || this.subClients.get(affinityId) !== entry) return
     if (entry.timer) clearTimeout(entry.timer)
-    const pendingDeadline = Date.now() + KiroACPLanguageModel.SUB_CLIENT_PENDING_IDLE_MS
+    const pendingDeadline = Date.now() + entry.client.toolTimeLimits.holdMs
     const cleanup = (): void => {
       entry.timer = null
       if (this.subClients.get(affinityId) !== entry) return

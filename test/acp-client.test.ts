@@ -30,6 +30,14 @@ import { tmpdir } from "node:os"
 
 describe("ACPClient", () => {
   describe("constructor and options", () => {
+    test("computes tool timers once and passes the option to clones", () => {
+      const options = { cwd: tmpdir(), mcpTimeout: 0.5 }
+      const client = new ACPClient(options)
+      expect(client.toolTimeLimits.callMs).toBe(30_000)
+      expect(client.clone().toolTimeLimits).toEqual(client.toolTimeLimits)
+      options.mcpTimeout = 1
+      expect(client.toolTimeLimits.callMs).toBe(30_000)
+    })
     test("stores options correctly", () => {
       const opts: ACPClientOptions = {
         cwd: "/tmp/test",
@@ -46,6 +54,12 @@ describe("ACPClient", () => {
   })
 
   describe("isRunning()", () => {
+    test("session prompts do not have an ACP request timeout", async () => {
+      const client = new ACPClient({ cwd: tmpdir() })
+      const send = spyOn(client as any, "sendRequest").mockResolvedValue({ stopReason: "end_turn" })
+      await client.prompt({ sessionId: "s", prompt: [], onUpdate: () => {} })
+      expect(send.mock.calls[0]?.[2]).toBe(0)
+    })
     test("returns false before start", () => {
       const client = new ACPClient({ cwd: "/tmp" })
       expect(client.isRunning()).toBe(false)
@@ -2135,6 +2149,7 @@ describe("own bridge permission policy", () => {
       const session = await client.createSessionWithToolsPath(toolsPath)
       const request = spies.processes[0]!.requests.filter((r) => r.method === "session/new").at(-1)!
       const servers = request.params!.mcpServers as Array<{ name: string }>
+      expect((servers[0] as unknown as { args: string[] }).args.slice(-2)).toEqual(["--timeout-ms", "2730000"])
       sessions.push({ sessionId: session.sessionId, serverName: servers[0]!.name })
     }
     return { a: sessions[0]!, b: sessions[1]! }

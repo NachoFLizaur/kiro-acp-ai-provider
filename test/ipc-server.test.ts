@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach } from "bun:test"
+import { describe, test, expect, afterEach, jest } from "bun:test"
 import { createConnection } from "node:net"
 import {
   createIPCServer,
@@ -61,6 +61,44 @@ describe("IPCServer", () => {
   // -------------------------------------------------------------------------
 
   describe("start()", () => {
+    for (const [callMs, label] of [[60_000, "1-minute"], [61_000, "61-second"], [90_000, "90-second"]] as const) {
+      test(`formats the ${callMs} ms limit as ${label}`, async () => {
+        server = createIPCServer({ callMs })
+        port = await server.start()
+        let routed!: () => void
+        const registered = new Promise<void>(resolve => { routed = resolve })
+        server.getLaneRouter().register("formatted", routed)
+        jest.useFakeTimers()
+        try {
+          const pending = httpRequest(port, "POST", "/tool/pending", {
+            callId: "formatted", toolName: "bash", args: {},
+          }, server.getSecret())
+          await registered
+          jest.advanceTimersByTime(callMs)
+          expect((await pending).body).toEqual({
+            status: "error", code: "TOOL_TIMEOUT",
+            error: `Tool "bash" did not finish within the ${label} tool time limit (mcpTimeout)`,
+          })
+        } finally {
+          jest.useRealTimers()
+        }
+      })
+    }
+    test("expires a call at the configured limit and names the tool", async () => {
+      server = createIPCServer({ callMs: 20 })
+      port = await server.start()
+      server.getLaneRouter().register("limit", () => {})
+      const response = await httpRequest(port, "POST", "/tool/pending", {
+        callId: "limited", toolName: "bash", args: {},
+      }, server.getSecret())
+      expect(response.body).toEqual({
+        status: "error", code: "TOOL_TIMEOUT",
+        error: 'Tool "bash" did not finish within the 0-second tool time limit (mcpTimeout)',
+      })
+      expect(server.getPendingCount()).toBe(0)
+      server.resolveToolResult({ callId: "limited", result: "late" })
+      expect(server.getPendingCount()).toBe(0)
+    })
     test("starts on a random port and returns the port number", async () => {
       server = createIPCServer()
       port = await server.start()

@@ -80,10 +80,12 @@ export function mcpServerEntry(options: {
   mcpBridgePath: string
   toolsFilePath: string
   cwd: string
+  timeoutMs?: number
 }): McpServerConfigEntry {
   return {
     command: "node",
-    args: [options.mcpBridgePath, "--tools", options.toolsFilePath],
+    args: [options.mcpBridgePath, "--tools", options.toolsFilePath,
+      ...(options.timeoutMs !== undefined ? ["--timeout-ms", String(options.timeoutMs)] : [])],
     cwd: options.cwd,
   }
 }

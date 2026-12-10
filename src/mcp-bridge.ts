@@ -69,10 +69,13 @@ interface MCPToolResult {
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
-function parseArgs(): { toolsPath: string; cwd: string } {
+const DEFAULT_HTTP_TIMEOUT_MS = 310_000
+
+function parseArgs(): { toolsPath: string; cwd: string; timeoutMs: number } {
   const args = process.argv.slice(2)
   let toolsPath = ""
   let cwd = process.cwd()
+  let timeoutMs = DEFAULT_HTTP_TIMEOUT_MS
 
   for (let i = 0; i < args.length; i++) {
     switch (args[i]) {
@@ -82,6 +85,11 @@ function parseArgs(): { toolsPath: string; cwd: string } {
       case "--cwd":
         cwd = args[++i] ?? process.cwd()
         break
+      case "--timeout-ms": {
+        const value = Number(args[++i])
+        if (Number.isInteger(value) && value > 0 && value <= 2_147_483_647) timeoutMs = value
+        break
+      }
     }
   }
 
@@ -90,7 +98,7 @@ function parseArgs(): { toolsPath: string; cwd: string } {
     process.exit(1)
   }
 
-  return { toolsPath, cwd }
+  return { toolsPath, cwd, timeoutMs }
 }
 
 // ---------------------------------------------------------------------------
@@ -125,7 +133,7 @@ function loadToolsFile(toolsPath: string): MCPToolsFile {
 // HTTP client for IPC delegation
 // ---------------------------------------------------------------------------
 
-function httpPost(url: string, body: unknown, timeoutMs: number = 310_000, authToken?: string): Promise<ToolExecuteResponse> {
+function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: string): Promise<ToolExecuteResponse> {
   const MAX_RESPONSE_SIZE = 10 * 1024 * 1024 // 10 MB
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body)
@@ -201,7 +209,8 @@ class MCPBridgeServer {
   private ipcHealthy = false
   private initialized = false
 
-  constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string) {
+  constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
+    private readonly timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
     this.tools = tools
     this.cwd = cwd
     this.toolsPath = toolsPath
@@ -438,7 +447,7 @@ class MCPBridgeServer {
       const response = await httpPost(
         `http://127.0.0.1:${this.ipcPort}/tool/pending`,
         { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args },
-        310_000,
+        this.timeoutMs,
         this.ipcSecret,
       )
 
@@ -542,7 +551,7 @@ function watchToolsFile(toolsPath: string, server: MCPBridgeServer): void {
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  const { toolsPath, cwd } = parseArgs()
+  const { toolsPath, cwd, timeoutMs } = parseArgs()
 
   log("info", `Starting MCP bridge server (cwd: ${cwd})`)
   log("info", `Tools file: ${toolsPath}`)
@@ -550,7 +559,7 @@ async function main(): Promise<void> {
   const toolsFile = loadToolsFile(toolsPath)
   const effectiveCwd = toolsFile.cwd ?? cwd
 
-  const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret)
+  const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret, timeoutMs)
 
   watchToolsFile(toolsPath, server)
 
