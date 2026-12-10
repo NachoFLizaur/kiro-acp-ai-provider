@@ -567,7 +567,7 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
   }
 }
 
-// Session resets lose kiro-cli history, so replay it as context for the fresh user query.
+// Created and reset sessions need ordered history before the current query.
 function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
