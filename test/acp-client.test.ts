@@ -2228,6 +2228,19 @@ describe("own bridge permission policy", () => {
     })
   })
 
+  test("built-in write without metadata is rejected instead of selecting allow_always", async () => {
+    const { a } = await setup()
+    const request: PermissionRequest = {
+      sessionId: a.sessionId,
+      toolCall: {
+        toolCallId: "tc-write", title: "write", rawInput: { path: "example.txt", content: "hello" },
+      },
+      options,
+    }
+
+    expect(await askPermission(request)).toEqual({ outcome: { outcome: "selected", optionId: "deny" } })
+  })
+
   test("unknown server falls through to default rejection", async () => {
     const { a } = await setup()
 
