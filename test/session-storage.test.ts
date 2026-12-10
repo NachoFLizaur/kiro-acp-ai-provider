@@ -2,7 +2,7 @@ import { describe, test, expect, beforeEach, afterEach } from "bun:test"
 import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir, homedir } from "node:os"
-import { getSessionFilePath, persistSession, loadPersistedSession, getXdgDataHome } from "../src/session-storage"
+import { getSessionFilePath, persistSession, loadPersistedSession, getXdgDataHome, persistPromptHashes, loadPromptHashes } from "../src/session-storage"
 
 describe("session-storage", () => {
   let testDir: string
@@ -72,6 +72,42 @@ describe("session-storage", () => {
     expect(typeof loaded!.lastUsed).toBe("number")
     expect(loaded!.lastUsed).toBeGreaterThan(0)
   })
+
+  for (const record of ["session", "prompt hashes"] as const) {
+    const now = 1_800_000_000_000
+    const ttl = 24 * 60 * 60 * 1000
+    test.each([
+      ["missing", "", false],
+      ["non-numeric", '"invalid"', false],
+      ["numeric string", `"${now}"`, false],
+      ["null", "null", false],
+      ["boolean", "true", false],
+      ["object", "{}", false],
+      ["non-finite", "1e400", false],
+      ["future", `${now + 1}`, false],
+      ["expired", `${now - ttl - 1}`, false],
+      ["current", `${now}`, true],
+      ["recent", `${now - 1}`, true],
+      ["TTL boundary", `${now - ttl}`, true],
+    ])(`${record} timestamp: %s`, (_label, timestamp, valid) => {
+      const realNow = Date.now
+      Date.now = () => now
+      try {
+        const cwd = "/project/timestamp"
+        const affinity = "timestamp"
+        persistSession(cwd, "saved-session", affinity)
+        persistPromptHashes(cwd, affinity, ["hash"])
+        const file = getSessionFilePath(cwd, affinity)
+        const fields = record === "session" ? '"kiroSessionId":"saved-session"' : '"hashes":["hash"]'
+        writeFileSync(record === "session" ? file : file.replace(/\.json$/, ".prompt.json"),
+          `{${fields}${timestamp ? `,"lastUsed":${timestamp}` : ""}}`)
+        const loaded = record === "session" ? loadPersistedSession(cwd, affinity) : loadPromptHashes(cwd, affinity)
+        expect(loaded !== null).toBe(valid)
+      } finally {
+        Date.now = realNow
+      }
+    })
+  }
 
   test("loadPersistedSession returns null for stale session", () => {
     // Arrange — persist a session, then manually overwrite with a stale timestamp

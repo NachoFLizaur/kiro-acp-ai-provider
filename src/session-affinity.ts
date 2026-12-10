@@ -79,29 +79,33 @@ export function diverged(prev: string[], msgs: string[]): boolean {
   return false
 }
 
-/**
- * Session-affinity/reset intercept, applied as a pre-step to
- * `doStream`/`doGenerate`.
- *
- * Behavior:
- * - No `x-session-affinity` header → returns `options` UNCHANGED (same
- *   reference); zero impact on AI SDK consumers that don't set it.
- * - Toolless calls are "ephemeral": tracked under `<affinity>:ephemeral` and
- *   the `x-session-affinity` header is rewritten to that key so downstream
- *   bookkeeping isolates them from the tooled conversation.
- * - A reset (`x-session-reset: "true"`) is signaled when (a) the tracked
- *   key's new messages diverge from the previous prefix, or (b) the FIRST
- *   tracked call already contains assistant/tool history (e.g. the host
- *   restarted mid-conversation, or a fork/revert landed on a fresh key).
- * - Pure continuation on a non-ephemeral key returns the ORIGINAL options
- *   object untouched — preserves reference equality.
- *
- * @param prompts Provider-level shared affinity state: tracked message hashes
- *                per affinity key. Mutated on every intercepted call.
- */
+/** Persistence for tracked message hashes, so they survive a host restart. */
+export interface AffinityHashStore {
+  load(key: string): string[] | undefined
+  save(key: string, hashes: string[]): void
+}
+
+function restoredPrefix(
+  store: AffinityHashStore | undefined,
+  key: string,
+  prompt: LanguageModelV3Prompt,
+  msgs: string[],
+): string[] | undefined {
+  const stored = store?.load(key)
+  if (!stored || stored.length === 0 || diverged(stored, msgs)) return undefined
+  const turn = prompt.filter((m) => m.role !== "system")
+  let i = turn.length - 1
+  if (i < 0 || turn[i].role !== "user") return undefined
+  while (i >= 0 && turn[i].role === "user") i--
+  return i < 0 || turn[i].role === "assistant" ? stored : undefined
+}
+
+/** Restore stored prefixes before mutation; invalid prefixes use first-call resets.
+ * Without a store, or for toolless keys, restoration is disabled. */
 export function interceptSessionAffinity(
   options: LanguageModelV3CallOptions,
   prompts: Map<string, string[]>,
+  store?: AffinityHashStore,
 ): LanguageModelV3CallOptions {
   const affinity = options.headers?.["x-session-affinity"]
   if (typeof affinity !== "string") return options
@@ -112,10 +116,11 @@ export function interceptSessionAffinity(
   const key = ephemeral ? `${affinity}:ephemeral` : affinity
 
   const msgs = hashPromptMessages(options.prompt)
-  const prev = prompts.get(key)
+  const prev = prompts.get(key) ?? (ephemeral ? undefined : restoredPrefix(store, key, options.prompt, msgs))
   const hasHistory = options.prompt.some((m) => m.role === "assistant" || m.role === "tool")
   const reset = prev ? diverged(prev, msgs) : hasHistory
   prompts.set(key, msgs)
+  if (!ephemeral) store?.save(key, msgs)
 
   if (!reset && !ephemeral) return options
 

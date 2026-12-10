@@ -29,6 +29,12 @@ export function getXdgDataHome(): string {
 const APP_DIR = "kiro-acp-ai-provider"
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000
 
+function hasFreshTimestamp(lastUsed: unknown): boolean {
+  if (typeof lastUsed !== "number") return false
+  const age = Date.now() - lastUsed
+  return age >= 0 && age <= SESSION_TTL_MS
+}
+
 function getSessionDir(cwd: string): string {
   const cwdHash = createHash("md5").update(cwd).digest("hex").slice(0, 8)
   return join(getXdgDataHome(), APP_DIR, "sessions", cwdHash)
@@ -74,17 +80,49 @@ export function clearPersistedSession(cwd: string, affinityId?: string): void {
   }
 }
 
-/**
- * Load a persisted session from disk.
- * Returns null if missing, invalid, or older than 24 hours.
- */
+interface PersistedPromptHashes {
+  hashes: string[]
+  lastUsed: number
+}
+
+function getPromptHashesFilePath(cwd: string, affinityId: string): string {
+  return getSessionFilePath(cwd, affinityId).replace(/\.json$/, ".prompt.json")
+}
+
+/** Persist restart-continuation fingerprints without storing message text. */
+export function persistPromptHashes(cwd: string, affinityId: string, hashes: string[]): void {
+  try {
+    const filePath = getPromptHashesFilePath(cwd, affinityId)
+    mkdirSync(join(filePath, ".."), { recursive: true, mode: 0o700 })
+    const data: PersistedPromptHashes = { hashes, lastUsed: Date.now() }
+    const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
+    renameSync(tmpPath, filePath)
+  } catch {
+    // Best-effort
+  }
+}
+
+/** Always reject disk timestamps outside the past 24 hours before restoration; return null. */
+export function loadPromptHashes(cwd: string, affinityId: string): string[] | null {
+  try {
+    const data = JSON.parse(readFileSync(getPromptHashesFilePath(cwd, affinityId), "utf-8")) as PersistedPromptHashes
+    if (!hasFreshTimestamp(data.lastUsed)) return null
+    if (!Array.isArray(data.hashes) || !data.hashes.every((h) => typeof h === "string")) return null
+    return data.hashes
+  } catch {
+    return null
+  }
+}
+
+/** Always reject disk timestamps outside the past 24 hours before restoration; return null. */
 export function loadPersistedSession(cwd: string, affinityId?: string): PersistedSession | null {
   try {
     const filePath = getSessionFilePath(cwd, affinityId)
     const raw = readFileSync(filePath, "utf-8")
     const data = JSON.parse(raw) as PersistedSession
 
-    if (Date.now() - data.lastUsed > SESSION_TTL_MS) return null
+    if (!hasFreshTimestamp(data.lastUsed)) return null
     if (!data.kiroSessionId || typeof data.kiroSessionId !== "string") return null
 
     return data
