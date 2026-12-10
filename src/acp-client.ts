@@ -9,7 +9,7 @@ import { dirname, join, isAbsolute } from "node:path"
 import { existsSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
-import { generateAgentConfig, generateToollessAgentConfig, getMcpServerName, writeAgentConfig, removeAgentConfig } from "./agent-config"
+import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
@@ -74,6 +74,10 @@ export interface PermissionRequest {
     [key: string]: unknown
   }
   options: PermissionOption[]
+  _meta?: {
+    mcpToolIdentity?: { serverName?: string; toolName?: string }
+    [key: string]: unknown
+  }
 }
 
 export interface PermissionDecision {
@@ -115,7 +119,7 @@ export interface ACPClientOptions {
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
-  /** Without a handler, selects offered reject_once (agent) or allow_once (no agent), else cancels. */
+  /** Bypassed for own-bridge requests, which allow once if offered, otherwise cancel. */
   onPermission?: (request: PermissionRequest) => PermissionDecision
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void
@@ -393,6 +397,14 @@ function ensureMcpTimeoutSetting(value: string): Promise<void> {
   return attempt
 }
 
+/** One stdio MCP server entry in a `session/new` / `session/load` request. */
+export interface AcpStdioMcpServer {
+  name: string
+  command: string
+  args: string[]
+  env: Array<{ name: string; value: string }>
+}
+
 export class ACPClient {
   private readonly options: ACPClientOptions
   private process: ChildProcess | null = null
@@ -439,11 +451,18 @@ export class ACPClient {
    */
   private agentConfigPath: string | null = null
 
-  /**
-   * Mutex for serializing agent config rewrites + session creation.
-   * Prevents race where model A rewrites config, model B overwrites it,
-   * then model A creates a session reading model B's config.
-   */
+  private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
+
+  private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
+    if (!this.options.agent) return []
+    const entry = mcpServerEntry({
+      mcpBridgePath: this.resolveBridgePath(),
+      toolsFilePath,
+      cwd: this.options.cwd,
+    })
+    return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env: [] }]
+  }
+
   private sessionCreationLock: Promise<void> = Promise.resolve()
 
   /**
@@ -463,13 +482,6 @@ export class ACPClient {
   // Lifecycle
   // -------------------------------------------------------------------------
 
-  /**
-   * Spawn kiro-cli acp and perform the initialize handshake.
-   *
-   * @param toolsFilePath - Optional path to a populated tools file. When
-   *   provided, the agent config points to this file from the start so the
-   *   MCP bridge sees the full tool set on its first query.
-   */
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
     this.stderrBuffer = ""
@@ -659,6 +671,7 @@ export class ACPClient {
     this.toolsReadyListeners.clear()
     this.availableTools = []
     this.sessionTools.clear()
+    this.sessionMcpEntries.clear()
     this.startedToolless = false
 
     const ipcServer = this.ipcServer
@@ -705,36 +718,38 @@ export class ACPClient {
   // -------------------------------------------------------------------------
 
   async createSession(): Promise<ACPSession> {
-    // No agent config rewrite — tools files are kept alive (not deleted
-    // on cleanup), so any existing config still references a valid bridge.
-    // Writing a toolless config here would race with createSessionWithToolsPath
-    // and clobber the MCP bridge definition for concurrent sessions.
     return this.sendNewSession()
   }
 
-  private async sendNewSession(): Promise<ACPSession> {
+  private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
     const result = await this.sendRequest("session/new", {
       cwd: this.options.cwd,
-      mcpServers: [],
+      mcpServers,
     })
     const session = result as ACPSession
     if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
       throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
     }
+    this.sessionMcpEntries.set(session.sessionId, mcpServers)
     return session
   }
 
-  async loadSession(sessionId: string): Promise<ACPSession> {
+  // Restate this session's recorded bridge unless a new tools file replaces it.
+  async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
+    const mcpServers: AcpStdioMcpServer[] = toolsFilePath
+      ? this.mcpEntriesForToolsFile(toolsFilePath)
+      : (this.sessionMcpEntries.get(sessionId) ?? [])
     const result = await this.sendRequest("session/load", {
       sessionId,
       cwd: this.options.cwd,
-      mcpServers: [],
+      mcpServers,
     })
     const session = result as ACPSession
     if (!session || typeof session !== "object") {
       throw new KiroACPError("Invalid response from session/load: expected object", -1)
     }
     if (!session.sessionId) session.sessionId = sessionId
+    this.sessionMcpEntries.set(session.sessionId, mcpServers)
     return session
   }
 
@@ -977,11 +992,6 @@ export class ACPClient {
     }
   }
 
-  /**
-   * Atomically rewrite the agent config to point to a different tools file,
-   * then create a new session. Protected by a mutex to prevent concurrent
-   * model instances from interfering.
-   */
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
     const previousLock = this.sessionCreationLock
     let releaseLock: () => void
@@ -991,20 +1001,7 @@ export class ACPClient {
 
     try {
       await previousLock
-
-      if (this.options.agent) {
-        const bridgePath = this.resolveBridgePath()
-        const config = generateAgentConfig({
-          name: this.uniqueAgentName,
-          mcpBridgePath: bridgePath,
-          toolsFilePath,
-          cwd: this.options.cwd,
-          prompt: this.options.agentPrompt,
-        })
-        this.agentConfigPath = writeAgentConfig(this.options.cwd, this.options.agent, config, this.instanceId)
-      }
-
-      return await this.sendNewSession()
+      return await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath))
     } finally {
       releaseLock!()
     }
@@ -1153,19 +1150,10 @@ export class ACPClient {
   // Internal: Agent config setup
   // -------------------------------------------------------------------------
 
-  /**
-   * Generate and write the agent config file.
-   *
-   * When a populated tools file path is provided, the config points directly
-   * to it. Otherwise creates a placeholder (safe because createSessionWithToolsPath
-   * rewrites the config before any session is created).
-   */
+  // Keep the shared config server-free; each session registers its own bridge.
   private setupAgentConfig(populatedToolsFilePath?: string): void {
-    const bridgePath = this.resolveBridgePath()
-
-    let toolsFile: string
     if (populatedToolsFilePath) {
-      toolsFile = populatedToolsFilePath
+      const toolsFile = populatedToolsFilePath
       // Inject ipcPort and ipcSecret if the model wrote tools before start() was called
       if (this.ipcPort != null) {
         try {
@@ -1183,25 +1171,12 @@ export class ACPClient {
           // Will be handled by writeToolsFile later
         }
       }
-    } else {
-      // No tools provided (e.g., title generation call) — write a toolless config
-      // so kiro-cli doesn't spawn a dead MCP bridge that blocks later tool loading.
-      const config = generateToollessAgentConfig({
-        name: this.uniqueAgentName,
-        prompt: this.options.agentPrompt,
-      })
-      this.agentConfigPath = writeAgentConfig(this.options.cwd, this.options.agent!, config, this.instanceId)
-      return // Early return — no MCP bridge needed for toolless startup
     }
 
-    const config = generateAgentConfig({
+    const config = generateToollessAgentConfig({
       name: this.uniqueAgentName,
-      mcpBridgePath: bridgePath,
-      toolsFilePath: toolsFile,
-      cwd: this.options.cwd,
       prompt: this.options.agentPrompt,
     })
-
     this.agentConfigPath = writeAgentConfig(this.options.cwd, this.options.agent!, config, this.instanceId)
   }
 
@@ -1475,6 +1450,18 @@ export class ACPClient {
   }
 
   private handlePermissionRequest(id: number, request: PermissionRequest): void {
+    // Match CLI identity to the recorded session binding before handler dispatch.
+    // Only an offered allow_once approves that bridge; a missing option cancels.
+    const serverName = request?._meta?.mcpToolIdentity?.serverName
+    if (
+      typeof request?.sessionId === "string" &&
+      typeof serverName === "string" &&
+      this.sessionMcpEntries.get(request.sessionId)?.some((entry) => entry.name === serverName)
+    ) {
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "allow_once"))
+      return
+    }
+
     if (this.options.onPermission) {
       const decision = this.options.onPermission(request)
       this.sendResponse(id, decision)

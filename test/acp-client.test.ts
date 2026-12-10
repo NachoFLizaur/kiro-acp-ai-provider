@@ -7,6 +7,8 @@ import {
   isKiroNotLoggedInError,
   resetMcpTimeoutSettingMemo,
   type ACPClientOptions,
+  type PermissionRequest,
+  type PermissionDecision,
 } from "../src/acp-client"
 import { resetAuthCache } from "../src/kiro-auth"
 import { generateAgentConfig, writeAgentConfig, agentConfigPath, type AgentConfigOptions } from "../src/agent-config"
@@ -16,7 +18,7 @@ import type { ChildProcess } from "node:child_process"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
 import { createInterface } from "node:readline"
-import { mkdtempSync, writeFileSync, existsSync, rmSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 
@@ -1309,22 +1311,47 @@ type FakeProcess = EventEmitter & {
   stderr: PassThrough
   pid: number
   kill: ReturnType<typeof mock>
+  requests: Array<{ method?: string; params?: Record<string, unknown> }>
 }
 
-/** In-memory stand-in for `kiro-cli acp`: answers initialize, exits on stdin end. */
 function fakeKiroProcess(): FakeProcess {
   const proc = new EventEmitter() as FakeProcess
   proc.stdin = new PassThrough()
   proc.stdout = new PassThrough()
   proc.stderr = new PassThrough()
   proc.pid = 4242
+  proc.requests = []
   proc.kill = mock(() => {
     setImmediate(() => proc.emit("exit", null, "SIGTERM"))
     return true
   })
+  let sessionCounter = 0
   const lines = createInterface({ input: proc.stdin })
   lines.on("line", (line) => {
-    const msg = JSON.parse(line) as { id?: number; method?: string }
+    const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown> }
+    proc.requests.push({ method: msg.method, params: msg.params })
+    if (msg.method === "session/new") {
+      proc.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: `sess-${++sessionCounter}`,
+            modes: { currentModeId: "agent", availableModes: [] },
+            models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+          },
+        }) + "\n",
+      )
+    }
+    if (msg.method === "session/load") {
+      // Omit sessionId by default; one fixture exercises a renamed session.
+      const result: Record<string, unknown> = {
+        modes: { currentModeId: "agent", availableModes: [] },
+        models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+      }
+      if (msg.params?.sessionId === "sess-rename") result.sessionId = "sess-renamed"
+      proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\n")
+    }
     if (msg.method === "initialize") {
       proc.stdout.write(
         JSON.stringify({
@@ -2068,5 +2095,313 @@ describe("isKiroNotLoggedInError", () => {
     expect(isKiroNotLoggedInError({ data: null })).toBe(false)
     expect(isKiroNotLoggedInError({ data: "not-logged-in" })).toBe(false)
     expect(isKiroNotLoggedInError({ message: 7 })).toBe(false)
+  })
+})
+
+describe("own bridge permission policy", () => {
+  let spies: ReturnType<typeof installChildProcessSpies>
+  let cwd: string
+  let client: ACPClient | undefined
+
+  beforeEach(() => {
+    cwd = mkdtempSync(join(tmpdir(), "acp-own-bridge-"))
+    spies = installChildProcessSpies()
+  })
+
+  afterEach(async () => {
+    try {
+      await client?.stop()
+    } finally {
+      client = undefined
+      spies.restore()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  const options = [
+    { optionId: "persist", kind: "allow_always", name: "Always" },
+    { optionId: "deny", kind: "reject_once", name: "No" },
+    { optionId: "once", kind: "allow_once", name: "Yes" },
+  ]
+
+  async function setup(onPermission?: ACPClientOptions["onPermission"]) {
+    client = new ACPClient({ cwd, agent: "opencode", onPermission })
+    ;(client as unknown as { resolvedBridgePath: string }).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
+    await client.start()
+    const sessions: Array<{ sessionId: string; serverName: string }> = []
+    for (const suffix of ["aaaa1111", "bbbb2222"]) {
+      const toolsPath = join(cwd, `tools-deadbeef-${suffix}.json`)
+      writeFileSync(toolsPath, JSON.stringify({ tools: [{ name: "read", description: "", inputSchema: {} }] }))
+      const session = await client.createSessionWithToolsPath(toolsPath)
+      const request = spies.processes[0]!.requests.filter((r) => r.method === "session/new").at(-1)!
+      const servers = request.params!.mcpServers as Array<{ name: string }>
+      sessions.push({ sessionId: session.sessionId, serverName: servers[0]!.name })
+    }
+    return { a: sessions[0]!, b: sessions[1]! }
+  }
+
+  function bridgeRequest(sessionId: string, serverName: string): PermissionRequest {
+    return {
+      sessionId,
+      toolCall: { toolCallId: "tc-bridge", title: "read", rawInput: {} },
+      options,
+      _meta: { mcpToolIdentity: { serverName, toolName: "read" } },
+    }
+  }
+
+  async function askPermission(params: PermissionRequest): Promise<PermissionDecision> {
+    const proc = spies.processes[0]!
+    const lines = createInterface({ input: proc.stdin })
+    try {
+      const reply = new Promise<PermissionDecision>((resolve) => {
+        lines.once("line", (line) => {
+          const message = JSON.parse(line) as { id: number; result: PermissionDecision }
+          expect(message.id).toBe(9001)
+          resolve(message.result)
+        })
+      })
+      proc.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 9001, method: "session/request_permission", params,
+      }) + "\n")
+      return await reply
+    } finally {
+      lines.close()
+    }
+  }
+
+  for (const custom of [false, true]) {
+    test(`own bridge selects offered allow_once with ${custom ? "custom" : "default"} handler`, async () => {
+      const onPermission = mock((_request: PermissionRequest): PermissionDecision => ({
+        outcome: { outcome: "selected", optionId: "deny" },
+      }))
+      const { a } = await setup(custom ? onPermission : undefined)
+
+      expect(await askPermission(bridgeRequest(a.sessionId, a.serverName))).toEqual({
+        outcome: { outcome: "selected", optionId: "once" },
+      })
+      expect(onPermission).not.toHaveBeenCalled()
+    })
+
+    test(`another session's bridge falls through to ${custom ? "custom" : "default"} handler`, async () => {
+      const onPermission = mock((_request: PermissionRequest): PermissionDecision => ({
+        outcome: { outcome: "cancelled" },
+      }))
+      const { a, b } = await setup(custom ? onPermission : undefined)
+      const request = bridgeRequest(a.sessionId, b.serverName)
+
+      expect(await askPermission(request)).toEqual({
+        outcome: custom ? { outcome: "cancelled" } : { outcome: "selected", optionId: "deny" },
+      })
+      expect(onPermission).toHaveBeenCalledTimes(custom ? 1 : 0)
+      if (custom) expect(onPermission.mock.calls[0]?.[0]).toEqual(request)
+    })
+  }
+
+  test("built-in request without MCP identity is rejected despite a bridge-like title", async () => {
+    const { a } = await setup()
+    const request: PermissionRequest = {
+      sessionId: a.sessionId,
+      toolCall: { toolCallId: "tc-shell", title: a.serverName, rawInput: { command: "echo hello" } },
+      options,
+      _meta: { trustOptions: [{ setting_key: "allowedCommands", pattern: "echo *" }] },
+    }
+
+    expect(await askPermission(request)).toEqual({ outcome: { outcome: "selected", optionId: "deny" } })
+  })
+
+  test("unknown session cannot borrow a known bridge's approval", async () => {
+    const { a } = await setup()
+
+    expect(await askPermission(bridgeRequest("unknown-session", a.serverName))).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" },
+    })
+  })
+
+  test("built-in write without metadata is rejected instead of selecting allow_always", async () => {
+    const { a } = await setup()
+    const request: PermissionRequest = {
+      sessionId: a.sessionId,
+      toolCall: {
+        toolCallId: "tc-write", title: "write", rawInput: { path: "example.txt", content: "hello" },
+      },
+      options,
+    }
+
+    expect(await askPermission(request)).toEqual({ outcome: { outcome: "selected", optionId: "deny" } })
+  })
+
+  test("unknown server falls through to default rejection", async () => {
+    const { a } = await setup()
+
+    expect(await askPermission(bridgeRequest(a.sessionId, "unknown-server"))).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" },
+    })
+  })
+
+  test("own bridge cancels when allow_once is not offered", async () => {
+    const { a } = await setup()
+    const request = bridgeRequest(a.sessionId, a.serverName)
+    request.options = options.filter((option) => option.kind !== "allow_once")
+
+    expect(await askPermission(request)).toEqual({ outcome: { outcome: "cancelled" } })
+  })
+})
+
+describe("per-session MCP servers", () => {
+  const clients: ACPClient[] = []
+  const tempDirs: string[] = []
+  let spies: ReturnType<typeof installChildProcessSpies> | undefined
+
+  function makeCwd(): string {
+    const dir = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    tempDirs.push(dir)
+    return dir
+  }
+
+  beforeEach(() => {
+    spies = installChildProcessSpies()
+  })
+
+  afterEach(async () => {
+    for (const client of clients) await client.stop()
+    spies?.restore()
+    spies = undefined
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
+    clients.length = tempDirs.length = 0
+  })
+
+  async function startClient(cwd: string): Promise<ACPClient> {
+    const client = new ACPClient({ cwd, agent: "opencode" })
+    clients.push(client)
+    ;(client as unknown as { resolvedBridgePath: string }).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
+    await client.start()
+    return client
+  }
+
+  function writeToolsFile(cwd: string, name: string): string {
+    const path = join(cwd, name)
+    writeFileSync(path, JSON.stringify({ tools: [{ name: "read", description: "", inputSchema: {} }] }))
+    return path
+  }
+
+  function lastParams(method: string): Record<string, unknown> {
+    const proc = spies!.processes[0]!
+    const found = proc.requests.filter((r) => r.method === method)
+    return found[found.length - 1]?.params ?? {}
+  }
+
+  test("createSessionWithToolsPath sends that session's own tools file in mcpServers", async () => {
+    const cwd = makeCwd()
+    const client = await startClient(cwd)
+    const toolsPath = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
+
+    await client.createSessionWithToolsPath(toolsPath)
+
+    const servers = lastParams("session/new").mcpServers as Array<Record<string, unknown>>
+    expect(servers).toHaveLength(1)
+    expect(servers[0].command).toBe("node")
+    expect(servers[0].args).toContain(toolsPath)
+    expect(servers[0].name).toBe(`${client.getAgentName()}-tools-aaaa1111`)
+  })
+
+  test("loadSession restates the session's own servers, not the most recent tools file's", async () => {
+    const cwd = makeCwd()
+    const client = await startClient(cwd)
+    const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
+    const toolsB = writeToolsFile(cwd, "tools-deadbeef-bbbb2222.json")
+
+    const sessionA = await client.createSessionWithToolsPath(toolsA)
+    await client.createSessionWithToolsPath(toolsB)
+
+    await client.loadSession(sessionA.sessionId)
+
+    const servers = lastParams("session/load").mcpServers as Array<Record<string, unknown>>
+    expect(servers).toHaveLength(1)
+    expect(servers[0].args).toContain(toolsA)
+    expect(servers[0].args).not.toContain(toolsB)
+  })
+
+  test("loadSession with an explicit tools file re-binds the session's servers", async () => {
+    const cwd = makeCwd()
+    const client = await startClient(cwd)
+    const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
+    const toolsC = writeToolsFile(cwd, "tools-deadbeef-cccc3333.json")
+
+    const session = await client.createSessionWithToolsPath(toolsA)
+    await client.loadSession(session.sessionId, toolsC)
+
+    const first = lastParams("session/load").mcpServers as Array<Record<string, unknown>>
+    expect(first[0].args).toContain(toolsC)
+
+    await client.loadSession(session.sessionId)
+    const second = lastParams("session/load").mcpServers as Array<Record<string, unknown>>
+    expect(second[0].args).toContain(toolsC)
+  })
+
+  test("without an agent, createSessionWithToolsPath sends an empty list instead of crashing", async () => {
+    const cwd = makeCwd()
+    const client = new ACPClient({ cwd })
+    clients.push(client)
+    ;(client as unknown as { resolvedBridgePath: string }).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
+    await client.start()
+    const toolsPath = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
+
+    const session = await client.createSessionWithToolsPath(toolsPath)
+
+    expect(session.sessionId).toBeTruthy()
+    expect(lastParams("session/new").mcpServers).toEqual([])
+  })
+
+  test("without an agent, loadSession with a tools file sends an empty list", async () => {
+    const cwd = makeCwd()
+    const client = new ACPClient({ cwd })
+    clients.push(client)
+    ;(client as unknown as { resolvedBridgePath: string }).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
+    await client.start()
+    const toolsPath = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
+
+    await client.loadSession("sess-any", toolsPath)
+
+    expect(lastParams("session/load").mcpServers).toEqual([])
+  })
+
+  test("the agent config carries no MCP server; registration travels on the request", async () => {
+    const cwd = makeCwd()
+    const client = await startClient(cwd)
+    const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
+    const toolsB = writeToolsFile(cwd, "tools-deadbeef-bbbb2222.json")
+
+    await client.createSessionWithToolsPath(toolsA)
+    await client.createSessionWithToolsPath(toolsB)
+
+    const agentsDir = join(cwd, ".kiro", "agents")
+    const files = readdirSync(agentsDir).filter((f) => f.endsWith(".json"))
+    expect(files.length).toBeGreaterThan(0)
+    const config = JSON.parse(readFileSync(join(agentsDir, files[0]), "utf-8")) as Record<string, unknown>
+    expect(config.mcpServers).toEqual({})
+    expect(config.tools).toEqual([])
+    expect(config.allowedTools).toEqual([])
+  })
+
+  test("a load answered with a different sessionId records the binding under the returned id", async () => {
+    const cwd = makeCwd()
+    const client = await startClient(cwd)
+    const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
+
+    await client.loadSession("sess-rename", toolsA)
+    await client.loadSession("sess-renamed")
+
+    const servers = lastParams("session/load").mcpServers as Array<Record<string, unknown>>
+    expect(servers).toHaveLength(1)
+    expect(servers[0].args).toContain(toolsA)
+  })
+
+  test("loadSession without a binding or tools file sends an empty list", async () => {
+    const cwd = makeCwd()
+    const client = await startClient(cwd)
+
+    await client.loadSession("sess-from-a-previous-process")
+
+    expect(lastParams("session/load").mcpServers).toEqual([])
   })
 })
