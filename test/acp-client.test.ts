@@ -7,6 +7,8 @@ import {
   isKiroNotLoggedInError,
   resetMcpTimeoutSettingMemo,
   type ACPClientOptions,
+  type PermissionRequest,
+  type PermissionDecision,
 } from "../src/acp-client"
 import { resetAuthCache } from "../src/kiro-auth"
 import { generateAgentConfig, writeAgentConfig, agentConfigPath, type AgentConfigOptions } from "../src/agent-config"
@@ -2106,6 +2108,142 @@ describe("isKiroNotLoggedInError", () => {
 // the agent config on disk is stale (review C1: a client-level "last config
 // written" must never leak one session's servers into another's load).
 // ---------------------------------------------------------------------------
+
+describe("own bridge permission policy", () => {
+  let spies: ReturnType<typeof installChildProcessSpies>
+  let cwd: string
+  let client: ACPClient | undefined
+
+  beforeEach(() => {
+    cwd = mkdtempSync(join(tmpdir(), "acp-own-bridge-"))
+    spies = installChildProcessSpies()
+  })
+
+  afterEach(async () => {
+    try {
+      await client?.stop()
+    } finally {
+      client = undefined
+      spies.restore()
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  const options = [
+    { optionId: "persist", kind: "allow_always", name: "Always" },
+    { optionId: "deny", kind: "reject_once", name: "No" },
+    { optionId: "once", kind: "allow_once", name: "Yes" },
+  ]
+
+  async function setup(onPermission?: ACPClientOptions["onPermission"]) {
+    client = new ACPClient({ cwd, agent: "opencode", onPermission })
+    ;(client as unknown as { resolvedBridgePath: string }).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
+    await client.start()
+    const sessions: Array<{ sessionId: string; serverName: string }> = []
+    for (const suffix of ["aaaa1111", "bbbb2222"]) {
+      const toolsPath = join(cwd, `tools-deadbeef-${suffix}.json`)
+      writeFileSync(toolsPath, JSON.stringify({ tools: [{ name: "read", description: "", inputSchema: {} }] }))
+      const session = await client.createSessionWithToolsPath(toolsPath)
+      const request = spies.processes[0]!.requests.filter((r) => r.method === "session/new").at(-1)!
+      const servers = request.params!.mcpServers as Array<{ name: string }>
+      sessions.push({ sessionId: session.sessionId, serverName: servers[0]!.name })
+    }
+    return { a: sessions[0]!, b: sessions[1]! }
+  }
+
+  function bridgeRequest(sessionId: string, serverName: string): PermissionRequest {
+    return {
+      sessionId,
+      toolCall: { toolCallId: "tc-bridge", title: "read", rawInput: {} },
+      options,
+      _meta: { mcpToolIdentity: { serverName, toolName: "read" } },
+    }
+  }
+
+  async function askPermission(params: PermissionRequest): Promise<PermissionDecision> {
+    const proc = spies.processes[0]!
+    const lines = createInterface({ input: proc.stdin })
+    try {
+      const reply = new Promise<PermissionDecision>((resolve) => {
+        lines.once("line", (line) => {
+          const message = JSON.parse(line) as { id: number; result: PermissionDecision }
+          expect(message.id).toBe(9001)
+          resolve(message.result)
+        })
+      })
+      proc.stdout.write(JSON.stringify({
+        jsonrpc: "2.0", id: 9001, method: "session/request_permission", params,
+      }) + "\n")
+      return await reply
+    } finally {
+      lines.close()
+    }
+  }
+
+  for (const custom of [false, true]) {
+    test(`own bridge selects offered allow_once with ${custom ? "custom" : "default"} handler`, async () => {
+      const onPermission = mock((_request: PermissionRequest): PermissionDecision => ({
+        outcome: { outcome: "selected", optionId: "deny" },
+      }))
+      const { a } = await setup(custom ? onPermission : undefined)
+
+      expect(await askPermission(bridgeRequest(a.sessionId, a.serverName))).toEqual({
+        outcome: { outcome: "selected", optionId: "once" },
+      })
+      expect(onPermission).not.toHaveBeenCalled()
+    })
+
+    test(`another session's bridge falls through to ${custom ? "custom" : "default"} handler`, async () => {
+      const onPermission = mock((_request: PermissionRequest): PermissionDecision => ({
+        outcome: { outcome: "cancelled" },
+      }))
+      const { a, b } = await setup(custom ? onPermission : undefined)
+      const request = bridgeRequest(a.sessionId, b.serverName)
+
+      expect(await askPermission(request)).toEqual({
+        outcome: custom ? { outcome: "cancelled" } : { outcome: "selected", optionId: "deny" },
+      })
+      expect(onPermission).toHaveBeenCalledTimes(custom ? 1 : 0)
+      if (custom) expect(onPermission.mock.calls[0]?.[0]).toEqual(request)
+    })
+  }
+
+  test("built-in request without MCP identity is rejected despite a bridge-like title", async () => {
+    const { a } = await setup()
+    const request: PermissionRequest = {
+      sessionId: a.sessionId,
+      toolCall: { toolCallId: "tc-shell", title: a.serverName, rawInput: { command: "echo hello" } },
+      options,
+      _meta: { trustOptions: [{ setting_key: "allowedCommands", pattern: "echo *" }] },
+    }
+
+    expect(await askPermission(request)).toEqual({ outcome: { outcome: "selected", optionId: "deny" } })
+  })
+
+  test("unknown session cannot borrow a known bridge's approval", async () => {
+    const { a } = await setup()
+
+    expect(await askPermission(bridgeRequest("unknown-session", a.serverName))).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" },
+    })
+  })
+
+  test("unknown server falls through to default rejection", async () => {
+    const { a } = await setup()
+
+    expect(await askPermission(bridgeRequest(a.sessionId, "unknown-server"))).toEqual({
+      outcome: { outcome: "selected", optionId: "deny" },
+    })
+  })
+
+  test("own bridge cancels when allow_once is not offered", async () => {
+    const { a } = await setup()
+    const request = bridgeRequest(a.sessionId, a.serverName)
+    request.options = options.filter((option) => option.kind !== "allow_once")
+
+    expect(await askPermission(request)).toEqual({ outcome: { outcome: "cancelled" } })
+  })
+})
 
 describe("per-session MCP servers", () => {
   const clients: ACPClient[] = []

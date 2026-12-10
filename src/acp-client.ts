@@ -74,6 +74,10 @@ export interface PermissionRequest {
     [key: string]: unknown
   }
   options: PermissionOption[]
+  _meta?: {
+    mcpToolIdentity?: { serverName?: string; toolName?: string }
+    [key: string]: unknown
+  }
 }
 
 export interface PermissionDecision {
@@ -115,7 +119,7 @@ export interface ACPClientOptions {
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
-  /** Without a handler, selects offered reject_once (agent) or allow_once (no agent), else cancels. */
+  /** Handles requests other than the session's own bridge, which is approved once first. */
   onPermission?: (request: PermissionRequest) => PermissionDecision
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void
@@ -1478,6 +1482,18 @@ export class ACPClient {
   }
 
   private handlePermissionRequest(id: number, request: PermissionRequest): void {
+    // Match CLI identity to the recorded session binding before handler dispatch.
+    // Only an offered allow_once approves that bridge; a missing option cancels.
+    const serverName = request?._meta?.mcpToolIdentity?.serverName
+    if (
+      typeof request?.sessionId === "string" &&
+      typeof serverName === "string" &&
+      this.sessionMcpEntries.get(request.sessionId)?.some((entry) => entry.name === serverName)
+    ) {
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "allow_once"))
+      return
+    }
+
     if (this.options.onPermission) {
       const decision = this.options.onPermission(request)
       this.sendResponse(id, decision)
