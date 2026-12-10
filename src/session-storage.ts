@@ -89,10 +89,7 @@ function getPromptHashesFilePath(cwd: string, affinityId: string): string {
   return getSessionFilePath(cwd, affinityId).replace(/\.json$/, ".prompt.json")
 }
 
-/**
- * Persist the message hashes of the last prompt seen for an affinity key, so a
- * restarted host can tell a continuation from a rewritten history (best-effort).
- */
+/** Persist restart-continuation fingerprints without storing message text. */
 export function persistPromptHashes(cwd: string, affinityId: string, hashes: string[]): void {
   try {
     const filePath = getPromptHashesFilePath(cwd, affinityId)
@@ -106,7 +103,7 @@ export function persistPromptHashes(cwd: string, affinityId: string, hashes: str
   }
 }
 
-/** Load persisted prompt hashes. Returns null if missing, invalid, or older than 24 hours. */
+/** Always reject disk timestamps outside the past 24 hours before restoration; return null. */
 export function loadPromptHashes(cwd: string, affinityId: string): string[] | null {
   try {
     const data = JSON.parse(readFileSync(getPromptHashesFilePath(cwd, affinityId), "utf-8")) as PersistedPromptHashes
@@ -118,10 +115,7 @@ export function loadPromptHashes(cwd: string, affinityId: string): string[] | nu
   }
 }
 
-/**
- * Load a persisted session from disk.
- * Returns null if missing, invalid, or older than 24 hours.
- */
+/** Always reject disk timestamps outside the past 24 hours before restoration; return null. */
 export function loadPersistedSession(cwd: string, affinityId?: string): PersistedSession | null {
   try {
     const filePath = getSessionFilePath(cwd, affinityId)

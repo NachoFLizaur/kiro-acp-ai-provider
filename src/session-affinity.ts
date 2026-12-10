@@ -85,10 +85,6 @@ export interface AffinityHashStore {
   save(key: string, hashes: string[]): void
 }
 
-/**
- * Persisted hashes for `key` when the prompt continues them with a new user
- * turn; undefined otherwise, so the caller falls back to its first-call rule.
- */
 function restoredPrefix(
   store: AffinityHashStore | undefined,
   key: string,
@@ -104,34 +100,8 @@ function restoredPrefix(
   return i < 0 || turn[i].role === "assistant" ? stored : undefined
 }
 
-/**
- * Session-affinity/reset intercept, applied as a pre-step to
- * `doStream`/`doGenerate`.
- *
- * Behavior:
- * - No `x-session-affinity` header → returns `options` UNCHANGED (same
- *   reference); zero impact on AI SDK consumers that don't set it.
- * - Toolless calls are "ephemeral": tracked under `<affinity>:ephemeral` and
- *   the `x-session-affinity` header is rewritten to that key so downstream
- *   bookkeeping isolates them from the tooled conversation.
- * - A reset (`x-session-reset: "true"`) is signaled when (a) the tracked
- *   key's new messages diverge from the previous prefix, or (b) the FIRST
- *   tracked call already contains assistant/tool history (e.g. the host
- *   restarted mid-conversation, or a fork/revert landed on a fresh key).
- * - After a host restart the in-memory state is empty. With a `store`, the
- *   message hashes persisted for the key replace it: if they are a prefix of
- *   the new prompt and the prompt starts a new user turn (its trailing user
- *   messages follow an assistant message), the call is a continuation and the
- *   persisted kiro session can be loaded instead of replaying the history.
- *   A prompt that ends mid-turn (tool results last) still resets, because
- *   the kiro-cli turn it belongs to died with the old process.
- * - Pure continuation on a non-ephemeral key returns the ORIGINAL options
- *   object untouched — preserves reference equality.
- *
- * @param prompts Provider-level shared affinity state: tracked message hashes
- *                per affinity key. Mutated on every intercepted call.
- * @param store   Optional persistence of the tracked hashes for non-ephemeral keys.
- */
+/** Restore stored prefixes before mutation; invalid prefixes use first-call resets.
+ * Without a store, or for toolless keys, restoration is disabled. */
 export function interceptSessionAffinity(
   options: LanguageModelV3CallOptions,
   prompts: Map<string, string[]>,

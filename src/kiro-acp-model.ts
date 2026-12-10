@@ -172,10 +172,6 @@ export interface KiroACPModelConfig {
    * never on inner models.
    */
   affinityPrompts?: Map<string, string[]>
-  /**
-   * Persistence for `affinityPrompts`, so a restarted host keeps loading the
-   * persisted kiro session for a continued conversation instead of resetting it.
-   */
   affinityStore?: AffinityHashStore
 }
 

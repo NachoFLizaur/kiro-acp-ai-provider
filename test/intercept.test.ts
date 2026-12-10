@@ -255,7 +255,6 @@ describe("interceptSessionAffinity — persisted hashes after a host restart", (
     return { saved, store: { load: (key: string) => saved.get(key), save: (key: string, h: string[]) => { saved.set(key, h) } } }
   }
 
-  /** One host lifetime: a fresh in-memory map over the same store. */
   function call(store: ReturnType<typeof memoryStore>["store"], prompt: LanguageModelV3Prompt, affinity = "aff-r") {
     return interceptSessionAffinity(makeOptions(prompt, { headers: { "x-session-affinity": affinity }, tools: [TOOL] }), new Map(), store)
   }
