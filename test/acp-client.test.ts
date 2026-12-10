@@ -2109,16 +2109,25 @@ describe("isKiroNotLoggedInError", () => {
 
 describe("per-session MCP servers", () => {
   const clients: ACPClient[] = []
+  const tempDirs: string[] = []
   let spies: ReturnType<typeof installChildProcessSpies> | undefined
+
+  function makeCwd(): string {
+    const dir = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    tempDirs.push(dir)
+    return dir
+  }
 
   beforeEach(() => {
     spies = installChildProcessSpies()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    for (const client of clients) await client.stop()
     spies?.restore()
     spies = undefined
-    for (const client of clients.splice(0)) void client.stop()
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
+    clients.length = tempDirs.length = 0
   })
 
   async function startClient(cwd: string): Promise<ACPClient> {
@@ -2142,7 +2151,7 @@ describe("per-session MCP servers", () => {
   }
 
   test("createSessionWithToolsPath sends that session's own tools file in mcpServers", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    const cwd = makeCwd()
     const client = await startClient(cwd)
     const toolsPath = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
 
@@ -2155,8 +2164,8 @@ describe("per-session MCP servers", () => {
     expect(servers[0].name).toBe(`${client.getAgentName()}-tools-aaaa1111`)
   })
 
-  test("loadSession restates the session's own servers, not the most recent tools file's (C1)", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+  test("loadSession restates the session's own servers, not the most recent tools file's", async () => {
+    const cwd = makeCwd()
     const client = await startClient(cwd)
     const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
     const toolsB = writeToolsFile(cwd, "tools-deadbeef-bbbb2222.json")
@@ -2173,7 +2182,7 @@ describe("per-session MCP servers", () => {
   })
 
   test("loadSession with an explicit tools file re-binds the session's servers", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    const cwd = makeCwd()
     const client = await startClient(cwd)
     const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
     const toolsC = writeToolsFile(cwd, "tools-deadbeef-cccc3333.json")
@@ -2191,7 +2200,7 @@ describe("per-session MCP servers", () => {
   })
 
   test("without an agent, createSessionWithToolsPath sends an empty list instead of crashing", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    const cwd = makeCwd()
     const client = new ACPClient({ cwd })
     clients.push(client)
     ;(client as unknown as { resolvedBridgePath: string }).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
@@ -2205,7 +2214,7 @@ describe("per-session MCP servers", () => {
   })
 
   test("without an agent, loadSession with a tools file sends an empty list", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    const cwd = makeCwd()
     const client = new ACPClient({ cwd })
     clients.push(client)
     ;(client as unknown as { resolvedBridgePath: string }).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
@@ -2218,7 +2227,7 @@ describe("per-session MCP servers", () => {
   })
 
   test("the agent config carries no MCP server; registration travels on the request", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    const cwd = makeCwd()
     const client = await startClient(cwd)
     const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
     const toolsB = writeToolsFile(cwd, "tools-deadbeef-bbbb2222.json")
@@ -2236,7 +2245,7 @@ describe("per-session MCP servers", () => {
   })
 
   test("a load answered with a different sessionId records the binding under the returned id", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    const cwd = makeCwd()
     const client = await startClient(cwd)
     const toolsA = writeToolsFile(cwd, "tools-deadbeef-aaaa1111.json")
 
@@ -2251,7 +2260,7 @@ describe("per-session MCP servers", () => {
   // Pins today's behavior (a session never seen in this process has no
   // binding to restate), not a desired contract change.
   test("loadSession without a binding or tools file sends an empty list", async () => {
-    const cwd = mkdtempSync(join(tmpdir(), "acp-sess-mcp-"))
+    const cwd = makeCwd()
     const client = await startClient(cwd)
 
     await client.loadSession("sess-from-a-previous-process")

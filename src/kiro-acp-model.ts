@@ -950,9 +950,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
     }
 
-    // Create a new session with this stream's tools file path.
-    // createSessionWithToolsPath() atomically rewrites the agent config
-    // before calling session/new.
     const session = toolsFilePath
       ? await this.client.createSessionWithToolsPath(toolsFilePath)
       : await this.client.createSession()

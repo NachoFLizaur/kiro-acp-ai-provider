@@ -473,11 +473,6 @@ export class ACPClient {
     return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env: [] }]
   }
 
-  /**
-   * Mutex for serializing agent config rewrites + session creation.
-   * Prevents race where model A rewrites config, model B overwrites it,
-   * then model A creates a session reading model B's config.
-   */
   private sessionCreationLock: Promise<void> = Promise.resolve()
 
   /**
@@ -497,13 +492,6 @@ export class ACPClient {
   // Lifecycle
   // -------------------------------------------------------------------------
 
-  /**
-   * Spawn kiro-cli acp and perform the initialize handshake.
-   *
-   * @param toolsFilePath - Optional path to a populated tools file. When
-   *   provided, the agent config points to this file from the start so the
-   *   MCP bridge sees the full tool set on its first query.
-   */
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
     this.stderrBuffer = ""
@@ -758,13 +746,7 @@ export class ACPClient {
     return session
   }
 
-  /**
-   * Load an existing session. `toolsFilePath` is the tools file this session
-   * is being (re)bound to in this process; its bridge entry is sent so
-   * kiro-cli spawns a bridge serving the session's current tools even when
-   * the agent config on disk points elsewhere. Without one, the session's
-   * recorded binding is restated; sessions never seen before send `[]`.
-   */
+  // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
     const mcpServers: AcpStdioMcpServer[] = toolsFilePath
       ? this.mcpEntriesForToolsFile(toolsFilePath)
