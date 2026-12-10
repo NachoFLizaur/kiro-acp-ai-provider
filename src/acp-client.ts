@@ -119,7 +119,7 @@ export interface ACPClientOptions {
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
-  /** Handles requests other than the session's own bridge, which is approved once first. */
+  /** Bypassed for own-bridge requests, which allow once if offered, otherwise cancel. */
   onPermission?: (request: PermissionRequest) => PermissionDecision
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void

@@ -85,7 +85,7 @@ const kiro = createKiroAcp({
 })
 ```
 
-Without `onPermission`, permission requests are answered with `reject_once` when an `agent` is set and `allow_once` otherwise (cancelled if that option isn't offered); `trustAllTools` does not change this.
+Calls to the session's own recorded bridge are approved with an offered `allow_once` option before any `onPermission` handler is called, or cancelled if that option isn't offered; custom handlers do not see these requests. Other permission requests go to `onPermission` when provided. Without `onPermission`, those requests are answered with `reject_once` when an `agent` is set and `allow_once` otherwise (cancelled if that option isn't offered); `trustAllTools` does not change this.
 
 ## Session Management
 

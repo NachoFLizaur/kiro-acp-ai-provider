@@ -12,7 +12,7 @@ retroactive and earlier releases are recorded by their git tags only.
 
 ### Changed
 
-- **Session MCP servers travel on the request, not in the agent config.** The generated agent config carries no `mcpServers`; each session's bridge entry is sent on its own `session/new` / `session/load`, derived from that session's tools file. Sessions no longer share, hot-load or clobber each other's bridges, and a load that rebinds a session to a fresh tools file restates that file's bridge (opencode-kiro#9 follow-up). Bridge tool calls now pass through `session/request_permission` and are auto-approved by the client's default handler; custom `onPermission` handlers will see them. Without an `agent` option, requests keep sending `[]` as before.
+- **Session MCP servers travel on the request, not in the agent config.** The generated agent config carries no `mcpServers`; each session's bridge entry is sent on its own `session/new` / `session/load`, derived from that session's tools file. Sessions no longer share, hot-load or clobber each other's bridges, and a load that rebinds a session to a fresh tools file restates that file's bridge (opencode-kiro#9 follow-up). Bridge tool calls pass through `session/request_permission`: the session's own recorded bridge selects an offered `allow_once` option before any handler is called, or cancels if that option isn't offered; custom `onPermission` handlers do not see these requests. Other permission requests go to the custom handler or the default selection (`reject_once` with an `agent`, `allow_once` otherwise, cancelled if unavailable). Without an `agent` option, requests keep sending `[]` as before.
 
 ## [3.3.2] - 2026-10-16
 
