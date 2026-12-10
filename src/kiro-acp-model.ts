@@ -975,17 +975,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return { session, created: true }
   }
 
-  /**
-   * Clean up after a doStream() lifecycle completes.
-   *
-   * With affinity: persist mapping, keep kiro session alive, remove tools file.
-   * Without affinity: full cleanup (one-shot session).
-   */
+  // Only the saved mapping's current session may refresh it; others just drop their tools file
   private cleanupAfterStream(sessionId: string, affinityId: string | undefined): void {
-    if (affinityId) {
+    if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) {
       persistSession(this.client.getCwd(), sessionId, affinityId)
-      // Keep tools file alive — the MCP bridge still references it between turns.
-      // Only ephemeral (no affinity) sessions delete their tools file.
     } else {
       this.cleanupSessionToolsFile(sessionId)
     }

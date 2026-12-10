@@ -2263,6 +2263,7 @@ describe("KiroACPLanguageModel", () => {
       toolsDirs.push(cwd)
       const laneRouter = new LaneRouter()
       let finishPrimary!: () => void
+      let rejectPrimary!: (error: Error) => void
       const ipc = createMockIPCServer({
         resolveToolResult: mock((result: ToolResultRequest) => {
           if (result.callId === "tc-open" && !result.isError) finishPrimary()
@@ -2280,8 +2281,9 @@ describe("KiroACPLanguageModel", () => {
           calls.push(opts)
           if (calls.length > 1) return Promise.resolve({ stopReason: "end_turn" })
           laneRouter.route({ callId: "tc-open", toolName: "write", args: {} })
-          return new Promise((resolve) => {
+          return new Promise((resolve, reject) => {
             finishPrimary = () => resolve({ stopReason: "end_turn" })
+            rejectPrimary = reject
             opts.signal?.addEventListener("abort", () => resolve({ stopReason: "cancelled" }), { once: true })
           })
         }),
@@ -2292,7 +2294,8 @@ describe("KiroACPLanguageModel", () => {
         { role: "assistant", content: [{ type: "text", text: "working" }] },
         { role: "user", content: [{ type: "text", text: "summarize" }] },
       ]
-      return { calls, client, ipc, model, history, laneRouter, cwd, finishPrimary: () => finishPrimary() }
+      return { calls, client, ipc, model, history, laneRouter, cwd,
+        finishPrimary: () => finishPrimary(), rejectPrimary: (error: Error) => rejectPrimary(error) }
     }
 
     test("runs in a one-shot session with the history and leaves the turn open", async () => {
@@ -2424,6 +2427,20 @@ describe("KiroACPLanguageModel", () => {
       expect(ipc.resolveToolResult).toHaveBeenCalledWith({ callId: "tc-open", result: "original completed", isError: false })
       expect(calls).toHaveLength(2)
       expect(calls[0].signal?.aborted).toBe(false)
+      expect(loadPersistedSession(cwd, "aff-reset")?.kiroSessionId).toBe(calls[1].sessionId)
+    })
+
+    test("a rejected old turn does not reclaim the reset session mapping", async () => {
+      const { calls, model, history, cwd, rejectPrimary } = openTurnFixture()
+      const headers = { "x-session-affinity": "aff-reset-error" }
+      await collectStream((await model.doStream(makeCallOptions(history.slice(0, 1), { headers }))).stream)
+      await collectStream((await model.doStream(makeCallOptions(history, {
+        headers: { ...headers, "x-session-reset": "true" },
+      }))).stream)
+      expect(loadPersistedSession(cwd, "aff-reset-error")?.kiroSessionId).toBe(calls[1].sessionId)
+      rejectPrimary(new Error("old prompt failed"))
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+      expect(loadPersistedSession(cwd, "aff-reset-error")?.kiroSessionId).toBe(calls[1].sessionId)
     })
 
     test("user-only side prompt retains the task and summary in a distinct session", async () => {
