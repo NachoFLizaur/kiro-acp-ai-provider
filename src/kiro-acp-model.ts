@@ -109,6 +109,7 @@ interface PendingTurnState {
   outputCharCount: number
   streamSegment: number
   promptAbort: AbortController
+  affinityId?: string
   /** Stall accounting carried across tool-call segments of the same turn. */
   stalledMs: number
   stallHint: string | undefined
@@ -973,17 +974,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return { session, created: true }
   }
 
-  /**
-   * Clean up after a doStream() lifecycle completes.
-   *
-   * With affinity: persist mapping, keep kiro session alive, remove tools file.
-   * Without affinity: full cleanup (one-shot session).
-   */
+  // Only the saved mapping's current session may refresh it; others just drop their tools file
   private cleanupAfterStream(sessionId: string, affinityId: string | undefined): void {
-    if (affinityId) {
+    if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) {
       persistSession(this.client.getCwd(), sessionId, affinityId)
-      // Keep tools file alive — the MCP bridge still references it between turns.
-      // Only ephemeral (no affinity) sessions delete their tools file.
     } else {
       this.cleanupSessionToolsFile(sessionId)
     }
@@ -1428,12 +1422,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return this.doStreamIsolated(options, affinityId)
     }
 
-    // Session reset: clear persisted mapping so acquireSession() creates a fresh session
-    const reset = options.headers?.["x-session-reset"] === "true"
-    if (reset && affinityId) {
-      clearPersistedSession(this.client.getCwd(), affinityId)
-    }
-
     const toolResults = this.extractToolResults(options.prompt)
 
     if (toolResults.length > 0) {
@@ -1441,6 +1429,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (pendingEntry) {
         return this.resumeWithToolResults(pendingEntry.sessionId, options)
       }
+    }
+
+    // Session reset: clear persisted mapping so acquireSession() creates a fresh session
+    const reset = options.headers?.["x-session-reset"] === "true"
+    if (reset && affinityId) {
+      clearPersistedSession(this.client.getCwd(), affinityId)
     }
 
     return this.startFreshPrompt(options, reset)
@@ -2201,6 +2195,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     reset = false,
   ): Promise<LanguageModelV3StreamResult> {
+    const affinityId = affinityFromOptions(options)
+    let beside = false
+    if (!reset && affinityId) {
+      for (const turn of this.pendingTurns.values()) {
+        if (turn.affinityId === affinityId) beside = true
+      }
+    }
+    if (beside) {
+      options = { ...options, headers: { ...options.headers, "x-session-affinity": undefined } }
+    }
+
     const { session, created } = await this.acquireSession(options.tools, affinityFromOptions(options))
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
@@ -2260,6 +2265,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           outputCharCount: state.outputCharCount,
           streamSegment: state.nextSegment,
           promptAbort,
+          affinityId: affinityFromOptions(options),
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
@@ -2317,6 +2323,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (!turn) {
       throw new Error(`No pending turn for session ${sessionId}`)
     }
+
+    options = { ...options, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }
 
     // Earlier rounds' results remain in the prompt.
     const toolResults = this.extractToolResults(options.prompt, turn.pendingToolCalls)
@@ -2418,6 +2426,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           outputCharCount: state.outputCharCount,
           streamSegment: state.nextSegment,
           promptAbort,
+          affinityId: turn.affinityId,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
