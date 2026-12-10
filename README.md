@@ -95,7 +95,7 @@ When the provider receives an `x-parent-session-id` header (indicating a subagen
 
 ### Session Reset (Revert / Fork)
 
-The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. Since ACP doesn't support native fork/truncate, fresh reset prompts with assistant/tool messages replay earlier conversation text as `<context>` (images as placeholders), followed by the user messages after the last assistant/tool turn, or the last user message if none follow. User-only prompts send all user messages without replay, with images sent natively. Multiple query messages use `---` separators. This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
+The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. Since ACP doesn't support native fork/truncate, both created and reset sessions replay earlier assistant/tool conversation history as `<context>` in message order, including earlier user messages (images and files as placeholders). The trailing user-message group after the last assistant/tool turn stays the query, with current-query images sent natively and multiple query messages separated by `---`. When joining mid-turn with no trailing user group, the last user message stays in its original place before the replies it produced, and the fresh session is asked to continue rather than start the task over. User-only prompts send all user messages without replay, with images sent natively. Successfully loaded sessions remain incremental unless explicitly reset. This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
 
 ### MCP Timeout
 
