@@ -7339,6 +7339,54 @@ describe("isolated subagent client idle cleanup", () => {
     expect(child.prompt).toHaveBeenCalledTimes(2)
   })
 
+  test("recovers a settled child's late image and then accepts a genuine user without a busy one-shot", async () => {
+    let settle!: (value: { stopReason: string }) => void
+    let prompts = 0
+    const calls: PromptOptions[] = []
+    const ipc = createMockIPCServer()
+    const { model, child } = fixture((opts, laneRouter) => {
+      calls.push(opts)
+      if (++prompts > 1) return Promise.resolve({ stopReason: "end_turn" })
+      laneRouter.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { settle = resolve })
+    }, {
+      getIPCServer: mock(() => ipc),
+      loadSession: mock(async (sessionId: string) => ({
+        sessionId,
+        modes: { currentModeId: "agent", availableModes: [] },
+        models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+      })),
+    })
+    await drainToolCalls(model)
+    settle({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    const options = childOptions()
+    options.prompt.push(
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc-long", toolName: "bash", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "tc-long", toolName: "bash", output: { type: "text", value: "Media attached in the following user message." } }] },
+      { role: "user", content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", data: "aW1n", mediaType: "image/png" },
+      ] },
+    )
+    const recovered = await collectStream((await model.doStream(options)).stream)
+    expect(recovered.filter(part => part.type === "error")).toEqual([])
+    expect(ipc.resolveToolResult).not.toHaveBeenCalled()
+    expect(calls[1].prompt).toEqual([
+      { type: "text", text: "Images returned by your last tool calls:" },
+      { type: "image", data: "aW1n", mimeType: "image/png" },
+    ])
+    const next = childOptions()
+    next.prompt = [...options.prompt, { role: "assistant", content: [{ type: "text", text: "image recovered" }] },
+      { role: "user", content: [{ type: "text", text: "continue genuine task" }] }]
+    const parts = await collectStream((await model.doStream(next)).stream)
+    expect(parts.filter(part => part.type === "error")).toEqual([])
+    expect(calls[2].prompt).toEqual([{ type: "text", text: "continue genuine task" }])
+    expect(child.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
+    expect(child.loadSession).toHaveBeenCalledTimes(2)
+    expect(calls.map(call => call.sessionId)).toEqual([calls[0].sessionId, calls[0].sessionId, calls[0].sessionId])
+  })
+
   test("keeps a newer pending prompt when an older closed prompt settles", async () => {
     const ends: Array<(value: { stopReason: string }) => void> = []
     const { model, child } = fixture((_opts, laneRouter) => {
