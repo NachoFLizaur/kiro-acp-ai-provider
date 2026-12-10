@@ -2313,6 +2313,81 @@ describe("KiroACPLanguageModel", () => {
       expect(ipc.resolveToolResult).not.toHaveBeenCalled()
     })
 
+    test.each(["text", "image"])("a beside turn resumed with %s keeps its one-shot ownership", async (kind) => {
+      const cwd = createTempToolsDir()
+      toolsDirs.push(cwd)
+      const laneRouter = new LaneRouter()
+      const calls: PromptOptions[] = []
+      const toolsPaths: string[] = []
+      const complete = new Map<string, () => void>()
+      const ipc = createMockIPCServer({
+        resolveToolResult: mock((result: ToolResultRequest) => complete.get(result.callId)?.()),
+      })
+      const client = createMockClient({
+        getCwd: mock(() => cwd),
+        getAgentName: mock(() => "agent"),
+        getLaneRouter: mock(() => laneRouter),
+        getIPCServer: mock(() => ipc),
+        createSessionToolsFilePath: mock((id: string) => join(cwd, `tools-${id}.json`)),
+        createSessionWithToolsPath: mock(async (path: string) => {
+          toolsPaths.push(path)
+          return {
+            sessionId: `sess-${toolsPaths.length}`,
+            modes: { currentModeId: "agent", availableModes: [] },
+            models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+          }
+        }),
+        removeSessionToolsFile: mock((path: string) => rmSync(path)),
+        prompt: mock((opts: PromptOptions) => {
+          calls.push(opts)
+          if (calls.length > 2) return Promise.resolve({ stopReason: "end_turn" })
+          const callId = calls.length === 1 ? "tc-primary" : "tc-side"
+          const args = { task: callId }
+          opts.onUpdate({ sessionUpdate: "tool_call", toolCallId: callId, title: "Running: @host/write", rawInput: args })
+          laneRouter.route({ callId, toolName: "write", args })
+          return new Promise<{ stopReason: string }>((resolve) => {
+            complete.set(callId, () => resolve({ stopReason: "end_turn" }))
+          })
+        }),
+      })
+      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
+      const headers = { "x-session-affinity": "aff-primary" }
+      const tools: LanguageModelV3FunctionTool[] = [
+        { type: "function", name: "write", inputSchema: { type: "object" } },
+      ]
+      const task: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "port it" }] }]
+      const side: LanguageModelV3Prompt = [
+        ...task,
+        { role: "assistant", content: [{ type: "text", text: "working" }] },
+        { role: "user", content: [{ type: "text", text: "summarize" }] },
+      ]
+      const send = async (prompt: LanguageModelV3Prompt) => collectStream(
+        (await model.doStream(makeCallOptions(prompt, { headers, tools }))).stream,
+      )
+      const answer = (prompt: LanguageModelV3Prompt, callId: string, image = false): LanguageModelV3Prompt => [
+        ...prompt,
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: callId, toolName: "write", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: callId, toolName: "write", output: image
+          ? { type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }] }
+          : { type: "text", value: "done" } }] },
+      ]
+      await send(task)
+      await send(side)
+      expect(calls[1].sessionId).not.toBe(calls[0].sessionId)
+      await send(answer(task, "tc-primary"))
+      expect(loadPersistedSession(cwd, "aff-primary")?.kiroSessionId).toBe(calls[0].sessionId)
+      expect(existsSync(toolsPaths[1])).toBe(true)
+      const parts = await send(answer(side, "tc-side", kind === "image"))
+      expect(parts.filter(part => part.type === "error")).toEqual([])
+      expect(parts.some(part => part.type === "finish")).toBe(true)
+      expect({
+        session: loadPersistedSession(cwd, "aff-primary")?.kiroSessionId,
+        sideToolsExist: existsSync(toolsPaths[1]),
+      }).toEqual({ session: calls[0].sessionId, sideToolsExist: false })
+      expect(existsSync(toolsPaths[0])).toBe(true)
+      expect(client.removeSessionToolsFile).toHaveBeenCalledWith(toolsPaths[1])
+    })
+
     test.each(["background", "fork"])("a %s history reset does not cancel the live turn", async (shape) => {
       const { calls, client, ipc, model, history, laneRouter, cwd } = openTurnFixture()
       const register = spyOn(laneRouter, "register")

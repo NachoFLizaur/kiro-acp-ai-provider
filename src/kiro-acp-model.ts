@@ -2332,6 +2332,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       throw new Error(`No pending turn for session ${sessionId}`)
     }
 
+    options = { ...options, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }
+
     // Earlier rounds' results remain in the prompt.
     const toolResults = this.extractToolResults(options.prompt, turn.pendingToolCalls)
       .filter((r) => turn.pendingToolCalls.has(r.toolCallId))
