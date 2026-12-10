@@ -653,6 +653,14 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
                 chunks.push(block.text)
               } else if (block.type === "image-data") {
                 chunks.push(`[Image: ${block.mediaType}]`)
+              } else if (block.type === "file-data") {
+                chunks.push(isImageMediaType(block.mediaType)
+                  ? `[Image: ${normalizeMediaType(block.mediaType)}]`
+                  : `[File: ${block.mediaType}]`)
+              } else if (block.type === "image-url" || block.type === "image-file-id") {
+                chunks.push("[Image]")
+              } else if (block.type === "file-url" || block.type === "file-id") {
+                chunks.push("[File]")
               }
             }
             text = chunks.join("\n")
