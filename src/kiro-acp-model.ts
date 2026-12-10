@@ -572,9 +572,7 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
   const queryIndexes = userQueryIndexes(prompt)
-  // When the prompt ends with tool results, the fallback query is the task the
-  // replies below already answer. It stays in place and the model is told to
-  // continue, instead of being handed the task again after its own progress.
+  // Keep a mid-turn task before its replies instead of resending it as a new query.
   const midTurn = queryIndexes.length > 0 && prompt
     .slice(queryIndexes[0] + 1)
     .some((m) => m.role === "assistant" || m.role === "tool")
@@ -587,9 +585,6 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
       continue
     }
 
-    // User messages are history like any other and stay where they stand:
-    // deferring each one to the next flushed the task below the replies it
-    // produced. Only the trailing user messages are the query, appended at the end.
     if (message.role === "user") {
       const toolMedia = isToolMediaMessage(prompt, index)
       const parts: string[] = []
@@ -628,11 +623,6 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
       continue
     }
 
-    // Tool results carry the evidence the model already gathered; a session
-    // that starts empty must not lose them. Tool names stay out of the replay
-    // (anti-priming, as above), and failures and refusals keep their own
-    // labels so a new session does not retry what already failed or was
-    // denied. Media in tool output degrades to a placeholder.
     if (message.role === "tool") {
       for (const part of message.content) {
         if (part.type !== "tool-result") continue
@@ -2219,19 +2209,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let deliversInstructions = false
     let promptBlocks: ContentBlock[]
 
-    // A freshly created kiro session has no history of its own, and a reset
-    // one is about to lose it: both must carry the full conversation. A
-    // loaded session keeps its history in kiro-cli, so only the incremental
-    // parts go over the wire there. Everything except system messages and the
-    // query counts as history, including the assistant and tool messages of a
-    // turn that a fresh session joins midway.
+    // Loaded sessions already retain history in kiro-cli.
     const hasHistory = (reset || created) && hasReplayableHistory(options.prompt)
 
     if (hasHistory) {
       const compositeText = formatConversationReplay(options.prompt)
-      // The replay renders images as placeholders; carry the current
-      // message's image blocks alongside so the model still sees what the
-      // user just attached.
+      // Replay placeholders do not carry the current query's image bytes.
       const imageBlocks = userParts.filter((p) => p.type === "image")
       promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]
       deliversInstructions = !!systemPrompt

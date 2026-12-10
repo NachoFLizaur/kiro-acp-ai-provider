@@ -229,8 +229,6 @@ describe("trailing user messages (#7)", () => {
         return { stopReason: "end_turn" }
       }),
     })
-    // A loaded session keeps its kiro-cli history, so only the query is sent;
-    // a created one would get the full replay.
     const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client, sessionId, stall: { afterMs: 0 } })
     const send = async (prompt: LanguageModelV3Prompt, reset = false) => {
       await collectStream((await model.doStream(makeCallOptions(prompt, {
@@ -7228,12 +7226,7 @@ describe("isolated subagent client idle cleanup", () => {
   })
 })
 
-// ---------------------------------------------------------------------------
-// Conversation replay on freshly created sessions
-// ---------------------------------------------------------------------------
-
 describe("conversation replay on fresh sessions", () => {
-  /** Run a doStream whose session is created by this call; return the prompt blocks sent to kiro. */
   async function replayOf(prompt: LanguageModelV3Prompt): Promise<unknown> {
     let capturedPrompt: unknown
     const client = createMockClient({
