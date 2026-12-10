@@ -101,7 +101,13 @@ function isImageMediaType(mediaType: string): boolean {
 // Types
 // ---------------------------------------------------------------------------
 
-/** State for an ongoing prompt paused waiting for tool results. */
+type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; call: PendingToolCall }
+
+interface TurnCarry {
+  events: CarriedEvent[]
+  chars: number
+}
+
 interface PendingTurnState {
   sessionId: string
   promptPromise: Promise<{ stopReason: string }>
@@ -109,6 +115,7 @@ interface PendingTurnState {
   outputCharCount: number
   streamSegment: number
   promptAbort: AbortController
+  carry: TurnCarry
   affinityId?: string
   /** Stall accounting carried across tool-call segments of the same turn. */
   stalledMs: number
@@ -1606,6 +1613,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions
     /** Stall accounting inherited from earlier segments of the same turn. */
     initialStall?: { stalledMs: number; hint: string | undefined; reason: string | undefined }
+    initialCarry?: TurnCarry
     /** Called when tool calls are flushed to save/update pending turn state. */
     savePendingTurn: (state: {
       pendingToolCalls: Map<string, PendingToolCall>
@@ -1614,12 +1622,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       stalledMs: number
       stallHint: string | undefined
       stallReason: string | undefined
+      carry: TurnCarry
     }) => void
   }): {
     readable: ReadableStream<LanguageModelV3StreamPart>
     onUpdate: (update: SessionUpdate) => void
     onToolCall: (pendingCall: PendingToolCall) => void
     attachPromise: (promptPromise: Promise<{ stopReason: string }>) => void
+    replayCarry: () => void
   } {
     const {
       sessionId,
@@ -1628,6 +1638,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       streamSegment,
       options,
       initialStall,
+      initialCarry,
       savePendingTurn,
     } = params
 
@@ -1640,6 +1651,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let reasoningStarted = false
     let outputCharCount = initialOutputCharCount
     let streamClosed = false
+    const carry: TurnCarry = { events: [], chars: 0 }
+    const carryEvent = (event: CarriedEvent): void => {
+      if (carry.events.length >= 256) return
+      try {
+        const chars = JSON.stringify(event).length
+        if (carry.chars + chars > 262_144) return
+        carry.events.push(event)
+        carry.chars += chars
+      } catch {
+        return
+      }
+    }
     const textId = `txt-${streamSegment}`
     const reasoningId = `reasoning-${streamSegment}`
 
@@ -1912,6 +1935,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         stalledMs,
         stallHint,
         stallReason,
+        carry,
       })
 
       const metadata = this.client.getMetadata(sessionId)
@@ -1930,6 +1954,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onToolCall = (pendingCall: PendingToolCall): void => {
+      if (streamClosed) {
+        carryEvent({ type: "tool", call: pendingCall })
+        return
+      }
       // kiro-cli invoking a tool is output; the flush that follows stops the watchdog.
       noteActivity()
       bufferedToolCalls.push(pendingCall)
@@ -1942,7 +1970,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onUpdate = (update: SessionUpdate): void => {
-      if (streamClosed) return
+      if (update.sessionUpdate === "tool_call") {
+        const { toolCallId, toolName, args: cleanArgs } = parseToolCallNotification(
+          update as Record<string, unknown>,
+        )
+        if (toolCallId && toolName) laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs)
+      }
+      if (streamClosed) {
+        if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
+          const text = (update.content as { text?: unknown } | undefined)?.text
+          if (typeof text === "string" && text.length <= 262_144) {
+            carryEvent({ type: "update", update: { sessionUpdate: update.sessionUpdate, content: { text } } })
+          }
+        }
+        return
+      }
 
       // Every session/update is activity, whatever its kind. Settling the
       // stall window first keeps the notice fragment closed before the real
@@ -1976,12 +2018,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
           writePart({ type: "reasoning-delta", id: reasoningId, delta: text })
         }
-      } else if (updateType === "tool_call") {
-        const { toolCallId, toolName, args: cleanArgs } = parseToolCallNotification(
-          update as Record<string, unknown>,
-        )
-        if (toolCallId && toolName) {
-          laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs)
+      }
+    }
+
+    const replayCarry = (): void => {
+      const events = initialCarry?.events.splice(0) ?? []
+      if (initialCarry) initialCarry.chars = 0
+      for (const event of events) {
+        if (event.type === "tool") onToolCall(event.call)
+        else {
+          if (bufferedToolCalls.length > 0) void flushToolCalls()
+          onUpdate(event.update)
         }
       }
     }
@@ -1990,7 +2037,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       promptPromise
         .then(async (result) => {
           if (streamClosed) {
-            if (this.pendingTurns.get(sessionId)?.promptPromise === promptPromise) {
+            if (this.pendingTurns.get(sessionId)?.carry === carry) {
               this.pendingTurns.delete(sessionId)
             }
             clearStallTimer()
@@ -2165,7 +2212,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
     }
 
-    return { readable, onUpdate, onToolCall, attachPromise }
+    return { readable, onUpdate, onToolCall, attachPromise, replayCarry }
   }
 
   // -------------------------------------------------------------------------
@@ -2260,6 +2307,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           outputCharCount: state.outputCharCount,
           streamSegment: state.nextSegment,
           promptAbort,
+          carry: state.carry,
           affinityId: affinityFromOptions(options),
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
@@ -2330,13 +2378,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     if (!hasImages) {
       // Original path: send tool results with content as-is
-      const { readable, onUpdate, onToolCall, attachPromise } = this.createPromptStream({
+      const { readable, onUpdate, onToolCall, attachPromise, replayCarry } = this.createPromptStream({
         sessionId,
         promptAbort: turn.promptAbort,
         initialOutputCharCount: turn.outputCharCount,
         streamSegment: turn.streamSegment,
         options,
         initialStall: { stalledMs: turn.stalledMs, hint: turn.stallHint, reason: turn.stallReason },
+        initialCarry: turn.carry,
         savePendingTurn: (state) => {
           turn.pendingToolCalls = state.pendingToolCalls
           turn.outputCharCount = state.outputCharCount
@@ -2344,6 +2393,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           turn.stalledMs = state.stalledMs
           turn.stallHint = state.stallHint
           turn.stallReason = state.stallReason
+          turn.carry = state.carry
+          this.pendingTurns.set(sessionId, turn)
         },
       })
 
@@ -2351,6 +2402,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       laneRouter?.updateHandler(sessionId, onToolCall)
 
       this.client.setPromptCallback(sessionId, onUpdate)
+      replayCarry()
 
       for (const result of toolResults) {
         this.sendToolResult(result.toolCallId, result.result, false, result.content)
@@ -2421,6 +2473,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           outputCharCount: state.outputCharCount,
           streamSegment: state.nextSegment,
           promptAbort,
+          carry: state.carry,
           affinityId: turn.affinityId,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,

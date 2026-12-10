@@ -7374,6 +7374,121 @@ describe("isolated subagent client idle cleanup", () => {
     expect(child.stop).toHaveBeenCalledTimes(1)
   })
 
+  function resultOptions() {
+    const options = childOptions()
+    options.prompt.push(
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc-long", toolName: "bash", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "tc-long", toolName: "bash", output: { type: "text", value: "done" } }] },
+    )
+    return options
+  }
+
+  test("keeps a live turn registered throughout a resumed segment", async () => {
+    const { model, resolve } = pendingFixture()
+    await drainToolCalls(model)
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const turn = entry.model.pendingTurns.get("sess-1")
+    const parts = collectStream((await model.doStream(resultOptions())).stream)
+    try {
+      expect(entry.model.pendingTurns.get("sess-1")).toBe(turn)
+    } finally {
+      resolve({ stopReason: "end_turn" })
+      await parts
+    }
+    expect(entry.model.pendingTurns.size).toBe(0)
+  })
+
+  test("replays the reply to a tool error when the host resumes", async () => {
+    let update!: PromptOptions["onUpdate"]
+    let settle!: (value: { stopReason: string }) => void
+    const { model, child } = fixture((opts, router) => {
+      update = opts.onUpdate
+      router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { settle = resolve })
+    })
+    await drainToolCalls(model)
+    update({ sessionUpdate: "agent_thought_chunk", content: { text: "The tool failed." } })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "That call hit the time limit." } })
+    const result = await model.doStream(resultOptions())
+    const partsPromise = collectStream(result.stream)
+    settle({ stopReason: "end_turn" })
+    const parts = await partsPromise
+    expect(parts.filter(p => p.type === "reasoning-delta" || p.type === "text-delta").map(p => p.delta))
+      .toEqual(["The tool failed.", "That call hit the time limit."])
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+  })
+
+  test("replays a retried tool call and keeps later text for the next segment", async () => {
+    let update!: PromptOptions["onUpdate"]
+    let router!: LaneRouter
+    const { model } = fixture((opts, lane) => {
+      update = opts.onUpdate
+      router = lane
+      lane.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    })
+    await drainToolCalls(model)
+    router.route({ callId: "tc-retry", toolName: "bash", args: { command: "retry" } })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "After retry" } })
+    const result = await model.doStream(resultOptions())
+    const parts = await collectStream(result.stream)
+    expect(parts.filter(p => p.type === "tool-call").map(p => p.toolCallId)).toEqual(["tc-retry"])
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const turn = [...entry.model.pendingTurns.values()][0] as any
+    expect(turn.carry.events).toEqual([
+      { type: "update", update: { sessionUpdate: "agent_message_chunk", content: { text: "After retry" } } },
+    ])
+  })
+
+  test("correlates a retry to its closed session beside another session", async () => {
+    let update!: PromptOptions["onUpdate"]
+    let router!: LaneRouter
+    let sessionId = ""
+    const { model } = fixture((opts, lane) => {
+      update = opts.onUpdate
+      router = lane
+      sessionId = opts.sessionId
+      lane.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    })
+    await drainToolCalls(model)
+    const other = mock(() => {})
+    router.register("another-session", other)
+    router.route({ callId: "tc-retry", toolName: "bash", args: { command: "retry" } })
+    update({ sessionUpdate: "tool_call", toolCallId: "acp-retry", title: "Running: @tools/bash", rawInput: { command: "retry" } })
+    expect(router.getBufferedCallCount()).toBe(0)
+    jest.advanceTimersByTime(2_100)
+    expect(other).not.toHaveBeenCalled()
+    const result = await model.doStream(resultOptions())
+    const parts = collectStream(result.stream)
+    await flushMicrotasks()
+    jest.advanceTimersByTime(100)
+    expect((await parts).filter(p => p.type === "tool-call").map(p => p.toolCallId)).toEqual(["tc-retry"])
+    expect(sessionId).not.toBe("another-session")
+  })
+
+  test("bounds carried output by event count and characters", async () => {
+    let update!: PromptOptions["onUpdate"]
+    const { model } = fixture((opts, router) => {
+      update = opts.onUpdate
+      router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    })
+    await drainToolCalls(model)
+    for (let i = 0; i < 300; i++) update({ sessionUpdate: "agent_message_chunk", content: { text: "x" } })
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const turn = [...entry.model.pendingTurns.values()][0] as any
+    expect(turn.carry.events).toHaveLength(256)
+    expect(turn.carry.chars).toBeLessThanOrEqual(262_144)
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(300_000) } })
+    expect(turn.carry.events).toHaveLength(256)
+    turn.carry.events.length = 0
+    turn.carry.chars = 0
+    for (let i = 0; i < 10; i++) update({ sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(100_000) } })
+    expect(turn.carry.events).toHaveLength(2)
+    expect(turn.carry.chars).toBeLessThanOrEqual(262_144)
+  })
+
   test("uses the isolated client's configured hold limit", async () => {
     const holdMs = 2 * IDLE_MS + 1_000
     const { model, child } = fixture((_opts, router) => {
