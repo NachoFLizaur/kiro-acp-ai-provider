@@ -451,22 +451,8 @@ export class ACPClient {
    */
   private agentConfigPath: string | null = null
 
-  /**
-   * The ACP-shaped MCP server entries of each session, keyed by its canonical
-   * session id. A session is self-describing: `session/new` and `session/load`
-   * carry the bridge for THAT session's own tools file, never another
-   * session's. Recorded on creation and on every successful load, so a later
-   * plain load restates the same binding.
-   */
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
 
-  /**
-   * ACP request-shaped stdio entry for the bridge serving `toolsFilePath`.
-   * Without an agent there is no generated agent config and no MCP bridge
-   * (see the toolless start path), so requests keep sending `[]`. Otherwise
-   * the entry is derived from mcpServerEntry()/getMcpServerName(), so it
-   * agrees with what generateAgentConfig() would name and pass to the bridge.
-   */
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
     const entry = mcpServerEntry({
@@ -732,8 +718,6 @@ export class ACPClient {
   // -------------------------------------------------------------------------
 
   async createSession(): Promise<ACPSession> {
-    // No tools, no MCP bridge: the request carries an empty mcpServers list,
-    // and the agent config carries none either (it is written once at start).
     return this.sendNewSession()
   }
 
@@ -1008,14 +992,6 @@ export class ACPClient {
     }
   }
 
-  /**
-   * Create a new session that carries its own MCP bridge entry for
-   * `toolsFilePath`. The agent config is written once at start() and carries
-   * no MCP server, so nothing is rewritten here: each session's registration
-   * travels on its own request and cannot disturb the other sessions. The
-   * mutex keeps session creation serialized across model instances sharing
-   * this client.
-   */
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
     const previousLock = this.sessionCreationLock
     let releaseLock: () => void
@@ -1174,15 +1150,7 @@ export class ACPClient {
   // Internal: Agent config setup
   // -------------------------------------------------------------------------
 
-  /**
-   * Generate and write the agent config file.
-   *
-   * The config carries NO MCP server: every session's server travels on its
-   * own `session/new` / `session/load` request, so concurrent sessions never
-   * share, hot-load or clobber each other's bridges. When a populated tools
-   * file path is provided, the IPC coordinates are injected into that file so
-   * the bridge can call back into this process.
-   */
+  // Keep the shared config server-free; each session registers its own bridge.
   private setupAgentConfig(populatedToolsFilePath?: string): void {
     if (populatedToolsFilePath) {
       const toolsFile = populatedToolsFilePath

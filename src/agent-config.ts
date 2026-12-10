@@ -75,11 +75,7 @@ export interface McpServerConfigEntry {
   cwd: string
 }
 
-/**
- * The `mcpServers` entry for a bridge serving `toolsFilePath`. Used by
- * generateAgentConfig() and by the ACP request payloads, so the agent config
- * and the request entries a session carries agree on the bridge arguments.
- */
+/** Share bridge command arguments between agent configs and session requests. */
 export function mcpServerEntry(options: {
   mcpBridgePath: string
   toolsFilePath: string

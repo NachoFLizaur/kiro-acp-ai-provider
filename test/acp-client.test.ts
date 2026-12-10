@@ -1314,7 +1314,6 @@ type FakeProcess = EventEmitter & {
   requests: Array<{ method?: string; params?: Record<string, unknown> }>
 }
 
-/** In-memory stand-in for `kiro-cli acp`: answers initialize, exits on stdin end. */
 function fakeKiroProcess(): FakeProcess {
   const proc = new EventEmitter() as FakeProcess
   proc.stdin = new PassThrough()
@@ -1345,8 +1344,7 @@ function fakeKiroProcess(): FakeProcess {
       )
     }
     if (msg.method === "session/load") {
-      // Real kiro-cli 3.6.0 omits sessionId on session/load (measured); the
-      // "sess-rename" knob simulates an agent that answers with a new id.
+      // Omit sessionId by default; one fixture exercises a renamed session.
       const result: Record<string, unknown> = {
         modes: { currentModeId: "agent", availableModes: [] },
         models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
@@ -2100,15 +2098,6 @@ describe("isKiroNotLoggedInError", () => {
   })
 })
 
-// ---------------------------------------------------------------------------
-// Per-session MCP servers on session/new and session/load
-//
-// Every session's request must carry the MCP bridge entry for THAT session's
-// tools file, so kiro-cli spawns a bridge serving the right tools even when
-// the agent config on disk is stale (review C1: a client-level "last config
-// written" must never leak one session's servers into another's load).
-// ---------------------------------------------------------------------------
-
 describe("own bridge permission policy", () => {
   let spies: ReturnType<typeof installChildProcessSpies>
   let cwd: string
@@ -2344,7 +2333,6 @@ describe("per-session MCP servers", () => {
     const first = lastParams("session/load").mcpServers as Array<Record<string, unknown>>
     expect(first[0].args).toContain(toolsC)
 
-    // The re-bind sticks: a later plain load restates the new binding.
     await client.loadSession(session.sessionId)
     const second = lastParams("session/load").mcpServers as Array<Record<string, unknown>>
     expect(second[0].args).toContain(toolsC)
@@ -2408,8 +2396,6 @@ describe("per-session MCP servers", () => {
     expect(servers[0].args).toContain(toolsA)
   })
 
-  // Pins today's behavior (a session never seen in this process has no
-  // binding to restate), not a desired contract change.
   test("loadSession without a binding or tools file sends an empty list", async () => {
     const cwd = makeCwd()
     const client = await startClient(cwd)
