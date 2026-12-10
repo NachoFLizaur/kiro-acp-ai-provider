@@ -2240,7 +2240,27 @@ describe("KiroACPLanguageModel", () => {
   })
 
   describe("doStream() — fresh prompt beside an open turn", () => {
+    let originalXdgDataHome: string | undefined
+    let testDir: string
+    let toolsDirs: string[]
+
+    beforeEach(() => {
+      originalXdgDataHome = process.env.XDG_DATA_HOME
+      testDir = createTempToolsDir()
+      toolsDirs = []
+      process.env.XDG_DATA_HOME = testDir
+    })
+
+    afterEach(() => {
+      if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = originalXdgDataHome
+      for (const dir of toolsDirs) rmSync(dir, { recursive: true, force: true })
+      rmSync(testDir, { recursive: true, force: true })
+    })
+
     function openTurnFixture() {
+      const cwd = createTempToolsDir()
+      toolsDirs.push(cwd)
       const laneRouter = new LaneRouter()
       const ipc = createMockIPCServer()
       const calls: PromptOptions[] = []
@@ -2248,8 +2268,8 @@ describe("KiroACPLanguageModel", () => {
       const client = createMockClient({
         getLaneRouter: mock(() => laneRouter),
         getIPCServer: mock(() => ipc),
-        getCwd: mock(() => createTempToolsDir()),
-        loadSession: mock(() => Promise.reject(new Error("busy"))),
+        getCwd: mock(() => cwd),
+        loadSession: mock((sessionId: string) => Promise.resolve({ sessionId } as ACPSession)),
         createSession: mock(() => Promise.resolve({ sessionId: `sess-${++sessions}` } as ACPSession)),
         prompt: mock((opts: PromptOptions) => {
           calls.push(opts)
@@ -2267,15 +2287,19 @@ describe("KiroACPLanguageModel", () => {
         { role: "assistant", content: [{ type: "text", text: "working" }] },
         { role: "user", content: [{ type: "text", text: "summarize" }] },
       ]
-      return { calls, client, ipc, model, history }
+      return { calls, client, ipc, model, history, laneRouter }
     }
 
     test("runs in a one-shot session with the history and leaves the turn open", async () => {
-      const { calls, client, ipc, model, history } = openTurnFixture()
+      const { calls, client, ipc, model, history, laneRouter } = openTurnFixture()
+      const register = spyOn(laneRouter, "register")
       const headers = { "x-session-affinity": "aff-open" }
       await collectStream((await model.doStream(makeCallOptions(history.slice(0, 1), { headers }))).stream)
       await collectStream((await model.doStream(makeCallOptions(history, { headers }))).stream)
 
+      expect(calls[1].sessionId).not.toBe(calls[0].sessionId)
+      expect(register.mock.calls.filter(([id]) => id === calls[0].sessionId)).toHaveLength(1)
+      expect(client.loadSession).not.toHaveBeenCalled()
       expect(client.createSession).toHaveBeenCalledTimes(2)
       const replay = (calls[1].prompt[0] as { text: string }).text
       expect(replay).toContain("User: port it")
