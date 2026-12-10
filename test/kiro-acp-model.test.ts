@@ -6,7 +6,8 @@ import type { ACPClient, ACPSession, SessionUpdate, PromptOptions } from "../src
 import { InstructionDeliveryLedger, INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT, type InstructionDeliveryToken } from "../src/delivery-ledger"
 import type { IPCServer, PendingToolCall, ToolResultRequest } from "../src/ipc-server"
 import { LaneRouter } from "../src/lane-router"
-import { loadPersistedSession, persistSession } from "../src/session-storage"
+import { loadPersistedSession, loadPromptHashes, persistPromptHashes, persistSession } from "../src/session-storage"
+import { hashPromptMessages } from "../src/session-affinity"
 import type {
   LanguageModelV3CallOptions,
   LanguageModelV3StreamPart,
@@ -291,6 +292,28 @@ describe("trailing user messages (#7)", () => {
     expect(calls[1].prompt).toEqual(calls[0].prompt.slice(1))
     expect(client.openInstructionDelivery).toHaveBeenCalledTimes(1)
     expect(client.loadSession).toHaveBeenCalledTimes(2)
+  })
+
+  test("a created session replays history and carries current-turn images after the replay text", async () => {
+    const { calls, client, send } = fixture()
+    await send([
+      imageUser("older task", "old-image", "image/gif"), assistant("older answer"),
+      { role: "system", content: "A" }, imageUser("reminder", "first-image", "image/png"),
+      { role: "system", content: "B" }, imageUser("request", "second-image", "image/*"),
+    ])
+    expect(client.loadSession).not.toHaveBeenCalled()
+    expect(client.createSession).toHaveBeenCalledTimes(1)
+    expect(calls).toHaveLength(1)
+    expect(calls[0].prompt).toEqual([
+      { type: "text", text: expect.stringContaining("<context>") },
+      { type: "image", data: "first-image", mimeType: "image/png" },
+      { type: "image", data: "second-image", mimeType: "image/jpeg" },
+    ])
+    const text = calls[0].prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
+    expect(text).toContain(systemBlock)
+    expect(text).toContain("User: older task")
+    expect(text).toContain("Assistant: older answer")
+    expect(text).toContain(`reminder\n[Image: image/png]${separator}request\n[Image: image/jpeg]`)
   })
 
   test("fresh PDF-only messages do not add leading, doubled, or trailing text separators", async () => {
@@ -7888,4 +7911,92 @@ describe("conversation replay on fresh sessions", () => {
       { type: "image", data: "aW1n", mimeType: "image/png" },
     ])
   })
+})
+
+test("a restarted host replays conversation history when its persisted session cannot load", async () => {
+  const expectedReplay = "yes"
+  const directory = createTempToolsDir()
+  const originalDataHome = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = directory
+  const affinity = "restart-conversation"
+  const seed: LanguageModelV3Prompt = [
+    { role: "system", content: "Be concise." },
+    { role: "user", content: [{ type: "text", text: "q1" }] },
+  ]
+
+  function fixture(sessionId: string, failLoad = false) {
+    const calls: PromptOptions[] = []
+    const session: ACPSession = {
+      sessionId,
+      modes: { currentModeId: "agent", availableModes: [] },
+      models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+    }
+    const client = createMockClient({
+      getCwd: mock(() => directory),
+      getAgentName: mock(() => "agent"),
+      createSessionToolsFilePath: mock((id: string) => join(directory, `tools-${id}.json`)),
+      createSessionWithToolsPath: mock(async () => session),
+      loadSession: mock(async () => {
+        if (failLoad) throw new Error("Session not found")
+        return session
+      }),
+      prompt: mock(async (options: PromptOptions) => {
+        calls.push(options)
+        options.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "a1" } })
+        return { stopReason: "end_turn" }
+      }),
+    } as unknown as Partial<ACPClient>)
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", {
+      client,
+      affinityPrompts: new Map(),
+      affinityStore: {
+        load: (key) => loadPromptHashes(directory, key) ?? undefined,
+        save: (key, hashes) => persistPromptHashes(directory, key, hashes),
+      },
+      stall: { afterMs: 0 },
+    })
+    return { client, model, calls }
+  }
+
+  async function send(model: KiroACPLanguageModel, prompt: LanguageModelV3Prompt) {
+    const result = await model.doStream(makeCallOptions(prompt, {
+      headers: { "x-session-affinity": affinity },
+      tools: [{ type: "function", name: "lookup", inputSchema: { type: "object" } }],
+    }))
+    const parts = await collectStream(result.stream)
+    expect(parts.filter((part) => part.type === "error")).toEqual([])
+    expect(parts.some((part) => part.type === "finish")).toBe(true)
+  }
+
+  try {
+    const first = fixture("saved-session")
+    await send(first.model, seed)
+    expect(loadPromptHashes(directory, affinity)).toEqual(hashPromptMessages(seed))
+    expect(loadPersistedSession(directory, affinity)?.kiroSessionId).toBe("saved-session")
+    await first.client.stop()
+
+    const second = fixture("fresh-session", true)
+    expect(second.model).not.toBe(first.model)
+    expect(second.client).not.toBe(first.client)
+    await send(second.model, [
+      ...seed,
+      { role: "assistant", content: [{ type: "text", text: "a1" }] },
+      { role: "user", content: [{ type: "text", text: "q2" }] },
+    ])
+    expect(second.client.loadSession).toHaveBeenCalledTimes(1)
+    expect(second.client.loadSession).toHaveBeenCalledWith("saved-session", expect.stringContaining(join(directory, "tools-")))
+    expect(second.client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
+    expect(second.calls).toHaveLength(1)
+    expect(second.calls[0].sessionId).toBe("fresh-session")
+    const text = second.calls[0].prompt.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
+    expect(text.includes("<context>") ? "yes" : "no").toBe(expectedReplay)
+    expect(text).toContain("User: q1")
+    expect(text).toContain("Assistant: a1")
+    expect(text).toContain("q2")
+    await second.client.stop()
+  } finally {
+    if (originalDataHome === undefined) delete process.env.XDG_DATA_HOME
+    else process.env.XDG_DATA_HOME = originalDataHome
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
