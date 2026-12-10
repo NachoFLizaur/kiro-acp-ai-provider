@@ -490,53 +490,221 @@ describe("ACPClient", () => {
   })
 
   describe("permission handling", () => {
-    test("auto-approves with allow_always by default", () => {
-      const client = new ACPClient({ cwd: "/tmp" })
-      const handleLine = (client as any).handleLine.bind(client)
+    // Permission options as sent by kiro-cli 3.1.0.
+    const liveKiroCatalog = [
+      { optionId: "allow_once", name: "Yes", kind: "allow_once" },
+      { optionId: "allow_always", name: "Always", kind: "allow_always" },
+      { optionId: "reject_once", name: "No", kind: "reject_once" },
+    ]
+    const catalogCases: Array<{
+      name: string
+      options: unknown[]
+      agentless: string | null
+      agent: string | null
+    }> = [
+      {
+        name: "live Kiro modern catalog",
+        options: liveKiroCatalog,
+        agentless: "allow_once", agent: "reject_once",
+      },
+      {
+        name: "legacy id/label catalog",
+        options: [
+          { id: "allow_always", label: "Always" },
+          { id: "allow_once", label: "Yes" },
+          { id: "reject_once", label: "No" },
+          { id: "reject_always", label: "Never" },
+        ],
+        agentless: "allow_once", agent: "reject_once",
+      },
+      {
+        name: "Kiro V3 accept/reject ids selected by kind",
+        options: [
+          { optionId: "always", kind: "allow_always" },
+          { optionId: "accept", kind: "allow_once" },
+          { optionId: "reject", kind: "reject_once" },
+          { optionId: "never", kind: "reject_always" },
+        ],
+        agentless: "accept", agent: "reject",
+      },
+      {
+        name: "catalog without allow_once",
+        options: [liveKiroCatalog[1], liveKiroCatalog[2]],
+        agentless: null, agent: "reject_once",
+      },
+      {
+        name: "catalog without reject_once",
+        options: [liveKiroCatalog[0], liveKiroCatalog[1],
+          { optionId: "reject_always", kind: "reject_always" }],
+        agentless: "allow_once", agent: null,
+      },
+      {
+        name: "empty catalog",
+        options: [],
+        agentless: null, agent: null,
+      },
+      {
+        name: "persistent-only catalog never selects *_always",
+        options: [liveKiroCatalog[1], { optionId: "reject_always", kind: "reject_always" }],
+        agentless: null, agent: null,
+      },
+      {
+        name: "id/kind conflicts use kind, not id",
+        options: [
+          { optionId: "allow_once", kind: "reject_once" },
+          { optionId: "reject_once", kind: "allow_once" },
+        ],
+        agentless: "reject_once", agent: "allow_once",
+      },
+      {
+        name: "reordered catalog does not use first-option fallback",
+        options: [...liveKiroCatalog].reverse(),
+        agentless: "allow_once", agent: "reject_once",
+      },
+      {
+        name: "first offered matching kind wins",
+        options: [
+          { optionId: "first-reject", kind: "reject_once" },
+          { optionId: "first-accept", kind: "allow_once" },
+          { optionId: "second-accept", kind: "allow_once" },
+          { optionId: "second-reject", kind: "reject_once" },
+        ],
+        agentless: "first-accept", agent: "first-reject",
+      },
+      {
+        name: "optionId takes precedence over legacy id",
+        options: [
+          { optionId: "allow_once", id: "reject_once" },
+          { optionId: "reject_once", id: "allow_once" },
+        ],
+        agentless: "allow_once", agent: "reject_once",
+      },
+      {
+        name: "kindless modern ACP-name ids retain compatibility",
+        options: [{ optionId: "allow_once" }, { optionId: "reject_once" }],
+        agentless: "allow_once", agent: "reject_once",
+      },
+      {
+        name: "kindless arbitrary ids are not inferred",
+        options: [{ optionId: "accept" }, { id: "reject", label: "No" }],
+        agentless: null, agent: null,
+      },
+      {
+        name: "unknown explicit kinds disable id inference",
+        options: [
+          { optionId: "allow_once", kind: "future-kind" },
+          { optionId: "reject_once", kind: "future-kind" },
+        ],
+        agentless: null, agent: null,
+      },
+      {
+        name: "malformed explicit kinds disable id inference",
+        options: [{ optionId: "allow_once", kind: null }, { optionId: "reject_once", kind: 1 }],
+        agentless: null, agent: null,
+      },
+      {
+        name: "missing and non-string ids cancel rather than synthesize",
+        options: [
+          { kind: "allow_once" }, { kind: "reject_once" },
+          { optionId: 1, id: "allow_once", kind: "allow_once" },
+          { optionId: false, id: "reject_once", kind: "reject_once" },
+        ],
+        agentless: null, agent: null,
+      },
+      {
+        name: "malformed entries are skipped before a valid offered option",
+        options: [null, "allow_once", 1, [], {}, { kind: "allow_once" },
+          { optionId: 1, kind: "reject_once" }, ...liveKiroCatalog],
+        agentless: "allow_once", agent: "reject_once",
+      },
+      {
+        name: "legacy ids with explicit kinds return the offered id",
+        options: [{ id: "accept", kind: "allow_once" }, { id: "reject", kind: "reject_once" }],
+        agentless: "accept", agent: "reject",
+      },
+      {
+        name: "nullish optionId falls back to legacy id",
+        options: [{ optionId: null, id: "allow_once" }, { optionId: null, id: "reject_once" }],
+        agentless: "allow_once", agent: "reject_once",
+      },
+    ]
 
-      // We need to capture what gets written to stdin
-      // Since we don't have a real process, we'll test the handlePermissionRequest method directly
-      const handlePermissionRequest = (client as any).handlePermissionRequest.bind(client)
+    for (const agent of [undefined, "x"]) {
+      const mode = agent ? "agent" : "agentless"
+      for (const catalog of catalogCases) {
+        test(`${mode}: ${catalog.name}`, () => {
+          const client = new ACPClient({ cwd: "/tmp", agent })
+          const request = { toolCall: { toolCallId: "tc-1" }, options: catalog.options }
+          const sentResponses: any[] = []
+          ;(client as any).sendResponse = (id: number, result: unknown) => {
+            sentResponses.push({ id, result })
+          }
 
-      // Mock sendResponse
-      const sentResponses: any[] = []
-      ;(client as any).sendResponse = (id: number, result: unknown) => {
-        sentResponses.push({ id, result })
+          ;(client as any).handlePermissionRequest(1, request)
+
+          const optionId = catalog[mode]
+          expect(sentResponses).toEqual([{ id: 1, result: {
+            outcome: optionId === null
+              ? { outcome: "cancelled" }
+              : { outcome: "selected", optionId },
+          } }])
+          if (optionId !== null) {
+            const offered = catalog.options.find((option: any) =>
+              option !== null && typeof option === "object" &&
+              (option.optionId ?? option.id) === optionId) as any
+            expect(offered).toBeDefined()
+            expect(offered.kind ?? offered.optionId ?? offered.id).toBe(agent ? "reject_once" : "allow_once")
+            expect(offered.kind).not.toBe("allow_always")
+            expect(offered.kind).not.toBe("reject_always")
+          }
+        })
       }
 
-      handlePermissionRequest(1, {
-        toolCall: { toolCallId: "tc-1", name: "bash", rawInput: { command: "ls" } },
-        options: [
-          { id: "allow_always", label: "Allow Always" },
-          { id: "allow_once", label: "Allow Once" },
-          { id: "deny", label: "Deny" },
-        ],
-      })
-
-      expect(sentResponses).toHaveLength(1)
-      expect(sentResponses[0].result).toEqual({
-        outcome: { outcome: "selected", optionId: "allow_always" },
-      })
-    })
-
-    test("falls back to allow_once when allow_always not available", () => {
-      const client = new ACPClient({ cwd: "/tmp" })
-      const handlePermissionRequest = (client as any).handlePermissionRequest.bind(client)
-
-      const sentResponses: any[] = []
-      ;(client as any).sendResponse = (id: number, result: unknown) => {
-        sentResponses.push({ id, result })
+      for (const malformed of [
+        { name: "missing params", params: undefined },
+        { name: "null params", params: null },
+        { name: "missing options", params: { toolCall: { toolCallId: "tc-1" } } },
+        { name: "null options", params: { options: null } },
+        { name: "object options", params: { options: { optionId: "allow_once" } } },
+        { name: "string options", params: { options: "allow_once" } },
+      ]) {
+        test(`${mode}: ${malformed.name} cancels through server dispatch`, () => {
+          const client = new ACPClient({ cwd: "/tmp", agent })
+          const sendResponse = mock((_id: number, _result: unknown) => {})
+          ;(client as any).sendResponse = sendResponse
+          expect(() => (client as any).handleLine(JSON.stringify({
+            jsonrpc: "2.0", id: 2, method: "session/request_permission", params: malformed.params,
+          }))).not.toThrow()
+          expect(sendResponse).toHaveBeenCalledTimes(1)
+          expect(sendResponse).toHaveBeenCalledWith(2, { outcome: { outcome: "cancelled" } })
+        })
       }
 
-      handlePermissionRequest(2, {
-        toolCall: { toolCallId: "tc-2", name: "write_file" },
-        options: [
-          { id: "allow_once", label: "Allow Once" },
-          { id: "deny", label: "Deny" },
-        ],
-      })
+      test(`${mode}: custom selected decision is passed through without default filtering`, () => {
+        const request = { toolCall: { toolCallId: "tc-1" }, options: liveKiroCatalog }
+        const decision = { outcome: { outcome: "selected" as const, optionId: "allow_always" } }
+        const onPermission = mock((_request: import("../src/index").PermissionRequest) => decision)
+        const client = new ACPClient({ cwd: "/tmp", agent, onPermission })
+        const sendResponse = mock((_id: number, _result: unknown) => {})
+        ;(client as any).sendResponse = sendResponse
 
-      expect(sentResponses[0].result).toEqual({
+        ;(client as any).handlePermissionRequest(4, request)
+
+        expect(onPermission).toHaveBeenCalledTimes(1)
+        expect(onPermission.mock.calls[0]?.[0]).toBe(request)
+        expect(sendResponse.mock.calls[0]?.[1]).toBe(decision)
+      })
+    }
+
+    test("trustAllTools without an agent still selects offered allow_once", () => {
+      const client = new ACPClient({ cwd: "/tmp", trustAllTools: true })
+      const sendResponse = mock((_id: number, _result: unknown) => {})
+      ;(client as any).sendResponse = sendResponse
+      ;(client as any).handlePermissionRequest(5, {
+        toolCall: { toolCallId: "tc-1" }, options: liveKiroCatalog,
+      })
+      expect(sendResponse).toHaveBeenCalledTimes(1)
+      expect(sendResponse).toHaveBeenCalledWith(5, {
         outcome: { outcome: "selected", optionId: "allow_once" },
       })
     })
