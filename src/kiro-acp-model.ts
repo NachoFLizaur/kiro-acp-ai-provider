@@ -843,6 +843,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private pendingTurns = new Map<string, PendingTurnState>()
   private readonly retiredCallIds = new Set<string>()
   private readonly sideSessions = new Set<string>()
+  private readonly promptAborts = new Map<string, AbortController>()
+  private readonly discardedTurns = new WeakSet<AbortController>()
 
   /**
    * Isolated ACP clients for subagent sessions (separate kiro-cli processes).
@@ -1244,6 +1246,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private cleanupSessionToolsFile(sessionId: string): void {
     this.sideSessions.delete(sessionId)
+    this.promptAborts.delete(sessionId)
     const entry = this.sessionToolsFiles.get(sessionId)
     if (!entry) return
 
@@ -2002,10 +2005,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     armStallTimer()
 
+    // A replacement controller retires the old turn; image-transfer aborts do not.
+    const previousAbort = this.promptAborts.get(sessionId)
+    if (previousAbort && previousAbort !== promptAbort) this.discardedTurns.add(previousAbort)
+    this.promptAborts.set(sessionId, promptAbort)
     const hostSessionId = options.headers?.["x-opencode-session-id"]
     const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
     const trackedTurn = !this.sideSessions.has(sessionId) && params.trackTurn !== false && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
+          this.discardedTurns.add(promptAbort)
           if (debounceTimer) clearTimeout(debounceTimer)
           debounceTimer = null
           clearStallTimer()
@@ -2388,6 +2396,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return { readable, onUpdate, onToolCall, attachPromise, replayCarry }
   }
 
+  private cancelledStreamResult(): LanguageModelV3StreamResult {
+    return {
+      stream: new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "error", error: new Error("Request was cancelled by user") })
+          controller.close()
+        },
+      }),
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Fresh prompt flow
   // -------------------------------------------------------------------------
@@ -2666,6 +2685,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     } catch {
       // Expected: abort causes rejection
     }
+
+    if (this.discardedTurns.has(turn.promptAbort)) return this.cancelledStreamResult()
 
     // 4. Clean up the pending turn
     this.pendingTurns.delete(sessionId)

@@ -436,3 +436,46 @@ test("cancel keeps an active turn's tools file when its affinity retains the ses
   fake.reply(0, false)
   await parts
 })
+
+test.each([[true, false], [true, true], [false, false], [false, true]])("image resumption cannot replace a successor (cancelled: %s, rejected: %s)", async (cancelled, rejected) => {
+  const provider = createKiroAcp({ cwd, agent: "test-agent", sessionId: "kiro-main", stall: { afterMs: 0 } })
+  const model = provider.languageModel("test-model") as KiroACPLanguageModel
+  const fake = await fakeClient(provider.getClient())
+  const first = await model.doStream(options("host"))
+  const firstParts = collect(first.stream)
+  const held = fake.hold("image-call")
+  await firstParts
+  const request = options("host")
+  request.prompt.push(
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "image-call", toolName: "read", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "image-call", toolName: "read", output: {
+      type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }],
+    } }] },
+  )
+  const resuming = model.doStream(request)
+  expect(await held).toMatchObject({ status: "success" })
+  if (cancelled) expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  const successorHostId = cancelled ? "host" : "replacement"
+  const successor = await model.doStream(options(successorHostId))
+  const successorParts = collect(successor.stream)
+  const successorHeld = fake.hold("successor")
+  await successorParts
+  const pending = (model as any).pendingTurns.get("kiro-main")
+  const callback = (provider.getClient() as any).promptCallbacks.get("kiro-main")
+  const handler = (fake.ipc.getLaneRouter() as any).lanes.get("kiro-main").handler
+  const tools = (model as any).sessionToolsFiles.get("kiro-main")
+  fake.reply(0, rejected)
+  const resumed = await resuming
+  const resumedParts = collect(resumed.stream)
+  if (fake.prompts().length > 2) fake.reply(2, false, "end_turn")
+  expect(await resumedParts).toEqual([{ type: "error", error: expect.any(Error) }])
+  expect(fake.prompts()).toHaveLength(2)
+  expect((model as any).pendingTurns.get("kiro-main")).toBe(pending)
+  expect((provider.getClient() as any).promptCallbacks.get("kiro-main")).toBe(callback)
+  expect((fake.ipc.getLaneRouter() as any).lanes.get("kiro-main").handler).toBe(handler)
+  expect((model as any).sessionToolsFiles.get("kiro-main")).toBe(tools)
+  expect(existsSync(tools.filePath)).toBe(true)
+  expect(fake.ipc.getPendingCount()).toBe(1)
+  expect(provider.cancelTurn({ sessionId: successorHostId })).toBe(true)
+  expect(await successorHeld).toMatchObject({ code: "TOOL_CANCELLED" })
+})
