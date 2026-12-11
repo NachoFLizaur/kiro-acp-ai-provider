@@ -109,6 +109,7 @@ function createClient(prompt: (options: PromptOptions) => Promise<{ stopReason: 
     getIPCServer: () => ({ getLaneRouter: () => router, getPendingCount: () => 0 }),
     getLaneRouter: () => router,
     setPromptCallback: () => {},
+    onSteeringInjected: () => {},
     waitForToolsReady: async () => {},
     waitForSessionTools: async () => true,
     getOrCreateToolsFilePath: () => join(sandbox, "tools.json"),

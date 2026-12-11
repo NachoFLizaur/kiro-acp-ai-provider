@@ -117,6 +117,7 @@ function createMockClient(
     setMode: mock(() => Promise.resolve()),
     steer: mock(async () => true),
     clearSteers: mock(async () => {}),
+    onSteeringInjected: mock(() => {}),
     executeCommand: mock(() =>
       Promise.resolve({ success: true, message: "ok" }),
     ),

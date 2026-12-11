@@ -1,0 +1,100 @@
+import { appendFileSync } from "node:fs"
+import { KiroACPError, type ACPClient } from "./acp-client"
+
+type DeliveryState = "steered" | "injected" | "carried" | "delivered"
+type UserMessage = { index: number; text: string; textOnly: boolean }
+
+interface DeliveryEntry {
+  index: number
+  text: string
+  state: DeliveryState
+  client: ACPClient
+  sessionId: string
+}
+
+/** Track mid-run user input across model instances and session replays. */
+export class SteeringLedger {
+  private conversations = new Map<string, DeliveryEntry[]>()
+  private watched = new WeakSet<ACPClient>()
+  private unsupported = new WeakSet<ACPClient>()
+
+  watch(client: ACPClient): void {
+    if (this.watched.has(client)) return
+    this.watched.add(client)
+    client.onSteeringInjected((sessionId, text) => {
+      for (const entries of this.conversations.values()) {
+        const entry = entries.find(entry => entry.client === client && entry.sessionId === sessionId
+          && entry.state === "steered" && entry.text === text)
+        if (entry) { entry.state = "injected"; return }
+      }
+    })
+  }
+
+  reset(key: string): void {
+    this.conversations.delete(key)
+  }
+
+  entries(key: string): readonly DeliveryEntry[] {
+    return this.conversations.get(key) ?? []
+  }
+
+  record(key: string, message: UserMessage, client: ACPClient, sessionId: string, state: DeliveryState): DeliveryEntry {
+    let entries = this.conversations.get(key)
+    if (!entries) {
+      entries = []
+      this.conversations.set(key, entries)
+      if (this.conversations.size > 128) this.conversations.delete(this.conversations.keys().next().value!)
+    }
+    const existing = entries.find(entry => entry.index === message.index && entry.text === message.text)
+    if (existing) return existing
+    const entry = { index: message.index, text: message.text, state, client, sessionId }
+    entries.push(entry)
+    if (entries.length > 256) entries.shift()
+    return entry
+  }
+
+  async steerMessages(key: string, messages: UserMessage[], client: ACPClient, sessionId: string, isOpen: () => boolean): Promise<void> {
+    let carry = this.unsupported.has(client)
+    for (const message of messages) {
+      const existing = this.entries(key).find(entry => entry.index === message.index && entry.text === message.text)
+      if (existing) { if (existing.state === "carried") carry = true; continue }
+      carry ||= !message.textOnly || !isOpen()
+      const entry = this.record(key, message, client, sessionId, carry ? "carried" : "steered")
+      if (carry) continue
+      try {
+        carry = !await client.steer(sessionId, message.text)
+      } catch (error) {
+        if (error instanceof KiroACPError && error.code === -32601) this.unsupported.add(client)
+        this.logFailure("steer", sessionId, error)
+        carry = true
+      }
+      if (carry && entry.state === "steered") entry.state = "carried"
+    }
+  }
+
+  async reconcile(key: string): Promise<readonly DeliveryEntry[]> {
+    const pending = this.entries(key).filter(entry => entry.state === "steered")
+    const cleared = new Set<string>()
+    for (const entry of pending) {
+      if (cleared.has(entry.sessionId)) continue
+      cleared.add(entry.sessionId)
+      try { await entry.client.clearSteers(entry.sessionId) }
+      catch (error) { this.logFailure("clearSteers", entry.sessionId, error) }
+    }
+    for (const entry of this.entries(key)) {
+      if (entry.state === "steered") entry.state = "carried"
+    }
+    return this.entries(key)
+  }
+
+  delivered(entries: readonly DeliveryEntry[]): void {
+    for (const entry of entries) if (entry.state === "carried") entry.state = "delivered"
+  }
+
+  private logFailure(operation: string, sessionId: string, error: unknown): void {
+    const file = process.env.KIRO_ACP_DEBUG_FILE
+    if (!file) return
+    try { appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), operation, sessionId,
+      steeringError: error instanceof Error ? error.message : String(error) }) + "\n") } catch {}
+  }
+}

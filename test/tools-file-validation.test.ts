@@ -103,6 +103,7 @@ function createMockClient(overrides: Partial<ACPClient> = {}): ACPClient {
     getIPCServer: mock(() => createMockIPCServer()),
     getLaneRouter: mock(() => mockLaneRouter),
     setPromptCallback: mock(() => {}),
+    onSteeringInjected: mock(() => {}),
     waitForToolsReady: mock(() => Promise.resolve()),
     waitForSessionTools: mock(() => Promise.resolve(true)),
     getOrCreateToolsFilePath: mock(() => "/tmp/tools.json"),

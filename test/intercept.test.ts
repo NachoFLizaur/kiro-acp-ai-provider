@@ -135,6 +135,7 @@ function createMockClient(overrides: Partial<ACPClient> = {}): ACPClient {
     getIPCServer: mock(() => null),
     getLaneRouter: mock(() => mockLaneRouter),
     setPromptCallback: mock(() => {}),
+    onSteeringInjected: mock(() => {}),
     waitForToolsReady: mock(() => Promise.resolve()),
     getOrCreateToolsFilePath: mock(() => "/tmp/tools.json"),
     createSessionToolsFilePath: mock((id: string) => `/tmp/kiro-acp/tools-test-${id}.json`),

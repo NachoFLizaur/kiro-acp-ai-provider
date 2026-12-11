@@ -94,6 +94,7 @@ function makeClient(overrides: Partial<ACPClient>): ACPClient {
     getIpcSecret: mock(() => null),
     getLaneRouter: mock(() => laneRouter),
     setPromptCallback: mock(() => {}),
+    onSteeringInjected: mock(() => {}),
     waitForToolsReady: mock(() => Promise.resolve()),
     removeSessionToolsFile: mock(() => {}),
     ...overrides,

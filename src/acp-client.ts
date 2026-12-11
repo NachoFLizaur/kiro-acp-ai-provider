@@ -359,6 +359,7 @@ export class ACPClient {
   private availableTools: AvailableTool[] = []
   private readonly sessionTools = new Map<string, AvailableTool[]>()
   private toolsReadyListeners = new Set<(tools: AvailableTool[], sessionId?: string) => void>()
+  private steeringListeners = new Set<(sessionId: string, text: string) => void>()
 
   /**
    * Per-instance unique ID for tools file isolation. Without this, concurrent
@@ -806,6 +807,10 @@ export class ACPClient {
 
   async clearSteers(sessionId: string): Promise<void> {
     await this.sendRequest("_session/steer/clear", { sessionId })
+  }
+
+  onSteeringInjected(listener: (sessionId: string, text: string) => void): void {
+    this.steeringListeners.add(listener)
   }
 
   // -------------------------------------------------------------------------
@@ -1501,6 +1506,11 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
+
+    const injected = steeringInjectedContent(update)
+    if (sessionId && injected !== undefined) {
+      for (const listener of this.steeringListeners) listener(sessionId, injected)
+    }
 
     /**
      * Kiro's summarization completion (`_meta.kiro.kind`) is read from the update,

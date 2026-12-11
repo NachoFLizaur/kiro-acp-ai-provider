@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { type ACPClient, type ACPSession, type PromptOptions, type SessionUpdate } from "../src/acp-client"
+import { KiroACPError, steeringInjectedContent, type ACPClient, type ACPSession, type PromptOptions, type SessionUpdate } from "../src/acp-client"
+import { SteeringLedger } from "../src/steering-ledger"
 import { InstructionDeliveryLedger } from "../src/delivery-ledger"
 import { LaneRouter } from "../src/lane-router"
 import type { IPCServer, ToolResultRequest } from "../src/ipc-server"
@@ -40,8 +41,10 @@ function fixture(cwd: string, rounds = [["call1"]]) {
   const session: ACPSession = { sessionId: "session", modes: { currentModeId: "agent", availableModes: [] },
     models: { currentModelId: "test-model", availableModels: [] } }
   let update: (value: SessionUpdate) => void = () => {}
+  const injectionListeners = new Set<(sessionId: string, text: string) => void>()
   let complete!: (value: { stopReason: string }) => void
   let current = 0
+  let startTools = true
   let outstanding = new Set(rounds[0])
   const route = () => { for (const callId of rounds[current]) router.route({ callId, toolName: "bash", args: {} }) }
   const ipc = { resolveToolResult: mock((value: ToolResultRequest) => {
@@ -65,7 +68,8 @@ function fixture(cwd: string, rounds = [["call1"]]) {
     prompt: mock((options: PromptOptions) => {
       prompts.push(options)
       update = options.onUpdate
-      if (prompts.length > 1) return Promise.resolve({ stopReason: "end_turn" })
+      if (!startTools) return Promise.resolve({ stopReason: "end_turn" })
+      startTools = false
       return new Promise<{ stopReason: string }>(resolve => {
         complete = resolve
         options.signal?.addEventListener("abort", () => resolve({ stopReason: "cancelled" }), { once: true })
@@ -74,6 +78,7 @@ function fixture(cwd: string, rounds = [["call1"]]) {
     }),
     steer: mock(async (_session: string, text: string) => { events.push(`steer:${text}`); return true }),
     clearSteers: mock(async (_session: string) => {}),
+    onSteeringInjected: mock((fn: (sessionId: string, text: string) => void) => { injectionListeners.add(fn) }),
     needsInstructions: instructions.needsInstructions.bind(instructions),
     openInstructionDelivery: instructions.open.bind(instructions),
     acknowledgeInstructionDelivery: instructions.acknowledge.bind(instructions),
@@ -88,15 +93,23 @@ function fixture(cwd: string, rounds = [["call1"]]) {
     getOrCreateToolsFilePath: mock(() => join(cwd, "tools.json")),
     createSessionToolsFilePath: mock(() => join(cwd, "session-tools.json")), removeSessionToolsFile: mock(() => {}),
   }
-  const model = new KiroACPLanguageModel("test-model", { client: client as unknown as ACPClient, affinityPrompts: new Map(), stall: { afterMs: 0 } })
+  const ledger = new SteeringLedger()
+  const affinityPrompts = new Map<string, string[]>()
+  const config = { client: client as unknown as ACPClient, affinityPrompts, steeringLedger: ledger, stall: { afterMs: 0 } }
+  const model = new KiroACPLanguageModel("test-model", config)
   const send = async (prompt: Prompt, target = model, headers: Options["headers"] = {}) => {
     const response = await target.doStream({ prompt, tools, headers: { "x-session-affinity": "conversation", ...headers } })
     const parts = await collect(response.stream)
     expect(parts.filter(value => value.type === "error")).toEqual([])
     return parts
   }
-  return { model, client, prompts, delivered, events, send, update: (value: SessionUpdate) => update(value),
-    open: () => send(opening), settle: () => complete({ stopReason: "end_turn" }) }
+  return { model, client, prompts, delivered, events, send, ledger, config, update: (value: SessionUpdate) => {
+    const text = steeringInjectedContent(value)
+    if (text !== undefined) for (const listener of injectionListeners) listener("session", text)
+    update(value)
+  },
+    open: () => send(opening), reopen: () => { startTools = true; current = 0; outstanding = new Set(rounds[0]); return send(opening) },
+    settle: () => complete({ stopReason: "end_turn" }) }
 }
 
 describe("mid-run steering", () => {
@@ -174,5 +187,193 @@ describe("mid-run steering", () => {
     await h.send([...round, user("child request")], parent, headers)
     expect(h.events).toEqual(["steer:child request", "result:call1"])
     await parent.shutdownSubClients()
+  })
+
+  const inject = (h: ReturnType<typeof fixture>, text: string) => h.update({
+    sessionUpdate: "AgentExecutionSteeringInjected", messageId: "message", content: text,
+  })
+  const answer: Message = { role: "assistant", content: [{ type: "text", text: "done" }] }
+  const query = (h: ReturnType<typeof fixture>) => h.prompts.at(-1)!.prompt
+
+  test("does not repeat a steered message in later tool rounds", async () => {
+    const h = fixture(cwd, [["call1"], ["call2"]])
+    await h.open()
+    await h.send([...round, user("continue")])
+    inject(h, "continue")
+    await h.send([...round, user("continue"), calls("call2"), results("call2")])
+    expect(h.events).toEqual(["steer:continue", "result:call1", "result:call2"])
+    expect(h.delivered).toHaveLength(2)
+  })
+
+  test("delivers identical text again at a new prompt index", async () => {
+    const h = fixture(cwd, [["call1"], ["call2"]])
+    await h.open()
+    await h.send([...round, user("continue")])
+    inject(h, "continue")
+    await h.send([...round, user("continue"), calls("call2"), results("call2"), user("continue")])
+    expect(h.events).toEqual(["steer:continue", "result:call1", "steer:continue", "result:call2"])
+  })
+
+  test("omits injected user messages from a later trailing user group", async () => {
+    const h = fixture(cwd)
+    await h.open()
+    await h.send([...round, user("already injected")])
+    inject(h, "already injected")
+    await h.send([...round, user("already injected"), user("next request")])
+    expect(query(h)).toEqual([{ type: "text", text: "next request" }])
+    expect(h.client.clearSteers).not.toHaveBeenCalled()
+  })
+
+  test("clears unconfirmed steers and carries them before the next query once", async () => {
+    const h = fixture(cwd)
+    await h.open()
+    await h.send([...round, user("not injected")])
+    await h.send([...round, user("not injected"), answer, user("next request")])
+    expect(h.client.clearSteers.mock.calls).toEqual([["session"]])
+    expect(query(h)).toEqual([{ type: "text", text: "not injected\n\n---\n\nnext request" }])
+    await h.send([...round, user("not injected"), answer, user("next request"), answer, user("last request")])
+    expect(query(h)).toEqual([{ type: "text", text: "last request" }])
+    expect(h.client.clearSteers).toHaveBeenCalledTimes(1)
+  })
+
+  test("does not carry an injection that arrives while clearing steers", async () => {
+    const h = fixture(cwd)
+    h.client.clearSteers.mockImplementation(async () => { inject(h, "confirmed during clear") })
+    await h.open()
+    await h.send([...round, user("confirmed during clear")])
+    await h.send([...round, user("confirmed during clear"), user("next")])
+    expect(query(h)).toEqual([{ type: "text", text: "next" }])
+    expect(h.client.clearSteers).toHaveBeenCalledTimes(1)
+  })
+
+  for (const failure of [new KiroACPError("unknown session", -32602), new Error("clear failed")]) {
+    test(`still carries user text when clearing fails: ${failure.message}`, async () => {
+      const h = fixture(cwd)
+      h.client.clearSteers.mockImplementation(async () => { throw failure })
+      await h.open()
+      await h.send([...round, user("keep me")])
+      await h.send([...round, user("keep me"), answer, user("next")])
+      expect(query(h)).toEqual([{ type: "text", text: "keep me\n\n---\n\nnext" }])
+    })
+  }
+
+  for (const failure of [new Error("steer failed"), new KiroACPError("unsupported", -32601), false]) {
+    test(`carries the first unaccepted steer and later messages in order: ${String(failure)}`, async () => {
+      const h = fixture(cwd)
+      h.client.steer.mockImplementation(async () => { if (failure instanceof Error) throw failure; return failure })
+      await h.open()
+      await h.send([...round, user("first"), user("second")])
+      expect(h.client.steer).toHaveBeenCalledTimes(1)
+      expect(h.delivered).toEqual([{ callId: "call1", result: "result call1", isError: false }])
+      await h.send([...round, user("first"), user("second"), answer, user("next")])
+      expect(query(h)).toEqual([{ type: "text", text: "first\n\n---\n\nsecond\n\n---\n\nnext" }])
+      expect(h.client.clearSteers).not.toHaveBeenCalled()
+    })
+  }
+
+  test("stops attempting steering on a client after method-not-found", async () => {
+    const h = fixture(cwd, [["call1"], ["call2"]])
+    h.client.steer.mockImplementation(async () => { throw new KiroACPError("unsupported", -32601) })
+    await h.open()
+    await h.send([...round, user("first")])
+    await h.send([...round, user("first"), calls("call2"), results("call2"), user("second")])
+    expect(h.client.steer).toHaveBeenCalledTimes(1)
+    await h.send([...round, user("first"), calls("call2"), results("call2"), user("second"), answer, user("next")])
+    expect(query(h)).toEqual([{ type: "text", text: "first\n\n---\n\nsecond\n\n---\n\nnext" }])
+  })
+
+  for (const [text, mediaType] of [["look", "image/png"], ["", "text/plain"], ["read", "application/pdf"]]) {
+    test(`carries a non-text message and its successors: ${mediaType}, ${text || "file only"}`, async () => {
+      const h = fixture(cwd)
+      const message = fileUser(text, mediaType)
+      await h.open()
+      await h.send([...round, message, user("after attachment")])
+      expect(h.client.steer).not.toHaveBeenCalled()
+      await h.send([...round, message, user("after attachment"), answer, user("next")])
+      const blocks = query(h)
+      if (mediaType.startsWith("image/")) {
+        expect(blocks).toContainEqual({ type: "image", data: "bytes", mimeType: mediaType })
+        expect(blocks.filter(part => part.type === "text").map(part => part.text)).toEqual(["look", "---", "after attachment", "---", "next"])
+      } else {
+        expect(blocks).toEqual([{ type: "text", text: `${text ? text + "\n" : ""}[File: ${mediaType}]\n\n---\n\nafter attachment\n\n---\n\nnext` }])
+      }
+    })
+  }
+
+  test("carries user text rather than steering a matched but settled turn", async () => {
+    const h = fixture(cwd)
+    await h.open()
+    const pending = (h.model as any).pendingTurns.get("session")
+    h.settle()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    ;(h.model as any).pendingTurns.set("session", pending)
+    await h.send([...round, user("late message")])
+    expect(h.client.steer).not.toHaveBeenCalled()
+    await h.send([...round, user("late message"), answer, user("next")])
+    expect(query(h)).toEqual([{ type: "text", text: "late message\n\n---\n\nnext" }])
+  })
+
+  test("shares carried messages between model instances", async () => {
+    const h = fixture(cwd)
+    h.client.steer.mockImplementation(async () => false)
+    await h.open()
+    await h.send([...round, user("carry across models")])
+    const other = new KiroACPLanguageModel("test-model", h.config)
+    await h.send([...round, user("carry across models"), answer, user("next")], other)
+    expect(query(h)).toEqual([{ type: "text", text: "carry across models\n\n---\n\nnext" }])
+    expect(h.client.onSteeringInjected).toHaveBeenCalledTimes(1)
+  })
+
+  for (const injected of [false, true]) {
+    test(`renders ${injected ? "injected text as history" : "carried text only as the query"} when replaying in a new session`, async () => {
+      const h = fixture(cwd)
+      await h.open()
+      await h.send([...round, user("unique user message")])
+      if (injected) inject(h, "unique user message")
+      h.client.loadSession.mockImplementation(async () => { throw new Error("session unavailable") })
+      await h.send([...round, user("unique user message"), answer, user("next")])
+      const text = query(h)[0].text!
+      expect(text.split("unique user message")).toHaveLength(2)
+      const [history, request] = text.split("</context>")
+      if (injected) {
+        expect(history).toContain("User: unique user message")
+        expect(request).not.toContain("unique user message")
+      } else {
+        expect(history).not.toContain("unique user message")
+        expect(request).toContain("unique user message\n\n---\n\nnext")
+      }
+    })
+  }
+
+  test("delivers identical input at the same index again after a revert", async () => {
+    const h = fixture(cwd)
+    await h.open()
+    await h.send([...round, user("continue")])
+    inject(h, "continue")
+    await h.reopen()
+    await h.send([...round, user("continue")])
+    expect(h.client.steer).toHaveBeenCalledTimes(2)
+    expect(h.client.steer.mock.calls).toEqual([["session", "continue"], ["session", "continue"]])
+  })
+
+  test("does not prepend a carried message removed by a revert", async () => {
+    const h = fixture(cwd)
+    h.client.steer.mockImplementation(async () => false)
+    await h.open()
+    await h.send([...round, user("removed message")])
+    await h.send([user("replacement")])
+    expect(query(h)).toEqual([{ type: "text", text: "replacement" }])
+    expect(h.ledger.entries("affinity:conversation")).toEqual([])
+  })
+
+  test("does not request image-follow-up messages again on the next prompt", async () => {
+    const h = fixture(cwd)
+    await h.open()
+    const imageResult: Message = { role: "tool", content: [{ type: "tool-result", toolCallId: "call1", toolName: "bash",
+      output: { type: "content", value: [{ type: "image-data", data: "tool-bytes", mediaType: "image/png" }] } }] }
+    const history = [...opening, calls("call1"), imageResult, user("look at this")]
+    await h.send(history)
+    await h.send([...history, user("next")])
+    expect(query(h)).toEqual([{ type: "text", text: "next" }])
   })
 })
