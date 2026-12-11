@@ -341,6 +341,41 @@ test("a missing host id never falls back to affinity", async () => {
   await parts
 })
 
+test.each([false, true])("a resumed side session stays outside main-turn cancellation (image: %s)", async (image) => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient(), ["kiro-main", "kiro-side"])
+  const first = await model.doStream(options("host"))
+  const firstParts = collect(first.stream)
+  const mainHeld = fake.hold("main-call")
+  await firstParts
+  const side = await model.doStream(options("host"))
+  const sideParts = collect(side.stream)
+  const sideHeld = fake.hold("side-call", "kiro-side")
+  await sideParts
+  const request = options("host")
+  request.prompt.push(
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "side-call", toolName: "read", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "side-call", toolName: "read", output: image
+      ? { type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }] }
+      : { type: "text", value: "side result" },
+    }] },
+  )
+  const resuming = model.doStream(request)
+  expect(await sideHeld).toMatchObject({ status: "success" })
+  if (image) fake.reply(1, false)
+  const resumed = await resuming
+  const resumedParts = collect(resumed.stream)
+  const before = fake.wire.filter((message) => message.method === "session/cancel").length
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  expect(await mainHeld).toMatchObject({ code: "TOOL_CANCELLED" })
+  expect(fake.wire.filter((message) => message.method === "session/cancel").slice(before).map((message) => message.params.sessionId)).toEqual(["kiro-main"])
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
+  fake.update("side response", "kiro-side")
+  fake.reply(image ? 2 : 1, false, "end_turn")
+  expect((await resumedParts).some((part) => part.type === "text-delta" && part.delta === "side response")).toBe(true)
+  expect((model as any).sideSessions.has("kiro-side")).toBe(false)
+})
+
 test("cancel clears stall and tool debounce timers before they can emit", async () => {
   const { provider, model } = fixture(100)
   const fake = await fakeClient(provider.getClient())

@@ -842,6 +842,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    */
   private pendingTurns = new Map<string, PendingTurnState>()
   private readonly retiredCallIds = new Set<string>()
+  private readonly sideSessions = new Set<string>()
 
   /**
    * Isolated ACP clients for subagent sessions (separate kiro-cli processes).
@@ -1242,6 +1243,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   private cleanupSessionToolsFile(sessionId: string): void {
+    this.sideSessions.delete(sessionId)
     const entry = this.sessionToolsFiles.get(sessionId)
     if (!entry) return
 
@@ -2002,7 +2004,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const hostSessionId = options.headers?.["x-opencode-session-id"]
     const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
-    const trackedTurn = params.trackTurn !== false && typeof hostSessionId === "string" && hostSessionId.length > 0
+    const trackedTurn = !this.sideSessions.has(sessionId) && params.trackTurn !== false && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
           if (debounceTimer) clearTimeout(debounceTimer)
           debounceTimer = null
@@ -2420,6 +2422,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const sessionAffinity = affinityFromOptions(options)
     const { session, created } = await this.acquireSession(options.tools, sessionAffinity)
+    if (beside) this.sideSessions.add(session.sessionId)
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
 
