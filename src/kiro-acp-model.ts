@@ -1435,6 +1435,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (pendingEntry) {
         return this.resumeWithToolResults(pendingEntry.sessionId, options)
       }
+      let trailingStart = options.prompt.length
+      while (trailingStart > 0) {
+        const index = trailingStart - 1
+        if (options.prompt[index].role !== "tool" && !isToolMediaMessage(options.prompt, index)) break
+        trailingStart = index
+      }
+      const trailingResults = this.extractToolResults(options.prompt.slice(trailingStart))
+      if (trailingResults.length > 0 && trailingResults.every(result => this.client.getIPCServer()?.hasExpiredCall(result.toolCallId))) {
+        return {
+          stream: new ReadableStream<LanguageModelV3StreamPart>({
+            start(controller) {
+              controller.enqueue({ type: "stream-start", warnings: [] })
+              controller.enqueue({ type: "finish", finishReason: mapStopReason("end_turn"), usage: emptyUsage() })
+              controller.close()
+            },
+          }),
+          request: { body: "[late tool result]" },
+          response: { headers: {} },
+        }
+      }
     }
 
     // Session reset: clear persisted mapping so acquireSession() creates a fresh session

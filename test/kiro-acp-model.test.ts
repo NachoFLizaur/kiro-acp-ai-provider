@@ -7542,30 +7542,80 @@ describe("isolated subagent client idle cleanup", () => {
     expect(entry.model.pendingTurns.size).toBe(0)
   })
 
-  test("bounds retained settled turns", async () => {
-    let settle!: (value: { stopReason: string }) => void
-    let sessions = 0
-    const ipc = createMockIPCServer({ hasExpiredCall: mock(() => true) })
-    const { model } = fixture((_opts, router) => {
-      router.route({ callId: `expired-${sessions}`, toolName: "bash", args: {} })
-      return new Promise(resolve => { settle = resolve })
-    }, {
-      getIPCServer: mock(() => ipc),
-      loadSession: mock(async () => { throw new Error("not found") }),
-      createSessionWithToolsPath: mock(async () => ({
-        sessionId: `session-${++sessions}`,
-        modes: { currentModeId: "agent", availableModes: [] },
-        models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
-      })),
+  for (const media of ["text", "image", "attached image"]) {
+    test(`finishes locally for a late ${media} result after its retained turn was evicted`, async () => {
+      let settle!: (value: { stopReason: string }) => void
+      let sessions = 0
+      const ipc = createMockIPCServer({ hasExpiredCall: mock(id => id.startsWith("expired-")) })
+      const { model, child } = fixture((_opts, router) => {
+        if (sessions > 65) return Promise.resolve({ stopReason: "end_turn" })
+        router.route({ callId: `expired-${sessions}`, toolName: "bash", args: {} })
+        return new Promise(resolve => { settle = resolve })
+      }, {
+        getIPCServer: mock(() => ipc),
+        loadSession: mock(async () => { throw new Error("not found") }),
+        createSessionWithToolsPath: mock(async () => ({
+          sessionId: `session-${++sessions}`,
+          modes: { currentModeId: "agent", availableModes: [] },
+          models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+        })),
+      })
+      for (let i = 0; i < 65; i++) {
+        await drainToolCalls(model)
+        settle({ stopReason: "end_turn" })
+        await flushMicrotasks()
+      }
+      const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+      expect(entry.model.pendingTurns.size).toBe(64)
+      expect(entry.model.pendingTurns.has("session-1")).toBe(false)
+      const options = resultOptions()
+      const output: LanguageModelV3ToolResultOutput = media === "image"
+        ? { type: "content", value: [
+            { type: "text", text: "late-output-must-not-be-sent" },
+            { type: "image-data", data: "aW1n", mediaType: "image/png" },
+          ] }
+        : { type: "text", value: media === "attached image"
+            ? "Media attached in the following user message." : "late-output-must-not-be-sent" }
+      options.prompt.push(
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "expired-1", toolName: "bash", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "expired-1", toolName: "bash", output }] },
+      )
+      if (media === "attached image") {
+        options.prompt.push({ role: "user", content: [
+          { type: "text", text: "Attached media from tool result:" },
+          { type: "file", data: "aW1n", mediaType: "image/png" },
+        ] })
+      }
+      const parts = await collectStream((await model.doStream(options)).stream)
+      expect(child.prompt).toHaveBeenCalledTimes(65)
+      expect(child.createSessionWithToolsPath).toHaveBeenCalledTimes(65)
+      expect(parts.find(part => part.type === "finish")?.finishReason.unified).toBe("stop")
+      expect(ipc.resolveToolResult).not.toHaveBeenCalled()
     })
-    for (let i = 0; i < 66; i++) {
-      await drainToolCalls(model)
-      settle({ stopReason: "end_turn" })
-      await flushMicrotasks()
-    }
-    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
-    expect(entry.model.pendingTurns.size).toBe(64)
-    expect(entry.model.pendingTurns.has("session-1")).toBe(false)
+  }
+
+  test("starts fresh when a genuine user follows expired tool history", async () => {
+    const ipc = createMockIPCServer({ hasExpiredCall: mock(() => true) })
+    const { model, child } = fixture(async opts => {
+      opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "new reply" } })
+      return { stopReason: "end_turn" }
+    }, { getIPCServer: mock(() => ipc) })
+    const options = resultOptions()
+    options.prompt.push({ role: "user", content: [{ type: "text", text: "new question" }] })
+    const parts = await collectStream((await model.doStream(options)).stream)
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+    expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(["new reply"])
+  })
+
+  test("starts fresh when trailing results include a non-expired call", async () => {
+    const ipc = createMockIPCServer({ hasExpiredCall: mock(id => id === "expired-1") })
+    const { model, child } = fixture(async () => ({ stopReason: "end_turn" }), { getIPCServer: mock(() => ipc) })
+    const options = resultOptions()
+    options.prompt.push({ role: "tool", content: [{
+      type: "tool-result", toolCallId: "expired-1", toolName: "bash", output: { type: "text", value: "late" },
+    }] })
+    await collectStream((await model.doStream(options)).stream)
+    expect(child.prompt).toHaveBeenCalledTimes(1)
   })
 
   test("replays the reply to a tool error when the host resumes", async () => {
