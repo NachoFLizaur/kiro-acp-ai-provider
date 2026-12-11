@@ -7,6 +7,7 @@ import { InstructionDeliveryLedger, INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT, typ
 import type { IPCServer, PendingToolCall, ToolResultRequest } from "../src/ipc-server"
 import { LaneRouter } from "../src/lane-router"
 import { deriveToolTimeLimits } from "../src/tool-time-limit"
+import { TurnRegistry } from "../src/turn-registry"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes, persistSession } from "../src/session-storage"
 import { hashPromptMessages } from "../src/session-affinity"
 import type {
@@ -7288,7 +7289,7 @@ describe("isolated subagent client idle cleanup", () => {
   function childOptions(): LanguageModelV3CallOptions {
     return makeCallOptions([{ role: "user", content: [{ type: "text", text: "go" }] }], {
       tools: [tool],
-      headers: { "x-session-affinity": "child", "x-parent-session-id": "parent" },
+      headers: { "x-session-affinity": "child", "x-parent-session-id": "parent", "x-opencode-session-id": "child" },
     })
   }
 
@@ -7312,9 +7313,10 @@ describe("isolated subagent client idle cleanup", () => {
       getAgentName: mock(() => "agent"),
       clone: mock(() => child),
     } as unknown as Partial<ACPClient>)
-    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client: main, stall: { afterMs: 0 } })
+    const turns = new TurnRegistry()
+    const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client: main, turns, stall: { afterMs: 0 } })
     models.push(model)
-    return { model, child, main }
+    return { model, child, main, turns }
   }
 
   async function flushMicrotasks(): Promise<void> {
@@ -7826,6 +7828,19 @@ describe("isolated subagent client idle cleanup", () => {
     jest.advanceTimersByTime(limits.holdMs)
     expect(child.stop).not.toHaveBeenCalled()
     jest.advanceTimersByTime(IDLE_MS - limits.holdMs - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("cancelling a held child turn releases its pending idle hold", async () => {
+    const { model, child, turns } = pendingFixture()
+    await drainToolCalls(model)
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    expect(turns.cancel({ sessionId: "parent" })).toBe(false)
+    expect(turns.cancel({ sessionId: "child" })).toBe(true)
+    jest.advanceTimersByTime(IDLE_MS - 1)
     expect(child.stop).not.toHaveBeenCalled()
     jest.advanceTimersByTime(1)
     expect(child.stop).toHaveBeenCalledTimes(1)

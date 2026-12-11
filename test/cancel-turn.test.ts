@@ -1,0 +1,364 @@
+import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test"
+import { PassThrough } from "node:stream"
+import { createInterface } from "node:readline"
+import { mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { ACPClient } from "../src/acp-client"
+import { createKiroAcp } from "../src/kiro-acp-provider"
+import { KiroACPLanguageModel } from "../src/kiro-acp-model"
+import { createIPCServer } from "../src/ipc-server"
+import { TurnRegistry } from "../src/turn-registry"
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+
+let cwd: string
+let originalXdgDataHome: string | undefined
+const cleanup: Array<() => void | Promise<void>> = []
+beforeEach(() => {
+  cwd = mkdtempSync(join(tmpdir(), "cancel-turn-"))
+  originalXdgDataHome = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = cwd
+})
+afterEach(async () => {
+  for (const dispose of cleanup.splice(0).reverse()) await dispose()
+  if (originalXdgDataHome === undefined) delete process.env.XDG_DATA_HOME
+  else process.env.XDG_DATA_HOME = originalXdgDataHome
+  rmSync(cwd, { recursive: true, force: true })
+})
+
+async function fakeClient(client: ACPClient, ids = ["kiro-main"]) {
+  const ipc = createIPCServer()
+  const port = await ipc.start()
+  const stdin = new PassThrough()
+  const lines = createInterface({ input: stdin })
+  const wire: Array<{ id?: number; method: string; params: { sessionId?: string; prompt?: unknown } }> = []
+  const paths = new Map<string, string>()
+  const internal = client as any
+  internal.running = true
+  internal.process = { stdin }
+  internal.ipcServer = ipc
+  internal.ipcPort = port
+  lines.on("line", (line) => wire.push(JSON.parse(line)))
+  let created = 0
+  const session = (sessionId: string) => ({
+    sessionId,
+    modes: { currentModeId: client.getAgentName()!, availableModes: [] },
+    models: { currentModelId: "test-model", availableModels: [] },
+  })
+  const originalStop = client.stop
+  const spies = [
+    spyOn(client, "createSessionWithToolsPath").mockImplementation(async (path) => {
+      const id = ids[created++] ?? ids.at(-1)!
+      paths.set(id, path)
+      return session(id)
+    }),
+    spyOn(client, "createSession").mockImplementation(async () => session(ids[created++] ?? ids.at(-1)!)),
+    spyOn(client, "loadSession").mockImplementation(async (id, path) => {
+      if (!ids.includes(id)) throw new Error("Session is not on this client")
+      if (path) paths.set(id, path)
+      return session(id)
+    }),
+    spyOn(client, "waitForSessionTools").mockResolvedValue(true),
+    spyOn(client, "stop").mockImplementation(async () => {
+      internal.running = false
+      internal.process = null
+      await originalStop.call(client)
+    }),
+  ]
+  const prompts = () => wire.filter((message) => message.method === "session/prompt")
+  const reply = (index: number, rejected: boolean, stopReason = "cancelled") => {
+    internal.handleLine(JSON.stringify({ jsonrpc: "2.0", id: prompts().at(index)!.id,
+      ...(rejected ? { error: { code: -1, message: "cancelled" } } : { result: { stopReason } }),
+    }))
+  }
+  cleanup.push(async () => {
+    for (let i = 0; i < prompts().length; i++) reply(i, false)
+    lines.close()
+    stdin.end()
+    await client.stop()
+    for (const spy of spies) spy.mockRestore()
+  })
+  return {
+    ipc, wire, paths, prompts, reply,
+    update(text: string, sessionId = ids[0]) {
+      internal.handleLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+        sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+      } }))
+    },
+    hold(callId: string, sessionId = ids[0], laneId = paths.get(sessionId)) {
+      return fetch(`http://127.0.0.1:${port}/tool/pending`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ipc.getSecret()}`, "content-type": "application/json" },
+        body: JSON.stringify({ callId, toolName: "read", args: {}, laneId }),
+      }).then((response) => response.json())
+    },
+  }
+}
+
+function options(sessionId: string, extra: Record<string, string> = {}): LanguageModelV3CallOptions {
+  return {
+    prompt: [{ role: "user", content: [{ type: "text", text: "read a file" }] }],
+    tools: [{ type: "function", name: "read", inputSchema: { type: "object", properties: {} } }],
+    headers: { "x-opencode-session-id": sessionId, "x-session-affinity": sessionId, ...extra },
+  }
+}
+
+async function collect(stream: ReadableStream<LanguageModelV3StreamPart>) {
+  const parts: LanguageModelV3StreamPart[] = []
+  for await (const part of stream) parts.push(part)
+  return parts
+}
+
+async function until(predicate: () => boolean) {
+  for (let i = 0; i < 100 && !predicate(); i++) await Bun.sleep(2)
+  expect(predicate()).toBe(true)
+}
+
+function fixture(afterMs = 0) {
+  const provider = createKiroAcp({ cwd, agent: "test-agent", stall: { afterMs } })
+  const model = provider.languageModel("test-model") as KiroACPLanguageModel
+  return { provider, model }
+}
+
+test.each([false, true])("cancelled tool results plus new text start a fresh prompt on the same session (late rejection: %s)", async (rejected) => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const cleanupStream = spyOn(model as any, "cleanupAfterStream")
+  cleanup.push(() => cleanupStream.mockRestore())
+  const hostAbort = new AbortController()
+  const first = await model.doStream({ ...options("host"), abortSignal: hostAbort.signal })
+  const firstParts = collect(first.stream)
+  const held = fake.hold("call-1")
+  const secondHeld = fake.hold("call-2")
+  expect((await firstParts).some((part) => part.type === "tool-call")).toBe(true)
+  expect(model.getSessionId()).toBe("kiro-main")
+  hostAbort.abort()
+  expect(fake.wire.filter((message) => message.method === "session/cancel")).toHaveLength(0)
+  expect(provider.cancelTurn({ sessionId: "kiro-main" })).toBe(false)
+  expect(provider.cancelTurn({ sessionId: "missing" })).toBe(false)
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  expect(cleanupStream).toHaveBeenCalledTimes(1)
+  expect(model.getSessionId()).toBeNull()
+  expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(0)
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
+  expect(fake.wire.filter((message) => message.method === "session/cancel")).toEqual([
+    { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "kiro-main" } },
+  ])
+  expect(await held).toMatchObject({ status: "error", code: "TOOL_CANCELLED" })
+  expect(await secondHeld).toMatchObject({ status: "error", code: "TOOL_CANCELLED" })
+  expect(fake.ipc.getPendingCount()).toBe(0)
+  const nextOptions = options("host")
+  nextOptions.prompt = [
+    ...nextOptions.prompt,
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call-1", toolName: "read", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call-1", toolName: "read", output: { type: "error-text", value: "Interrupted" } }] },
+    { role: "user", content: [{ type: "text", text: "Say hello instead" }] },
+  ]
+  const next = await model.doStream(nextOptions)
+  const nextParts = collect(next.stream)
+  expect(fake.prompts()).toHaveLength(2)
+  expect(fake.prompts()[1]!.params).toMatchObject({ sessionId: "kiro-main", prompt: [{ type: "text", text: "Say hello instead" }] })
+  fake.reply(0, rejected)
+  await Bun.sleep(0)
+  expect(cleanupStream).toHaveBeenCalledTimes(1)
+  expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(1)
+  fake.update("hello")
+  fake.reply(1, false, "end_turn")
+  expect((await nextParts).some((part) => part.type === "text-delta" && part.delta === "hello")).toBe(true)
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
+})
+
+test("an already-aborted open stream settles buffered calls without a second cancel", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const hostAbort = new AbortController()
+  const remove = spyOn(hostAbort.signal, "removeEventListener")
+  cleanup.push(() => remove.mockRestore())
+  const result = await model.doStream({ ...options("host"), abortSignal: hostAbort.signal })
+  const parts = collect(result.stream)
+  const held = fake.hold("buffered")
+  await until(() => fake.ipc.getPendingCount() === 1)
+  hostAbort.abort()
+  expect(fake.wire.filter((message) => message.method === "session/cancel")).toHaveLength(1)
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  expect(await held).toMatchObject({ code: "TOOL_CANCELLED" })
+  expect((await parts).map((part) => part.type)).toEqual(["error"])
+  expect(remove).toHaveBeenCalledWith("abort", expect.any(Function))
+  await Bun.sleep(100)
+  expect(model.getSessionId()).toBeNull()
+  expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(0)
+  expect(fake.wire.filter((message) => message.method === "session/cancel")).toHaveLength(1)
+})
+
+test("a late rejection cannot clear the successor's held turn or lane", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const first = await model.doStream(options("host"))
+  const firstParts = collect(first.stream)
+  const held = fake.hold("first")
+  await firstParts
+  provider.cancelTurn({ sessionId: "host" })
+  await held
+  const next = await model.doStream(options("host"))
+  const nextParts = collect(next.stream)
+  const nextHeld = fake.hold("next")
+  await nextParts
+  fake.reply(0, true)
+  await Bun.sleep(0)
+  expect(model.getSessionId()).toBe("kiro-main")
+  expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(1)
+  expect(fake.ipc.getPendingCount()).toBe(1)
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  expect(await nextHeld).toMatchObject({ code: "TOOL_CANCELLED" })
+})
+
+test("cancelling one conversation leaves another usable and rejects buffered and late bridge calls", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient(), ["kiro-A", "kiro-B"])
+  const a = await model.doStream(options("A"))
+  const aParts = collect(a.stream)
+  const aHeld = fake.hold("A-call", "kiro-A")
+  await aParts
+  const b = await model.doStream(options("B"))
+  const bParts = collect(b.stream)
+  const aPath = fake.paths.get("kiro-A")!
+  fake.ipc.getLaneRouter().unregister("kiro-A")
+  const buffered = fake.hold("A-buffered", "kiro-A", aPath)
+  await until(() => fake.ipc.getLaneRouter().getBufferedCallCount() === 1)
+  expect(provider.cancelTurn({ sessionId: "A" })).toBe(true)
+  expect(await aHeld).toMatchObject({ code: "TOOL_CANCELLED" })
+  expect(await buffered).toMatchObject({ code: "TOOL_CANCELLED" })
+  expect(await fake.hold("A-late", "kiro-A", aPath)).toMatchObject({ code: "TOOL_CANCELLED" })
+  expect(fake.wire.filter((message) => message.method === "session/cancel").map((message) => message.params.sessionId)).toEqual(["kiro-A"])
+  fake.update("B still works", "kiro-B")
+  fake.reply(1, false, "end_turn")
+  const parts = await bParts
+  expect(parts.some((part) => part.type === "text-delta" && part.delta === "B still works")).toBe(true)
+  expect(parts.some((part) => part.type === "tool-call")).toBe(false)
+})
+
+test("an old bridge cannot deliver a tool call to a successor on the same Kiro session", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const first = await model.doStream(options("host"))
+  const firstParts = collect(first.stream)
+  const oldPath = fake.paths.get("kiro-main")!
+  provider.cancelTurn({ sessionId: "host" })
+  await firstParts
+  const next = await provider.languageModel("test-model").doStream(options("host"))
+  const nextParts = collect(next.stream)
+  expect(fake.paths.get("kiro-main")).not.toBe(oldPath)
+  expect(await fake.hold("old-call", "kiro-main", oldPath)).toMatchObject({ code: "TOOL_CANCELLED" })
+  fake.update("next")
+  fake.reply(1, false, "end_turn")
+  expect((await nextParts).some((part) => part.type === "tool-call")).toBe(false)
+})
+
+test.each(["child", "parent"])("cancelling %s leaves the other cloned client alone despite shared affinity", async (target) => {
+  const { provider, model } = fixture()
+  const parent = await fakeClient(provider.getClient(), ["kiro-parent"])
+  const childClient = provider.getClient().clone()
+  const child = await fakeClient(childClient, ["kiro-child"])
+  const clone = spyOn(provider.getClient(), "clone").mockReturnValue(childClient)
+  cleanup.push(() => clone.mockRestore())
+  cleanup.push(() => model.shutdownSubClients())
+  const p = await model.doStream(options("parent", { "x-session-affinity": "shared" }))
+  const pParts = collect(p.stream)
+  const pHeld = parent.hold("parent-call", "kiro-parent")
+  await pParts
+  const c = await model.doStream(options("child", { "x-session-affinity": "shared", "x-parent-session-id": "parent" }))
+  const cParts = collect(c.stream)
+  const cHeld = child.hold("child-call", "kiro-child")
+  await cParts
+  const selected = target === "child" ? child : parent
+  const other = target === "child" ? parent : child
+  const otherId = target === "child" ? "parent" : "child"
+  expect(provider.cancelTurn({ sessionId: target })).toBe(true)
+  expect(await (target === "child" ? cHeld : pHeld)).toMatchObject({ code: "TOOL_CANCELLED" })
+  expect(other.ipc.getPendingCount()).toBe(1)
+  expect(other.wire.filter((message) => message.method === "session/cancel")).toHaveLength(0)
+  expect(selected.wire.filter((message) => message.method === "session/cancel").map((message) => message.params.sessionId)).toEqual([`kiro-${target}`])
+  expect(provider.cancelTurn({ sessionId: otherId })).toBe(true)
+  expect(await (target === "child" ? pHeld : cHeld)).toMatchObject({ code: "TOOL_CANCELLED" })
+})
+
+test("a one-shot side session is not registered or cancelled with the main turn", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient(), ["kiro-main", "kiro-side"])
+  const first = await model.doStream(options("host"))
+  const firstParts = collect(first.stream)
+  const held = fake.hold("main-call")
+  await firstParts
+  const side = await model.doStream(options("host"))
+  const sideParts = collect(side.stream)
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  await held
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
+  expect(fake.wire.filter((message) => message.method === "session/cancel").map((message) => message.params.sessionId)).toEqual(["kiro-main"])
+  fake.update("side response", "kiro-side")
+  fake.reply(1, false, "end_turn")
+  expect((await sideParts).some((part) => part.type === "text-delta" && part.delta === "side response")).toBe(true)
+})
+
+test("ephemeral toolless requests never enter the turn registry", async () => {
+  const main = new ACPClient({ cwd, agent: "test-agent" })
+  const ephemeral = main.clone()
+  const fake = await fakeClient(ephemeral, ["kiro-title"])
+  const turns = new TurnRegistry()
+  const model = new KiroACPLanguageModel("test-model", {
+    client: main, getEphemeralClient: () => ephemeral, turns, stall: { afterMs: 0 },
+  })
+  const result = await model.doStream({ ...options("host"), tools: [] })
+  const parts = collect(result.stream)
+  expect(turns.cancel({ sessionId: "host" })).toBe(false)
+  expect(fake.wire.filter((message) => message.method === "session/cancel")).toHaveLength(0)
+  fake.reply(0, false, "end_turn")
+  await parts
+})
+
+test.each([false, true])("settled prompts are released from the registry (rejected: %s)", async (rejected) => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  expect(provider.cancelTurn({ sessionId: "idle" })).toBe(false)
+  const result = await model.doStream(options("host"))
+  const parts = collect(result.stream)
+  fake.reply(0, rejected, "end_turn")
+  await parts
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
+  expect(fake.wire.filter((message) => message.method === "session/cancel")).toHaveLength(0)
+})
+
+test("a missing host id never falls back to affinity", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const request = options("affinity")
+  delete request.headers!["x-opencode-session-id"]
+  const result = await model.doStream(request)
+  const parts = collect(result.stream)
+  expect(provider.cancelTurn({ sessionId: "affinity" })).toBe(false)
+  expect(provider.cancelTurn({ sessionId: "" })).toBe(false)
+  fake.reply(0, false, "end_turn")
+  await parts
+})
+
+test("cancel clears stall and tool debounce timers before they can emit", async () => {
+  const { provider, model } = fixture(100)
+  const fake = await fakeClient(provider.getClient())
+  jest.useFakeTimers()
+  try {
+    const hasPending = spyOn(fake.ipc, "hasPendingCall").mockReturnValue(true)
+    cleanup.push(() => hasPending.mockRestore())
+    const result = await model.doStream(options("host"))
+    const parts = collect(result.stream)
+    fake.ipc.getLaneRouter().route({ callId: "buffered", toolName: "read", args: {}, laneId: fake.paths.get("kiro-main") })
+    expect(jest.getTimerCount()).toBe(2)
+    expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+    expect(jest.getTimerCount()).toBe(0)
+    jest.advanceTimersByTime(1_000)
+    expect((await parts).map((part) => part.type)).toEqual(["error"])
+    expect(model.getSessionId()).toBeNull()
+  } finally {
+    jest.clearAllTimers()
+    jest.useRealTimers()
+  }
+})

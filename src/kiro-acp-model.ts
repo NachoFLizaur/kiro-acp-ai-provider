@@ -26,6 +26,7 @@ import type { LaneRouter } from "./lane-router"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
+import type { TurnRegistry } from "./turn-registry"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -158,6 +159,7 @@ export interface KiroACPStallSettings {
 }
 
 export interface KiroACPModelConfig {
+  turns?: TurnRegistry
   client: ACPClient
   sessionId?: string
   /** Max context window in tokens. Default: 1_000_000. */
@@ -1555,6 +1557,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         // Propagate the provider default so subagent turns inherit it.
         effort: this.config.effort,
         stall: this.config.stall,
+        turns: this.config.turns,
       })
       entry = { client, model, timer: null, openStreams: 0 }
       this.subClients.set(affinityId, entry)
@@ -1614,6 +1617,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
       this.subClients.delete(affinityId)
       this.rememberRetiredCalls(entry.client)
+      for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
       void entry.client.stop()
     }
@@ -1630,6 +1634,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     for (const entry of entries) {
       if (entry.timer) clearTimeout(entry.timer)
       this.rememberRetiredCalls(entry.client)
+      for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
       await entry.client.stop()
     }
@@ -1692,6 +1697,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     initialOutputCharCount: number
     streamSegment: number
     options: LanguageModelV3CallOptions
+    trackTurn?: boolean
     /** Stall accounting inherited from earlier segments of the same turn. */
     initialStall?: { stalledMs: number; hint: string | undefined; reason: string | undefined }
     initialCarry?: TurnCarry
@@ -1736,7 +1742,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let streamClosed = false
     const carry: TurnCarry = { events: [], chars: 0 }
     const carryEvent = (event: CarriedEvent): void => {
-      if (carry.truncated) return
+      if (promptAbort.signal.aborted || carry.truncated) return
       try {
         if (event.type === "update") {
           const text = (event.update.content as { text: string }).text
@@ -1994,6 +2000,37 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     armStallTimer()
 
+    const hostSessionId = options.headers?.["x-opencode-session-id"]
+    const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
+    const trackedTurn = params.trackTurn !== false && typeof hostSessionId === "string" && hostSessionId.length > 0
+      ? this.config.turns?.track(promptAbort, hostSessionId, () => {
+          if (debounceTimer) clearTimeout(debounceTimer)
+          debounceTimer = null
+          clearStallTimer()
+          removeAbortListener()
+          for (const callId of trackedTurn?.calls ?? []) this.client.getIPCServer()?.cancelToolCall(callId)
+          if (laneId) laneRouter?.cancel(laneId)
+          else laneRouter?.unregister(sessionId)
+          const pending = this.pendingTurns.get(sessionId)
+          if (pending?.promptAbort === promptAbort) {
+            pending.pendingToolCalls.clear()
+            pending.carry.events.length = 0
+            pending.carry.chars = 0
+            this.pendingTurns.delete(sessionId)
+            this.cleanupAfterStream(sessionId, affinityId)
+          }
+          trackedTurn?.calls.clear()
+          carry.events.length = 0
+          carry.chars = 0
+          bufferedToolCalls = []
+          if (!streamClosed) {
+            writePart({ type: "error", error: new Error("Request was cancelled by user") })
+            streamClosed = true
+            void writeChain.then(() => writer.close()).catch(() => {})
+          }
+        })
+      : undefined
+
     const flushToolCalls = async (): Promise<void> => {
       if (streamClosed || bufferedToolCalls.length === 0) return
       bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
@@ -2057,6 +2094,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const onToolCall = (pendingCall: PendingToolCall): void => {
       if (!this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
+      trackedTurn?.calls.add(pendingCall.callId)
+      if (promptAbort.signal.aborted) {
+        this.client.getIPCServer()?.cancelToolCall(pendingCall.callId)
+        return
+      }
       if (streamClosed) {
         carryEvent({ type: "tool", call: pendingCall })
         return
@@ -2145,22 +2187,29 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         .then(async (result) => {
           if (streamClosed) {
             const turn = this.pendingTurns.get(sessionId)
+            let retained = false
             if (turn?.carry === carry) {
               const ipc = this.client.getIPCServer()
               if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id))) {
                 turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
+                retained = true
                 laneRouter?.unregister(sessionId)
                 const settled = [...this.pendingTurns.values()].filter(value => value.settled)
                 for (const oldest of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_TURNS))) {
+                  this.config.turns?.release(oldest.promptAbort)
                   this.pendingTurns.delete(oldest.sessionId)
                 }
               } else {
                 this.pendingTurns.delete(sessionId)
               }
             }
+            if (!retained && (turn?.promptAbort !== promptAbort || turn.carry === carry)) {
+              this.config.turns?.release(promptAbort)
+            }
             clearStallTimer()
             return
           }
+          this.config.turns?.release(promptAbort)
 
           if (debounceTimer) {
             clearTimeout(debounceTimer)
@@ -2281,9 +2330,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           await writer.close()
         })
         .catch(async (err: unknown) => {
-          this.pendingTurns.delete(sessionId)
-          laneRouter?.unregister(sessionId)
-          this.cleanupAfterStream(sessionId, affinityId)
+          this.config.turns?.release(promptAbort)
+          if (!streamClosed || this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) {
+            this.pendingTurns.delete(sessionId)
+            laneRouter?.unregister(sessionId)
+            this.cleanupAfterStream(sessionId, affinityId)
+          }
 
           if (streamClosed) {
             clearStallTimer()
@@ -2419,7 +2471,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const sessionId = session.sessionId
-    if (this.pendingTurns.get(sessionId)?.settled) this.pendingTurns.delete(sessionId)
+    const retained = this.pendingTurns.get(sessionId)
+    if (retained?.settled) {
+      this.config.turns?.release(retained.promptAbort)
+      this.pendingTurns.delete(sessionId)
+    }
 
     // Prompt-level abort controller that persists across doStream cycles.
     // Only explicit user cancels fire this — NOT stream-close-for-tool-calls.
@@ -2431,6 +2487,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialOutputCharCount: 0,
       streamSegment: 0,
       options,
+      trackTurn: !beside,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
           sessionId,
@@ -2506,7 +2563,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     options = { ...options, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }
-    if (turn.settled) this.pendingTurns.delete(sessionId)
+    if (turn.settled) {
+      this.config.turns?.release(turn.promptAbort)
+      this.pendingTurns.delete(sessionId)
+    }
 
     // Earlier rounds' results remain in the prompt.
     const toolResults = this.extractToolResults(options.prompt, turn.pendingToolCalls)
