@@ -7,6 +7,7 @@ import { KiroACPError, steeringInjectedContent, type ACPClient, type ACPSession,
 import { SteeringLedger } from "../src/steering-ledger"
 import { InstructionDeliveryLedger } from "../src/delivery-ledger"
 import { LaneRouter } from "../src/lane-router"
+import { deriveToolTimeLimits } from "../src/tool-time-limit"
 import type { IPCServer, ToolResultRequest } from "../src/ipc-server"
 
 type Options = Parameters<KiroACPLanguageModel["doStream"]>[0]
@@ -46,8 +47,14 @@ function fixture(cwd: string, rounds = [["call1"]]) {
   let current = 0
   let startTools = true
   let outstanding = new Set(rounds[0])
+  const expired = new Set<string>()
   const route = () => { for (const callId of rounds[current]) router.route({ callId, toolName: "bash", args: {} }) }
-  const ipc = { resolveToolResult: mock((value: ToolResultRequest) => {
+  const ipc = {
+    hasPendingCall: mock((callId: string) => outstanding.has(callId) && !expired.has(callId)),
+    hasRetiredCall: mock((callId: string) => expired.has(callId)),
+    retireCall: mock((callId: string) => { expired.add(callId) }),
+    getRetiredCallIds: mock(() => [...expired]),
+    resolveToolResult: mock((value: ToolResultRequest) => {
     events.push(`result:${value.callId}`)
     delivered.push(value)
     if (!outstanding.delete(value.callId) || outstanding.size) return
@@ -59,6 +66,7 @@ function fixture(cwd: string, rounds = [["call1"]]) {
   }) } as unknown as IPCServer
   const client = {
     startedToolless: false,
+    toolTimeLimits: deriveToolTimeLimits(),
     withEnsureClientLock: mock(async <T,>(fn: () => Promise<T>) => fn()),
     isRunning: mock(() => true),
     stop: mock(async () => {}),
@@ -109,7 +117,7 @@ function fixture(cwd: string, rounds = [["call1"]]) {
     update(value)
   },
     open: () => send(opening), reopen: () => { startTools = true; current = 0; outstanding = new Set(rounds[0]); return send(opening) },
-    settle: () => complete({ stopReason: "end_turn" }) }
+    settle: () => complete({ stopReason: "end_turn" }), expire: (callId: string) => expired.add(callId) }
 }
 
 describe("mid-run steering", () => {
@@ -322,6 +330,35 @@ describe("mid-run steering", () => {
     await h.send([...round, user("carry across models"), answer, user("next")], other)
     expect(query(h)).toEqual([{ type: "text", text: "carry across models\n\n---\n\nnext" }])
     expect(h.client.onSteeringInjected).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([false, true])("carries user text once when a tool call is retired (settled: %s)", async (settled) => {
+    const h = fixture(cwd)
+    await h.open()
+    h.expire("call1")
+    h.update({ sessionUpdate: "agent_message_chunk", content: { text: "The tool hit the time limit." } })
+    if (settled) {
+      h.settle()
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    expect(!!Reflect.get(h.model, "pendingTurns").get("session").settled).toBe(settled)
+    const history = [...round, user("late message")]
+    const sending = h.send(history)
+    if (!settled) {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      h.settle()
+    }
+    const parts = await sending
+    expect(h.client.steer).not.toHaveBeenCalled()
+    expect(h.delivered).toEqual([])
+    expect(parts.filter(part => part.type === "text-delta").map(part => part.delta))
+      .toEqual(["The tool hit the time limit."])
+    expect(h.prompts).toHaveLength(1)
+    await h.send([...history, answer, user("next")])
+    expect(query(h)).toEqual([{ type: "text", text: "late message\n\n---\n\nnext" }])
+    await h.send([...history, answer, user("next"), answer, user("last")])
+    expect(query(h)).toEqual([{ type: "text", text: "last" }])
+    expect(h.delivered).toEqual([])
   })
 
   for (const injected of [false, true]) {
