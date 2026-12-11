@@ -216,7 +216,8 @@ function parseEffortOptions(result: unknown): EffortOptionsResult | undefined {
       return undefined
     }
 
-    const isActive = entry.active === true
+    const isActive = entry.active !== undefined ? entry.active === true
+      : typeof entry.label === "string" && /(?:^|\s)\[active\]$/.test(entry.label.trim())
     const previousActiveState = activeStates.get(entry.value)
     if (previousActiveState !== undefined) {
       if (previousActiveState !== isActive) hasAmbiguousActiveState = true
