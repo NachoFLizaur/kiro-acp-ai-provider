@@ -304,6 +304,7 @@ describe("doStream — credits on part-end metadata", () => {
     const laneRouter = new LaneRouter()
     const client = createMockClient({
       getLaneRouter: mock(() => laneRouter),
+      getIPCServer: mock(() => ({ hasPendingCall: () => true, hasExpiredCall: () => false })),
       // Credits ARE reported by the client — but a segment that ends in
       // tool-calls is not a completed turn, so nothing may leak onto parts
       getMetadata: mock(() => ({ sessionId: "sess-1", ...CREDITS_METADATA })),

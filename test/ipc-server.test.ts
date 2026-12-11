@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach, spyOn, jest } from "bun:test"
+import { describe, test, expect, afterEach, spyOn, jest, mock } from "bun:test"
 import { createConnection } from "node:net"
 import {
   createIPCServer,
@@ -61,6 +61,39 @@ describe("IPCServer", () => {
   // -------------------------------------------------------------------------
 
   describe("start()", () => {
+    for (const retired of ["expired", "closed", "cancelled", "resolved"]) {
+      test(`withdraws a buffered call when its request is ${retired}`, async () => {
+        server = createIPCServer({ callMs: retired === "expired" ? 20 : 1_000 })
+        port = await server.start()
+        const controller = new AbortController()
+        const pending = fetch(`http://127.0.0.1:${port}/tool/pending`, {
+          method: "POST", signal: controller.signal,
+          headers: { Authorization: `Bearer ${server.getSecret()}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ callId: "buffered", toolName: "bash", args: {} }),
+        }).then(response => response.json(), () => undefined)
+        for (let i = 0; i < 50 && server.getPendingCount() === 0; i++) {
+          await new Promise(resolve => setTimeout(resolve, 1))
+        }
+        expect(server.getLaneRouter().getBufferedCallCount()).toBe(1)
+        expect(server.hasPendingCall("buffered")).toBe(true)
+        if (retired === "closed") controller.abort()
+        else if (retired === "cancelled") {
+          await httpRequest(port, "POST", "/tool/cancel", { callId: "buffered" }, server.getSecret())
+        } else if (retired === "resolved") {
+          server.resolveToolResult({ callId: "buffered", result: "done" })
+        }
+        await pending
+        for (let i = 0; i < 50 && server.getPendingCount(); i++) {
+          await new Promise(resolve => setTimeout(resolve, 1))
+        }
+        expect(server.getPendingCount()).toBe(0)
+        expect(server.hasPendingCall("buffered")).toBe(false)
+        expect(server.getLaneRouter().getBufferedCallCount()).toBe(0)
+        const delivered = mock(() => {})
+        server.getLaneRouter().register("late-lane", delivered)
+        expect(delivered).not.toHaveBeenCalled()
+      })
+    }
     for (const [callMs, label] of [[60_000, "1-minute"], [61_000, "61-second"], [90_000, "90-second"]] as const) {
       test(`formats the ${callMs} ms limit as ${label}`, async () => {
         server = createIPCServer({ callMs })

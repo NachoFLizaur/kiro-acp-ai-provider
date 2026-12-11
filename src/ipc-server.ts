@@ -61,6 +61,7 @@ export interface IPCServer {
   getPort(): number | null
   getSecret(): string
   getPendingCount(): number
+  hasPendingCall(callId: string): boolean
   hasExpiredCall(callId: string): boolean
   getLaneRouter(): LaneRouter
   resolveToolResult(request: ToolResultRequest): void
@@ -196,6 +197,10 @@ class IPCServerImpl implements IPCServer {
     return this.pendingCalls.size
   }
 
+  hasPendingCall(callId: string): boolean {
+    return this.pendingCalls.has(callId)
+  }
+
   hasExpiredCall(callId: string): boolean {
     return this.expiredCalls.has(callId)
   }
@@ -211,6 +216,7 @@ class IPCServerImpl implements IPCServer {
 
     clearTimeout(pending.timer)
     this.pendingCalls.delete(callId)
+    this.laneRouter.withdraw(callId)
 
     pending.resolve({
       status: isError ? "error" : "success",
@@ -316,6 +322,7 @@ class IPCServerImpl implements IPCServer {
       const timer = setTimeout(() => {
         if (this.pendingCalls.get(callId) !== entry) return
         this.pendingCalls.delete(callId)
+        this.laneRouter.withdraw(callId)
         this.expiredCalls.add(callId)
         if (this.expiredCalls.size > MAX_PENDING_CALLS) {
           this.expiredCalls.delete(this.expiredCalls.values().next().value!)
@@ -335,6 +342,7 @@ class IPCServerImpl implements IPCServer {
       if (this.pendingCalls.get(callId) !== entry) return
       clearTimeout(entry.timer)
       this.pendingCalls.delete(callId)
+      this.laneRouter.withdraw(callId)
       entry.resolve({ status: "error", code: "TOOL_CANCELLED", error: "Bridge request closed" })
     }
     res.once("close", release)
@@ -389,6 +397,7 @@ class IPCServerImpl implements IPCServer {
 
     clearTimeout(pending.timer)
     this.pendingCalls.delete(body.callId)
+    this.laneRouter.withdraw(body.callId)
 
     pending.resolve({
       status: body.isError ? "error" : "success",
@@ -425,6 +434,7 @@ class IPCServerImpl implements IPCServer {
     if (pending) {
       clearTimeout(pending.timer)
       this.pendingCalls.delete(body.callId)
+      this.laneRouter.withdraw(body.callId)
       pending.resolve({
         status: "error",
         error: "Tool execution was cancelled",

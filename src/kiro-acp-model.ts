@@ -1901,6 +1901,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const flushToolCalls = async (): Promise<void> => {
       if (streamClosed || bufferedToolCalls.length === 0) return
+      bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
+      if (bufferedToolCalls.length === 0) return
 
       // A tool call is output: settle any stall window before closing the
       // segment. Status is not attached here (this is not the turn's final
@@ -1959,6 +1961,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onToolCall = (pendingCall: PendingToolCall): void => {
+      if (!this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       if (streamClosed) {
         carryEvent({ type: "tool", call: pendingCall })
         return
@@ -2069,7 +2072,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           // Flush buffered tool calls that arrived during debounce window
           if (bufferedToolCalls.length > 0) {
             await flushToolCalls()
-            return
+            if (streamClosed) return
           }
 
           const cancelled = result.stopReason === "cancelled"

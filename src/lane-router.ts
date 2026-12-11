@@ -157,6 +157,15 @@ export class LaneRouter {
     this.bufferCall(call)
   }
 
+  withdraw(callId: string): void {
+    for (let index = this.bufferedCalls.length - 1; index >= 0; index--) {
+      const buffered = this.bufferedCalls[index]
+      if (buffered.call.callId !== callId) continue
+      clearTimeout(buffered.timer)
+      this.bufferedCalls.splice(index, 1)
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Internal: matching
   // -------------------------------------------------------------------------

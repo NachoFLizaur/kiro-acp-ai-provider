@@ -51,6 +51,7 @@ function createMockIPCServer(overrides: Partial<IPCServer> = {}): IPCServer {
     stop: mock(() => Promise.resolve()),
     getPort: mock(() => null),
     getPendingCount: mock(() => 0),
+    hasPendingCall: mock(() => true),
     hasExpiredCall: mock(() => false),
     getLaneRouter: mock(() => new LaneRouter()),
     resolveToolResult: mock(() => {}),
@@ -7608,6 +7609,34 @@ describe("isolated subagent client idle cleanup", () => {
       { type: "update", update: { sessionUpdate: "agent_message_chunk", content: { text: "After retry" } } },
     ])
   })
+
+  for (const retired of ["expired", "closed", "during debounce", "before prompt settles"]) {
+    test(`drops a carried retry retired ${retired} while the ACP turn is running`, async () => {
+      const active = new Set(["tc-long", "tc-retry"])
+      const ipc = createMockIPCServer({
+        hasPendingCall: mock(id => active.has(id)),
+        hasExpiredCall: mock(id => retired === "expired" && !active.has(id)),
+      })
+      let router!: LaneRouter
+      let settle!: (value: { stopReason: string }) => void
+      const { model, child } = fixture((_opts, lane) => {
+        router = lane
+        lane.route({ callId: "tc-long", toolName: "bash", args: {} })
+        return new Promise(resolve => { settle = resolve })
+      }, { getIPCServer: mock(() => ipc) })
+      await drainToolCalls(model)
+      router.route({ callId: "tc-retry", toolName: "bash", args: { command: "write" } })
+      if (retired === "expired" || retired === "closed") active.delete("tc-retry")
+      const parts = collectStream((await model.doStream(resultOptions())).stream)
+      active.delete("tc-retry")
+      await flushMicrotasks()
+      if (retired !== "before prompt settles") jest.advanceTimersByTime(100)
+      settle({ stopReason: "end_turn" })
+      const emitted = await parts
+      expect(emitted.some(part => part.type === "tool-call" || part.type.startsWith("tool-input"))).toBe(false)
+      expect(child.prompt).toHaveBeenCalledTimes(1)
+    })
+  }
 
   test("correlates a retry to its closed session beside another session", async () => {
     let update!: PromptOptions["onUpdate"]
