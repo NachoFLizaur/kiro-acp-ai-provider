@@ -69,7 +69,7 @@ const kiro = createKiroAcp({
   efforts: {                      // Per-model reasoning effort keyed by model ID;
     "claude-sonnet-4.6": "low",   // takes precedence over effort for that model
   },
-  mcpTimeout: 30,                 // MCP tool call timeout in minutes (default: 30)
+  mcpTimeout: 45,                 // Time limit for one tool call, in minutes (default: 45)
   stall: {                        // Stall watchdog (see Stall detection below)
     afterMs: 10_000,              // Silence threshold in ms (default: 10_000; 0 disables)
     live: "reasoning",            // "reasoning" (default) shows a live notice while stalled; "off" shows nothing
@@ -91,7 +91,7 @@ Calls to the session's own recorded bridge are approved with an offered `allow_o
 
 ### Subagent Process Isolation
 
-When the provider receives an `x-parent-session-id` header (indicating a subagent/child session), it spawns a **separate kiro-cli process** for that session. This prevents tool definitions from leaking between parent and child sessions. Isolated processes are stopped 3 minutes after their last response stream finishes or is cancelled, or after up to 30 minutes while a turn waits for tool results. A stream left unread for 3 minutes starts the cleanup countdown, but an active reader waiting for model output does not.
+When the provider receives an `x-parent-session-id` header (indicating a subagent/child session), it spawns a **separate kiro-cli process** for that session. This prevents tool definitions from leaking between parent and child sessions. Isolated processes are stopped 3 minutes after their last response stream finishes or is cancelled, or after the tool time limit plus one minute while a turn waits for tool results. A stream left unread for 3 minutes starts the cleanup countdown, but an active reader waiting for model output does not.
 
 ### Session Reset (Revert / Fork)
 
@@ -99,7 +99,7 @@ The `x-session-reset: true` header clears the persisted session and creates a fr
 
 ### MCP Timeout
 
-On startup, the provider sets `mcp.noInteractiveTimeout` to 30 minutes via `kiro-cli settings`. The default 5 minutes is too short for long-running tool calls (e.g., subagents that run for 8+ minutes). The setting is applied once per process for each distinct `mcpTimeout` value and does not block the event loop.
+`mcpTimeout` is the longest a single tool call may run, in minutes (default: 45). The provider waits that long for the host's result and keeps Kiro waiting too. A call that runs longer ends with a tool error naming the limit, and its later result is ignored.
 
 ### Stall detection
 
