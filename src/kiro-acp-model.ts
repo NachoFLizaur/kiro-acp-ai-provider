@@ -2094,6 +2094,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         writePart({ type: "text-end", id: textId })
       }
 
+      ensureStreamStarted()
       for (const call of bufferedToolCalls) {
         const argsJson = JSON.stringify(call.args)
         writePart({ type: "tool-input-start", id: call.callId, toolName: call.toolName })
