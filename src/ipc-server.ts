@@ -23,6 +23,7 @@ export interface PendingToolCall {
   callId: string
   toolName: string
   args: Record<string, unknown>
+  laneId?: string
 }
 
 /** Content block for IPC transport — text or image. */
@@ -67,6 +68,7 @@ export interface IPCServer {
   getRetiredCallIds(): readonly string[]
   getLaneRouter(): LaneRouter
   resolveToolResult(request: ToolResultRequest): void
+  cancelToolCall(callId: string): boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +126,7 @@ class IPCServerImpl implements IPCServer {
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
   private readonly retiredCallIds = new Set<string>()
-  private readonly laneRouter = new LaneRouter()
+  private readonly laneRouter = new LaneRouter((call) => this.cancelToolCall(call.callId))
   private readonly secret: string
 
   constructor(options: IPCServerOptions = {}) {
@@ -297,7 +299,7 @@ class IPCServerImpl implements IPCServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    let body: { callId?: string; toolName?: string; args?: Record<string, unknown> }
+    let body: { callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string }
     try {
       const raw = await readBody(req)
       body = JSON.parse(raw) as typeof body
@@ -362,8 +364,9 @@ class IPCServerImpl implements IPCServer {
     }
     res.once("close", release)
 
+    const pendingCall: PendingToolCall = { callId, toolName, args, ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}) }
     if (res.destroyed || req.socket.destroyed) release()
-    else this.laneRouter.route({ callId, toolName, args })
+    else this.laneRouter.route(pendingCall)
 
     const result = await resultPromise
     res.off("close", release)
@@ -445,21 +448,22 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
-    const pending = this.pendingCalls.get(body.callId)
-    if (pending) {
-      clearTimeout(pending.timer)
-      this.pendingCalls.delete(body.callId)
-      this.laneRouter.withdraw(body.callId)
-      this.retireCall(body.callId)
-      pending.resolve({
-        status: "error",
-        error: "Tool execution was cancelled",
-        code: "TOOL_CANCELLED",
-      })
-      respond(res, 200, { status: "ok", cancelled: true })
-    } else {
-      respond(res, 200, { status: "ok", cancelled: false })
-    }
+    respond(res, 200, { status: "ok", cancelled: this.cancelToolCall(body.callId) })
+  }
+
+  cancelToolCall(callId: string): boolean {
+    const pending = this.pendingCalls.get(callId)
+    if (!pending) return false
+    clearTimeout(pending.timer)
+    this.pendingCalls.delete(callId)
+    this.laneRouter.withdraw(callId)
+    this.retireCall(callId)
+    pending.resolve({
+      status: "error",
+      error: "Tool execution was cancelled",
+      code: "TOOL_CANCELLED",
+    })
+    return true
   }
 }
 

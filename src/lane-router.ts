@@ -24,6 +24,7 @@ export interface PendingCorrelation {
 
 interface Lane {
   sessionId: string
+  laneId?: string
   handler: (call: PendingToolCall) => void
   pendingCorrelations: Map<string, PendingCorrelation>
 }
@@ -60,6 +61,9 @@ function deepEqual(a: Record<string, unknown>, b: Record<string, unknown>): bool
 
 export class LaneRouter {
   private readonly lanes = new Map<string, Lane>()
+  private readonly cancelledLanes = new Set<string>()
+
+  constructor(private readonly cancelCall: (call: PendingToolCall) => void = () => {}) {}
 
   private readonly bufferedCalls: Array<{
     call: PendingToolCall
@@ -71,9 +75,10 @@ export class LaneRouter {
   // Lane lifecycle
   // -------------------------------------------------------------------------
 
-  register(sessionId: string, handler: (call: PendingToolCall) => void): void {
+  register(sessionId: string, handler: (call: PendingToolCall) => void, laneId?: string): void {
     this.lanes.set(sessionId, {
       sessionId,
+      laneId,
       handler,
       pendingCorrelations: new Map(),
     })
@@ -83,6 +88,20 @@ export class LaneRouter {
 
   unregister(sessionId: string): void {
     this.lanes.delete(sessionId)
+  }
+
+  cancel(laneId: string): void {
+    this.cancelledLanes.add(laneId)
+    for (const [sessionId, lane] of this.lanes) {
+      if (lane.laneId === laneId) this.lanes.delete(sessionId)
+    }
+    for (let i = this.bufferedCalls.length - 1; i >= 0; i--) {
+      const buffered = this.bufferedCalls[i]
+      if (buffered.call.laneId !== laneId) continue
+      clearTimeout(buffered.timer)
+      this.bufferedCalls.splice(i, 1)
+      this.cancelCall(buffered.call)
+    }
   }
 
   /** Update the handler for an existing lane (used during resumption). */
@@ -134,6 +153,15 @@ export class LaneRouter {
   // -------------------------------------------------------------------------
 
   route(call: PendingToolCall): void {
+    if (call.laneId !== undefined) {
+      if (this.cancelledLanes.has(call.laneId)) this.cancelCall(call)
+      else {
+        const lane = this.findAttributedLane(call)
+        if (lane) lane.handler(call)
+        else this.bufferCall(call)
+      }
+      return
+    }
     // Fast path: single lane → skip correlation
     if (this.lanes.size === 1) {
       const [, lane] = [...this.lanes][0]
@@ -233,6 +261,15 @@ export class LaneRouter {
     while (i < this.bufferedCalls.length) {
       const buffered = this.bufferedCalls[i]
 
+      if (buffered.call.laneId !== undefined) {
+        const lane = this.findAttributedLane(buffered.call)
+        if (!lane) { i++; continue }
+        clearTimeout(buffered.timer)
+        this.bufferedCalls.splice(i, 1)
+        lane.handler(buffered.call)
+        continue
+      }
+
       if (this.lanes.size === 1) {
         const [, lane] = [...this.lanes][0]
         clearTimeout(buffered.timer)
@@ -256,6 +293,13 @@ export class LaneRouter {
 
   /** Fallback: route to the most recently registered lane. */
   private routeFallback(call: PendingToolCall): void {
+    // Read the bridge's fixed tools-file key before fallback; missing lanes fail closed.
+    if (call.laneId !== undefined) {
+      const lane = this.findAttributedLane(call)
+      if (lane && !this.cancelledLanes.has(call.laneId)) lane.handler(call)
+      else this.cancelCall(call)
+      return
+    }
     let lastLane: Lane | null = null
     for (const [, lane] of this.lanes) {
       lastLane = lane
@@ -264,6 +308,10 @@ export class LaneRouter {
     if (lastLane) {
       lastLane.handler(call)
     }
+  }
+
+  private findAttributedLane(call: PendingToolCall): Lane | undefined {
+    return [...this.lanes.values()].find((lane) => lane.laneId === call.laneId)
   }
 
   getLaneCount(): number {
@@ -280,5 +328,6 @@ export class LaneRouter {
     }
     this.bufferedCalls.length = 0
     this.lanes.clear()
+    this.cancelledLanes.clear()
   }
 }

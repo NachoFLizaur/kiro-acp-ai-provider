@@ -57,6 +57,7 @@ function createMockIPCServer(overrides: Partial<IPCServer> = {}): IPCServer {
     getRetiredCallIds: mock(() => []),
     getLaneRouter: mock(() => new LaneRouter()),
     resolveToolResult: mock(() => {}),
+    cancelToolCall: mock(() => false),
     ...overrides,
   }
 }

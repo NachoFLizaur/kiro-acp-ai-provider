@@ -421,7 +421,7 @@ class MCPBridgeServer {
       // Blocks until the harness executes the tool
       const response = await httpPost(
         `http://127.0.0.1:${this.ipcPort}/tool/pending`,
-        { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args },
+        { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args, laneId: this.toolsPath },
         this.timeoutMs,
         this.ipcSecret,
         controller.signal,

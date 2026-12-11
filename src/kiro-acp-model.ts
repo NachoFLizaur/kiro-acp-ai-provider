@@ -2449,7 +2449,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     })
 
     const laneRouter = this.client.getLaneRouter()
-    laneRouter?.register(sessionId, onToolCall)
+    laneRouter?.register(sessionId, onToolCall, this.sessionToolsFiles.get(sessionId)?.filePath)
 
     // Start the prompt after stream infrastructure is ready so onUpdate
     // can receive synchronous callbacks from client.prompt().
