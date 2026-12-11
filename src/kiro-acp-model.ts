@@ -116,6 +116,7 @@ interface PendingTurnState {
   streamSegment: number
   promptAbort: AbortController
   carry: TurnCarry
+  settled?: { stopReason: string; metadata?: SessionMetadata }
   affinityId?: string
   /** Stall accounting carried across tool-call segments of the same turn. */
   stalledMs: number
@@ -1559,6 +1560,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         return
       }
       this.subClients.delete(affinityId)
+      entry.model.pendingTurns.clear()
       void entry.client.stop()
     }
     entry.timer = setTimeout(cleanup, KiroACPLanguageModel.SUB_CLIENT_IDLE_MS)
@@ -1573,6 +1575,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.subClients.clear()
     for (const entry of entries) {
       if (entry.timer) clearTimeout(entry.timer)
+      entry.model.pendingTurns.clear()
       await entry.client.stop()
     }
   }
@@ -1614,6 +1617,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     /** Stall accounting inherited from earlier segments of the same turn. */
     initialStall?: { stalledMs: number; hint: string | undefined; reason: string | undefined }
     initialCarry?: TurnCarry
+    initialSettled?: PendingTurnState["settled"]
     /** Called when tool calls are flushed to save/update pending turn state. */
     savePendingTurn: (state: {
       pendingToolCalls: Map<string, PendingToolCall>
@@ -1639,6 +1643,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options,
       initialStall,
       initialCarry,
+      initialSettled,
       savePendingTurn,
     } = params
 
@@ -2025,8 +2030,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const events = initialCarry?.events.splice(0) ?? []
       if (initialCarry) initialCarry.chars = 0
       for (const event of events) {
-        if (event.type === "tool") onToolCall(event.call)
-        else {
+        if (event.type === "tool") {
+          if (!initialSettled) onToolCall(event.call)
+        } else {
           if (bufferedToolCalls.length > 0) void flushToolCalls()
           onUpdate(event.update)
         }
@@ -2037,8 +2043,19 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       promptPromise
         .then(async (result) => {
           if (streamClosed) {
-            if (this.pendingTurns.get(sessionId)?.carry === carry) {
-              this.pendingTurns.delete(sessionId)
+            const turn = this.pendingTurns.get(sessionId)
+            if (turn?.carry === carry) {
+              const ipc = this.client.getIPCServer()
+              if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasExpiredCall(id))) {
+                turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
+                laneRouter?.unregister(sessionId)
+                const settled = [...this.pendingTurns.values()].filter(value => value.settled)
+                for (const oldest of settled.slice(0, Math.max(0, settled.length - 64))) {
+                  this.pendingTurns.delete(oldest.sessionId)
+                }
+              } else {
+                this.pendingTurns.delete(sessionId)
+              }
             }
             clearStallTimer()
             return
@@ -2062,7 +2079,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           // part-level metadata below and the finish-event mirror. Skipped on
           // cancel, where metering would be absent or stale (kiro-cli reports
           // it at turn end).
-          const metadata = cancelled ? undefined : this.client.getMetadata(sessionId)
+          const metadata = cancelled ? undefined : initialSettled ? initialSettled.metadata : this.client.getMetadata(sessionId)
           const creditEntry = findCreditEntry(metadata)
 
           // DUAL EMISSION (deliberate): attach the SAME
@@ -2241,7 +2258,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let beside = false
     if (!reset && affinityId) {
       for (const turn of this.pendingTurns.values()) {
-        if (turn.affinityId === affinityId) beside = true
+        if (turn.affinityId === affinityId && !turn.settled) beside = true
       }
     }
     if (beside) {
@@ -2288,6 +2305,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const sessionId = session.sessionId
+    if (this.pendingTurns.get(sessionId)?.settled) this.pendingTurns.delete(sessionId)
 
     // Prompt-level abort controller that persists across doStream cycles.
     // Only explicit user cancels fire this — NOT stream-close-for-tool-calls.
@@ -2368,15 +2386,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     options = { ...options, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }
+    if (turn.settled) this.pendingTurns.delete(sessionId)
 
     // Earlier rounds' results remain in the prompt.
     const toolResults = this.extractToolResults(options.prompt, turn.pendingToolCalls)
       .filter((r) => turn.pendingToolCalls.has(r.toolCallId))
+      .filter((r) => !this.client.getIPCServer()?.hasExpiredCall(r.toolCallId))
 
     // Check if any tool results contain images
     const hasImages = toolResults.some(r => r.content?.some(b => b.type === "image"))
 
-    if (!hasImages) {
+    if (turn.settled || !hasImages) {
       // Original path: send tool results with content as-is
       const { readable, onUpdate, onToolCall, attachPromise, replayCarry } = this.createPromptStream({
         sessionId,
@@ -2386,6 +2406,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         options,
         initialStall: { stalledMs: turn.stalledMs, hint: turn.stallHint, reason: turn.stallReason },
         initialCarry: turn.carry,
+        initialSettled: turn.settled,
         savePendingTurn: (state) => {
           turn.pendingToolCalls = state.pendingToolCalls
           turn.outputCharCount = state.outputCharCount
@@ -2399,13 +2420,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       })
 
       const laneRouter = this.client.getLaneRouter()
-      laneRouter?.updateHandler(sessionId, onToolCall)
-
-      this.client.setPromptCallback(sessionId, onUpdate)
+      if (!turn.settled) {
+        laneRouter?.updateHandler(sessionId, onToolCall)
+        this.client.setPromptCallback(sessionId, onUpdate)
+      }
       replayCarry()
 
-      for (const result of toolResults) {
-        this.sendToolResult(result.toolCallId, result.result, false, result.content)
+      if (!turn.settled) {
+        for (const result of toolResults) {
+          this.sendToolResult(result.toolCallId, result.result, false, result.content)
+        }
       }
 
       attachPromise(turn.promptPromise)

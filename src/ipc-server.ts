@@ -61,6 +61,7 @@ export interface IPCServer {
   getPort(): number | null
   getSecret(): string
   getPendingCount(): number
+  hasExpiredCall(callId: string): boolean
   getLaneRouter(): LaneRouter
   resolveToolResult(request: ToolResultRequest): void
 }
@@ -118,6 +119,7 @@ class IPCServerImpl implements IPCServer {
   private readonly callMs: number
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
+  private readonly expiredCalls = new Set<string>()
   private readonly laneRouter = new LaneRouter()
   private readonly secret: string
 
@@ -165,6 +167,7 @@ class IPCServerImpl implements IPCServer {
       })
     }
     this.pendingCalls.clear()
+    this.expiredCalls.clear()
     this.laneRouter.clear()
 
     if (this.server) {
@@ -191,6 +194,10 @@ class IPCServerImpl implements IPCServer {
 
   getPendingCount(): number {
     return this.pendingCalls.size
+  }
+
+  hasExpiredCall(callId: string): boolean {
+    return this.expiredCalls.has(callId)
   }
 
   getLaneRouter(): LaneRouter {
@@ -309,6 +316,10 @@ class IPCServerImpl implements IPCServer {
       const timer = setTimeout(() => {
         if (this.pendingCalls.get(callId) !== entry) return
         this.pendingCalls.delete(callId)
+        this.expiredCalls.add(callId)
+        if (this.expiredCalls.size > MAX_PENDING_CALLS) {
+          this.expiredCalls.delete(this.expiredCalls.values().next().value!)
+        }
         resolve({
           status: "error",
           error: `Tool "${toolName}" did not finish within the ${this.callMs % 60_000 === 0 ? `${this.callMs / 60_000}-minute` : `${Math.round(this.callMs / 1_000)}-second`} tool time limit (mcpTimeout)`,

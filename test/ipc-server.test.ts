@@ -123,8 +123,26 @@ describe("IPCServer", () => {
         error: 'Tool "bash" did not finish within the 0-second tool time limit (mcpTimeout)',
       })
       expect(server.getPendingCount()).toBe(0)
+      expect(server.hasExpiredCall("limited")).toBe(true)
       server.resolveToolResult({ callId: "limited", result: "late" })
       expect(server.getPendingCount()).toBe(0)
+      expect(server.hasExpiredCall("limited")).toBe(true)
+      await server.stop()
+      expect(server.hasExpiredCall("limited")).toBe(false)
+    })
+
+    test("bounds the record of expired call ids", async () => {
+      server = createIPCServer({ callMs: 1 })
+      port = await server.start()
+      server.getLaneRouter().register("expire-many", () => {})
+      for (let batch = 0; batch < 11; batch++) {
+        await Promise.all(Array.from({ length: 100 }, (_, offset) => httpRequest(port, "POST", "/tool/pending", {
+          callId: `expired-${batch * 100 + offset}`, toolName: "bash", args: {},
+        }, server.getSecret())))
+      }
+      expect(server.hasExpiredCall("expired-0")).toBe(false)
+      expect(server.hasExpiredCall("expired-1099")).toBe(true)
+      expect((server as any).expiredCalls.size).toBe(1_000)
     })
     test("starts on a random port and returns the port number", async () => {
       server = createIPCServer()
@@ -188,6 +206,7 @@ describe("IPCServer", () => {
       await server.stop()
 
       expect(server.getPendingCount()).toBe(0)
+      expect(server.hasExpiredCall("closed-call")).toBe(false)
 
       // The HTTP request should complete (with an error response or connection error)
       try {

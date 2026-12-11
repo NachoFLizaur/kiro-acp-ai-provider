@@ -1564,6 +1564,28 @@ describe("ACPClient start() process calls", () => {
     expect(spies.spawnCalls.every(call => call.args[0] === "acp")).toBe(true)
   })
 
+  test("passes the configured call limit to its IPC server", async () => {
+    spies = installChildProcessSpies()
+    const client = new ACPClient({ cwd: makeCwd(), mcpTimeout: 1 / 3_000 })
+    try {
+      await client.start()
+      const ipc = client.getIPCServer()!
+      ipc.getLaneRouter().register("short-call", () => {})
+      const response = await fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ipc.getSecret()}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ callId: "short-call", toolName: "bash", args: {} }),
+      })
+      expect(await response.json()).toEqual({
+        status: "error", code: "TOOL_TIMEOUT",
+        error: 'Tool "bash" did not finish within the 0-second tool time limit (mcpTimeout)',
+      })
+      expect(ipc.hasExpiredCall("short-call")).toBe(true)
+    } finally {
+      await client.stop()
+    }
+  })
+
   test("spawns through a shell on Windows", async () => {
     // Arrange
     spies = installChildProcessSpies()
