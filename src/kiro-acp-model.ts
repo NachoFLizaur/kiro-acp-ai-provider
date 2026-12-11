@@ -2014,13 +2014,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (laneId) laneRouter?.cancel(laneId)
           else laneRouter?.unregister(sessionId)
           const pending = this.pendingTurns.get(sessionId)
-          if (pending?.promptAbort === promptAbort) {
+          const ownsPending = pending?.promptAbort === promptAbort
+          if (ownsPending) {
             pending.pendingToolCalls.clear()
             pending.carry.events.length = 0
             pending.carry.chars = 0
             this.pendingTurns.delete(sessionId)
-            this.cleanupAfterStream(sessionId, affinityId)
           }
+          if (ownsPending || !streamClosed) this.cleanupAfterStream(sessionId, affinityId)
           trackedTurn?.calls.clear()
           carry.events.length = 0
           carry.chars = 0

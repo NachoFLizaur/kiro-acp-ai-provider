@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, jest, spyOn, test } from "bun:test"
 import { PassThrough } from "node:stream"
 import { createInterface } from "node:readline"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { ACPClient } from "../src/acp-client"
@@ -396,4 +396,43 @@ test("cancel clears stall and tool debounce timers before they can emit", async 
     jest.clearAllTimers()
     jest.useRealTimers()
   }
+})
+
+test.each([false, true])("cancel removes an active turn's unretained tools file before its reply (rejected: %s)", async (rejected) => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const request = options("host")
+  delete request.headers!["x-session-affinity"]
+  const result = await model.doStream(request)
+  const parts = collect(result.stream)
+  const toolsPath = fake.paths.get("kiro-main")!
+  expect(existsSync(toolsPath)).toBe(true)
+  expect((model as any).pendingTurns.size).toBe(0)
+  const cleanupStream = spyOn(model as any, "cleanupAfterStream")
+  cleanup.push(() => cleanupStream.mockRestore())
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  expect(existsSync(toolsPath)).toBe(false)
+  expect((model as any).sessionToolsFiles.has("kiro-main")).toBe(false)
+  expect(cleanupStream).toHaveBeenCalledTimes(1)
+  fake.reply(0, rejected)
+  await parts
+  await Bun.sleep(0)
+  expect(cleanupStream).toHaveBeenCalledTimes(1)
+  expect((model as any).sessionToolsFiles.has("kiro-main")).toBe(false)
+})
+
+test("cancel keeps an active turn's tools file when its affinity retains the session", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const result = await model.doStream(options("host"))
+  const parts = collect(result.stream)
+  const toolsPath = fake.paths.get("kiro-main")!
+  const cleanupStream = spyOn(model as any, "cleanupAfterStream")
+  cleanup.push(() => cleanupStream.mockRestore())
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  expect(cleanupStream).toHaveBeenCalledTimes(1)
+  expect(existsSync(toolsPath)).toBe(true)
+  expect((model as any).sessionToolsFiles.get("kiro-main").filePath).toBe(toolsPath)
+  fake.reply(0, false)
+  await parts
 })
