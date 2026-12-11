@@ -64,3 +64,32 @@ test("IPC settles only calls from the cancelled bridge", async () => {
     await ipc.stop()
   }
 })
+
+test("a closed tagged bridge request cannot reach its lane after registration", async () => {
+  const ipc = createIPCServer()
+  const port = await ipc.start()
+  const router = ipc.getLaneRouter()
+  const delivered = mock()
+  const controller = new AbortController()
+  const pending = fetch(`http://127.0.0.1:${port}/tool/pending`, {
+    method: "POST", signal: controller.signal,
+    headers: { authorization: `Bearer ${ipc.getSecret()}`, "content-type": "application/json" },
+    body: JSON.stringify({ callId: "closed", laneId: "bridge-A", toolName: "read", args: {} }),
+  }).catch(() => undefined)
+  try {
+    for (let i = 0; i < 100 && !ipc.hasPendingCall("closed"); i++) await Bun.sleep(2)
+    expect(router.getBufferedCallCount()).toBe(1)
+    controller.abort()
+    await pending
+    for (let i = 0; i < 100 && ipc.hasPendingCall("closed"); i++) await Bun.sleep(2)
+    expect(ipc.hasPendingCall("closed")).toBe(false)
+    expect(ipc.hasRetiredCall("closed")).toBe(true)
+    expect(router.getBufferedCallCount()).toBe(0)
+    router.register("A", delivered, "bridge-A")
+    expect(delivered).not.toHaveBeenCalled()
+  } finally {
+    controller.abort()
+    await pending
+    await ipc.stop()
+  }
+})

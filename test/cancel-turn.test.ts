@@ -479,3 +479,80 @@ test.each([[true, false], [true, true], [false, false], [false, true]])("image r
   expect(provider.cancelTurn({ sessionId: successorHostId })).toBe(true)
   expect(await successorHeld).toMatchObject({ code: "TOOL_CANCELLED" })
 })
+
+test.each([false, true])("image follow-ups deliver mid-run text only for a live continuation (retired: %s)", async (retired) => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const first = await model.doStream(options("host"))
+  const firstParts = collect(first.stream)
+  const held = fake.hold("image-call")
+  await firstParts
+  const request = options("host")
+  request.prompt.push(
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "image-call", toolName: "read", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "image-call", toolName: "read", output: {
+      type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }],
+    } }] },
+    { role: "user", content: [{ type: "text", text: "inspect the image carefully" }] },
+  )
+  const resuming = model.doStream(request)
+  expect(await held).toMatchObject({ status: "success" })
+  if (retired) expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  fake.reply(0, false)
+  const resumedParts = collect((await resuming).stream)
+  if (retired) {
+    if (fake.prompts().length > 1) fake.reply(1, false, "end_turn")
+    expect(await resumedParts).toEqual([{ type: "error", error: expect.any(Error) }])
+    expect(fake.prompts()).toHaveLength(1)
+  } else {
+    expect(fake.prompts()).toHaveLength(2)
+    expect(fake.prompts()[1]!.params.prompt).toEqual([
+      { type: "text", text: expect.any(String) },
+      { type: "image", data: "aW1n", mimeType: "image/png" },
+      { type: "text", text: "inspect the image carefully" },
+    ])
+    fake.reply(1, false, "end_turn")
+    await resumedParts
+    request.prompt.push({ role: "user", content: [{ type: "text", text: "next request" }] })
+    const next = collect((await model.doStream(request)).stream)
+    expect(fake.prompts()[2]!.params.prompt).toEqual([{ type: "text", text: "next request" }])
+    fake.reply(2, false, "end_turn")
+    await next
+  }
+  expect(fake.wire.some(message => message.method === "_session/steer")).toBe(false)
+})
+
+test("cancellation sends new text once as a fresh query instead of steering an interrupted result", async () => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const first = collect((await model.doStream(options("host"))).stream)
+  const held = fake.hold("interrupted-call")
+  await first
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  expect(await held).toMatchObject({ code: "TOOL_CANCELLED" })
+  const request = options("host")
+  request.prompt.push(
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "interrupted-call", toolName: "read", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "interrupted-call", toolName: "read", output: {
+      type: "error-text", value: "Interrupted",
+    } }] },
+    { role: "user", content: [{ type: "text", text: "new request after interrupt" }] },
+  )
+  const next = collect((await model.doStream(request)).stream)
+  expect(fake.prompts()).toHaveLength(2)
+  expect(fake.prompts()[1]!.params).toMatchObject({ sessionId: "kiro-main",
+    prompt: [{ type: "text", text: "new request after interrupt" }],
+  })
+  fake.reply(0, false)
+  fake.reply(1, false, "end_turn")
+  await next
+  request.prompt.push(
+    { role: "assistant", content: [{ type: "text", text: "done" }] },
+    { role: "user", content: [{ type: "text", text: "next request" }] },
+  )
+  const last = collect((await model.doStream(request)).stream)
+  expect(fake.prompts()[2]!.params.prompt).toEqual([{ type: "text", text: "next request" }])
+  expect(fake.wire.some(message => message.method === "_session/steer")).toBe(false)
+  fake.reply(2, false, "end_turn")
+  await last
+})

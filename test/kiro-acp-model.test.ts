@@ -7846,6 +7846,59 @@ describe("isolated subagent client idle cleanup", () => {
     expect(child.stop).toHaveBeenCalledTimes(1)
   })
 
+  test.each(["running", "settled", "resumed"])("cancellation drops carried output and calls before releasing the isolated hold (%s)", async (state) => {
+    let update!: PromptOptions["onUpdate"]
+    let lane!: LaneRouter
+    let finish!: (value: { stopReason: string }) => void
+    let expired = false
+    const ipc = createMockIPCServer({ hasRetiredCall: mock(id => expired && id === "tc-long") })
+    const { model, child, turns } = fixture((opts, router) => {
+      update = opts.onUpdate
+      lane = router
+      router.route({ callId: state === "resumed" ? "tc-first" : "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { finish = resolve })
+    }, { getIPCServer: mock(() => ipc), setPromptCallback: mock((_id, callback) => { update = callback }) })
+    await drainToolCalls(model)
+    if (state === "resumed") {
+      const request = childOptions()
+      request.prompt.push(
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc-first", toolName: "bash", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "tc-first", toolName: "bash", output: { type: "text", value: "done" } }] },
+      )
+      const parts = collectStream((await model.doStream(request)).stream)
+      lane.route({ callId: "tc-long", toolName: "bash", args: {} })
+      jest.advanceTimersByTime(100)
+      await parts
+    }
+    lane.route({ callId: "tc-retry", toolName: "bash", args: {} })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "output waiting for results" } })
+    expired = true
+    if (state !== "running") { finish({ stopReason: "end_turn" }); await flushMicrotasks() }
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const pending = entry.model.pendingTurns.get("sess-1")
+    expect(pending.carry.events).toHaveLength(2)
+    expect(!!pending.settled).toBe(state !== "running")
+    jest.advanceTimersByTime(IDLE_MS)
+    expect(child.stop).not.toHaveBeenCalled()
+    expect(turns.cancel({ sessionId: "child" })).toBe(true)
+    expect(entry.model.pendingTurns.size).toBe(0)
+    expect(pending.pendingToolCalls.size).toBe(0)
+    expect(pending.carry).toEqual({ events: [], chars: 0, truncated: false })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "late cancelled output" } })
+    expect(pending.carry).toEqual({ events: [], chars: 0, truncated: false })
+    const late = await collectStream((await model.doStream(resultOptions())).stream)
+    expect(late.some(part => part.type === "text-delta" || part.type === "tool-call")).toBe(false)
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+    finish({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    expect(entry.model.pendingTurns.size).toBe(0)
+    expect(turns.cancel({ sessionId: "child" })).toBe(false)
+    jest.advanceTimersByTime(IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
   test("starts cleanup when a stream is never consumed", async () => {
     const { model, child } = fixture(async (opts) => {
       opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "answer" } })
