@@ -515,6 +515,21 @@ function isToolMediaMessage(prompt: LanguageModelV3Prompt, index: number): boole
     && files.length > 0 && files.every((part) => part.type === "file")
 }
 
+function midRunUserMessages(prompt: LanguageModelV3Prompt) {
+  let lastTool = -1
+  prompt.forEach((message, index) => { if (message.role === "tool") lastTool = index })
+  return prompt.flatMap((message, index) => {
+    if (index <= lastTool || message.role !== "user" || isToolMediaMessage(prompt, index)) return []
+    const parts: ContentBlock[] = message.content.map(part => part.type === "text"
+      ? { type: "text", text: part.text }
+      : isImageMediaType(part.mediaType)
+        ? { type: "image", data: toBase64Data(part.data), mimeType: normalizeMediaType(part.mediaType) }
+        : { type: "text", text: `[File: ${part.mediaType}]` })
+    return [{ index, text: parts.filter(part => part.type === "text").map(part => part.text ?? "").join("\n"),
+      textOnly: message.content.every(part => part.type === "text"), parts }]
+  })
+}
+
 function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
   let indexes: number[] = []
   let lastUserIndex: number | undefined
@@ -2469,6 +2484,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // Check if any tool results contain images
     const hasImages = toolResults.some(r => r.content?.some(b => b.type === "image"))
+    const midRun = midRunUserMessages(options.prompt)
 
     if (turn.settled || !hasImages) {
       // Original path: send tool results with content as-is
@@ -2499,6 +2515,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         this.client.setPromptCallback(sessionId, onUpdate)
       }
       replayCarry()
+
+      // Observe prompt settlement before steering; a settled or aborted turn cannot accept user text.
+      let promptOpen = !turn.promptAbort.signal.aborted
+      void turn.promptPromise.then(() => { promptOpen = false }, () => { promptOpen = false })
+      await Promise.resolve()
+      if (promptOpen) {
+        for (const message of midRun) {
+          if (!message.textOnly || !promptOpen || turn.promptAbort.signal.aborted
+            || [...turn.pendingToolCalls.keys()].some(id => this.client.getIPCServer()?.hasRetiredCall(id))) break
+          await this.client.steer(sessionId, message.text)
+        }
+      }
 
       if (!turn.settled) {
         for (const result of toolResults) {
@@ -2590,6 +2618,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const followUpBlocks: ContentBlock[] = [
       { type: "text", text: imageFollowUpText(toolResults) },
       ...imageBlocks,
+      ...midRun.flatMap(message => message.parts),
     ]
 
     followUpPromise = this.client.prompt({
