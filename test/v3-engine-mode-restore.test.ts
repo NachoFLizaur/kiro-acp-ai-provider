@@ -16,7 +16,6 @@ test.each(["reply", "current_mode_update", "config_option_update"])("v3 restores
   const h = harness()
   h.handle((m, p) => {
     if (m.method === "session/load") {
-      p.notify("_kiro/customAgent/not_found", { sessionId: "saved", requestedAgent: "code-old", fallbackAgent: "vibe" })
       p.reply(m.id, { modes: { currentModeId: "vibe", availableModes: [] }, configOptions: v3ConfigOptions() })
       return true
     }

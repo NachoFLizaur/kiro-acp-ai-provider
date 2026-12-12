@@ -5,6 +5,11 @@ import { v3Harness } from "./v3-fixtures"
 
 for (const target of ["resident", "new-conversation"]) test(`detecting a shared profile edit invalidates every session via ${target}`, async () => {
   const h = v3Harness()
+  h.handle((m, p) => {
+    if (m.method !== "session/set_mode") return
+    p.reply(m.id, { currentModeId: h.client.getAgentName() })
+    return true
+  })
   try {
     await h.client.start()
     const a = await h.client.createSession(), b = await h.client.createSession()

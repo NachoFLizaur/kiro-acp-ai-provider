@@ -834,6 +834,11 @@ export class ACPClient {
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
     if (this.engine.scopedTools && this.forgottenSessionIds.has(sessionId)) throw new KiroModeError()
     this.assertSessionIdle(sessionId)
+    if (this.engine.scopedTools && this.sessionSafety.has(sessionId) && !this.sessionUsable(sessionId, "prompt")) {
+      const error = this.sessionError(sessionId) ?? new KiroModeError()
+      await this.abandonSession(sessionId)
+      throw error
+    }
     const previousPath = this.engine.id === "v3" ? this.sessionBridgePaths.get(sessionId) : undefined
     const effectivePath = previousPath ?? toolsFilePath
     if (previousPath && toolsFilePath && toolsFilePath !== previousPath) {
@@ -2261,8 +2266,6 @@ export class ACPClient {
       }
       if (mapped.kind === "modeNotFound") {
         if (!this.options.agent) return
-        if (typeof mapped.requestedAgent === "string" && mapped.requestedAgent !== this.getAgentName() &&
-          this.loadingSessions.has(sessionId)) return
         this.failSessionMode(sessionId)
         return
       }
