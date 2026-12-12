@@ -135,9 +135,8 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     const model = new KiroACPLanguageModel(modelId, {
       client,
       sessionId: settings.sessionId,
-      // Resolution order: explicit per-call override → per-model relay map
-      // (e.g. host catalog from models.dev) -> provider-level setting.
-      // v2 retains its 1M fallback; v3 requires a known window.
+      // Context window: model override -> per-model relay -> provider setting.
+      // v2 defaults to 1M; v3 requires a configured or reported window.
       contextWindow:
         overrides?.contextWindow ??
         settings.contextWindows?.[modelId] ??
