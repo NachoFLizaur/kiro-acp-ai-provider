@@ -127,6 +127,7 @@ interface TurnCarry {
 }
 
 interface PendingTurnState {
+  sessionGeneration?: object
   failure?: Error
   sessionId: string
   promptPromise: Promise<{ stopReason: string }>
@@ -1894,6 +1895,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private createPromptStream(params: {
     sessionId: string
+    sessionGeneration?: object
     promptAbort: AbortController
     initialOutputCharCount: number
     streamSegment: number
@@ -1905,6 +1907,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     recoverPrompt?: (error: unknown) => Promise<ReadableStream<LanguageModelV3StreamPart> | undefined>
     /** Called when tool calls are flushed to save/update pending turn state. */
     savePendingTurn: (state: {
+      sessionGeneration?: object
       pendingToolCalls: Map<string, PendingToolCall>
       outputCharCount: number
       nextSegment: number
@@ -1931,6 +1934,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialSettled,
       savePendingTurn,
     } = params
+    const sessionGeneration = params.sessionGeneration ?? (engineFor(this.client).scopedTools ? this.client.getSessionGeneration(sessionId) : undefined)
 
     // Captured once per stream: the cleanup callbacks below run long after this
     // call returns, when other concurrent requests may have changed shared state.
@@ -2301,6 +2305,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
 
       savePendingTurn({
+        sessionGeneration,
         pendingToolCalls: new Map(bufferedToolCalls.map(c => [c.callId, c])),
         outputCharCount,
         nextSegment: streamSegment + 1,
@@ -2852,6 +2857,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         this.pendingTurns.set(sessionId, {
           sessionId,
           promptPromise,
+          sessionGeneration: state.sessionGeneration,
           pendingToolCalls: state.pendingToolCalls,
           outputCharCount: state.outputCharCount,
           streamSegment: state.nextSegment,
@@ -2933,7 +2939,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) { controller.enqueue({ type: "error", error: turn.failure! }); controller.close() } }) }
     }
 
-    if (engineFor(this.client).scopedTools) this.client.assertSessionMode(sessionId)
+    if (engineFor(this.client).scopedTools) this.client.assertSessionAction(sessionId, turn.sessionGeneration)
 
     options = { ...options, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }
     if (turn.settled) {
@@ -2955,6 +2961,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // Original path: send tool results with content as-is
       const { readable, onUpdate, onToolCall, attachPromise, replayCarry } = this.createPromptStream({
         sessionId,
+        sessionGeneration: turn.sessionGeneration,
         promptAbort: turn.promptAbort,
         initialOutputCharCount: turn.outputCharCount,
         streamSegment: turn.streamSegment,
@@ -2963,6 +2970,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         initialCarry: turn.carry,
         initialSettled: turn.settled,
         savePendingTurn: (state) => {
+          turn.sessionGeneration = state.sessionGeneration
           turn.pendingToolCalls = state.pendingToolCalls
           turn.outputCharCount = state.outputCharCount
           turn.streamSegment = state.nextSegment
@@ -2990,7 +2998,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           && ![...turn.pendingToolCalls.keys()].some(id => this.client.getIPCServer()?.hasRetiredCall(id)))
 
       if (engineFor(this.client).scopedTools) {
-        try { this.client.assertSessionMode(sessionId) }
+        try { this.client.assertSessionAction(sessionId, turn.sessionGeneration) }
         catch (error) {
           attachPromise(Promise.reject(error))
           return { stream: readable }
@@ -2998,7 +3006,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
       if (!turn.settled) {
         for (const result of toolResults) {
-          this.sendToolResult(sessionId, result.toolCallId, result.result, false, result.content)
+          this.sendToolResult(sessionId, turn.sessionGeneration, result.toolCallId, result.result, false, result.content)
         }
       }
 
@@ -3029,7 +3037,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Only strip content from results that actually have images
     for (const result of toolResults) {
       const hasImageContent = result.content?.some(b => b.type === "image")
-      this.sendToolResult(sessionId, result.toolCallId, hasImageContent ? toolResultText(result) : result.result, false, hasImageContent ? undefined : result.content)
+      this.sendToolResult(sessionId, turn.sessionGeneration, result.toolCallId, hasImageContent ? toolResultText(result) : result.result, false, hasImageContent ? undefined : result.content)
     }
 
     // 3. Abort the first response — we don't need the text-only hallucination.
@@ -3065,6 +3073,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         this.pendingTurns.set(sessionId, {
           sessionId,
           promptPromise: followUpPromise,
+          sessionGeneration: state.sessionGeneration,
           pendingToolCalls: state.pendingToolCalls,
           outputCharCount: state.outputCharCount,
           streamSegment: state.nextSegment,
@@ -3121,12 +3130,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private sendToolResult(
     sessionId: string,
+    generation: object | undefined,
     callId: string,
     result: string,
     isError: boolean,
     content?: IPCContentBlock[],
   ): void {
-    if (engineFor(this.client).scopedTools) this.client.assertSessionMode(sessionId)
+    if (engineFor(this.client).scopedTools) this.client.assertSessionAction(sessionId, generation)
     const ipcServer = this.client.getIPCServer()
     if (!ipcServer) {
       throw new Error("IPC server not available for sending tool result")

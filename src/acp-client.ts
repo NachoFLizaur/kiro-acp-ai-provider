@@ -1064,6 +1064,7 @@ export class ACPClient {
 
   private forgetSession(sessionId: string): void {
     const path = this.sessionBridgePaths.get(sessionId)
+    if (path) this.ipcServer?.cancelLane?.(path)
     if (this.toolsFilePath === path) this.toolsFilePath = null
     if (path) this.removeSessionToolsFile(path)
     this.sessionBridgePaths.delete(sessionId)
@@ -1123,6 +1124,18 @@ export class ACPClient {
     const error = this.sessionError(sessionId)
     if (error) throw error
     if (this.modeRestorations.has(sessionId)) throw new KiroModeError()
+  }
+
+  /** @internal Capture registered session identity before an action can wait. */
+  getSessionGeneration(sessionId: string): object | undefined { return this.sessions.get(sessionId) }
+
+  /** @internal Recheck identity and combined safety immediately before acting; retired or replaced sessions refuse. */
+  assertSessionAction(sessionId: string, generation: object | undefined): void {
+    if (!this.engine.scopedTools) return
+    this.assertSessionMode(sessionId)
+    if (!this.running || !generation || this.sessions.get(sessionId) !== generation) {
+      throw new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON })
+    }
   }
 
   private sessionError(sessionId: string): Error | undefined { return this.modeErrors.get(sessionId) ?? this.restoreFailures.get(sessionId) ?? this.bridgeErrors.get(sessionId) ?? (this.closingSessions.has(sessionId) ? new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON }) : undefined) }
