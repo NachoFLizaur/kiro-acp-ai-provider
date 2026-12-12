@@ -1177,7 +1177,8 @@ export class ACPClient {
   /** @internal Capture registered session identity before an action can wait. */
   getSessionGeneration(sessionId: string): object | undefined { return this.sessions.get(sessionId) }
 
-  /** @internal Recheck identity and combined safety immediately before acting; retired or replaced sessions refuse. */
+  /** @internal Recheck registered identity and combined safety immediately before v3 actions.
+   * Unknown, retired or replaced identities refuse; v2 and load admission retain their separate paths. */
   assertSessionAction(sessionId: string, generation: object | undefined): void {
     if (!this.engine.scopedTools) return
     this.assertSessionMode(sessionId)
