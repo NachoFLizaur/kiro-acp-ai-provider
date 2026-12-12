@@ -208,6 +208,8 @@ describe("mid-run steering", () => {
     await h.open()
     await h.send([...round, user("continue")])
     inject(h, "continue")
+    await h.ledger.steerMessages("affinity:conversation", [{ index: 3, text: "continue", textOnly: true }],
+      h.config.client, "session", () => true)
     await h.send([...round, user("continue"), calls("call2"), results("call2")])
     expect(h.events).toEqual(["steer:continue", "result:call1", "result:call2"])
     expect(h.delivered).toHaveLength(2)
@@ -330,6 +332,17 @@ describe("mid-run steering", () => {
     await h.send([...round, user("carry across models"), answer, user("next")], other)
     expect(query(h)).toEqual([{ type: "text", text: "carry across models\n\n---\n\nnext" }])
     expect(h.client.onSteeringInjected).toHaveBeenCalledTimes(1)
+  })
+
+  test("carries a wrapped resume message when the next prompt contains bare text", async () => {
+    const h = fixture(cwd)
+    h.client.steer.mockImplementation(async () => false)
+    await h.open()
+    await h.send([...round, user("<system-reminder>\nThe user sent the following message:\nkeep this request\n\nPlease address this message and continue with your tasks.\n</system-reminder>")])
+    await h.send([...round, user("keep this request"), answer, user("next")])
+    expect(query(h)).toEqual([{ type: "text", text: "keep this request\n\n---\n\nnext" }])
+    await h.send([...round, user("keep this request"), answer, user("next"), answer, user("last")])
+    expect(query(h)).toEqual([{ type: "text", text: "last" }])
   })
 
   test.each([false, true])("carries user text once when a tool call is retired (settled: %s)", async (settled) => {

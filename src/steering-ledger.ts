@@ -1,5 +1,6 @@
 import { appendFileSync } from "node:fs"
 import { KiroACPError, type ACPClient } from "./acp-client"
+import { normalizeUserText } from "./user-message"
 
 type DeliveryState = "steered" | "injected" | "carried" | "delivered"
 type UserMessage = { index: number; text: string; textOnly: boolean }
@@ -10,6 +11,10 @@ interface DeliveryEntry {
   state: DeliveryState
   client: ACPClient
   sessionId: string
+}
+
+function sameMessage(entry: DeliveryEntry, message: UserMessage): boolean {
+  return entry.index === message.index && normalizeUserText(entry.text) === normalizeUserText(message.text)
 }
 
 /** Track mid-run user input across model instances and session replays. */
@@ -38,6 +43,10 @@ export class SteeringLedger {
     return this.conversations.get(key) ?? []
   }
 
+  matching(key: string, messages: UserMessage[]): readonly DeliveryEntry[] {
+    return this.entries(key).filter(entry => messages.some(message => sameMessage(entry, message)))
+  }
+
   record(key: string, message: UserMessage, client: ACPClient, sessionId: string, state: DeliveryState): DeliveryEntry {
     let entries = this.conversations.get(key)
     if (!entries) {
@@ -45,7 +54,7 @@ export class SteeringLedger {
       this.conversations.set(key, entries)
       if (this.conversations.size > 128) this.conversations.delete(this.conversations.keys().next().value!)
     }
-    const existing = entries.find(entry => entry.index === message.index && entry.text === message.text)
+    const existing = entries.find(entry => sameMessage(entry, message))
     if (existing) return existing
     const entry = { index: message.index, text: message.text, state, client, sessionId }
     entries.push(entry)
@@ -56,7 +65,7 @@ export class SteeringLedger {
   async steerMessages(key: string, messages: UserMessage[], client: ACPClient, sessionId: string, isOpen: () => boolean): Promise<void> {
     let carry = this.unsupported.has(client)
     for (const message of messages) {
-      const existing = this.entries(key).find(entry => entry.index === message.index && entry.text === message.text)
+      const existing = this.matching(key, [message])[0]
       if (existing) { if (existing.state === "carried") carry = true; continue }
       carry ||= !message.textOnly || !isOpen()
       const entry = this.record(key, message, client, sessionId, carry ? "carried" : "steered")

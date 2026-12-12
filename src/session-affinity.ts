@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { normalizeUserText } from "./user-message"
 
 // ---------------------------------------------------------------------------
 // Session-affinity intercept
@@ -54,7 +55,7 @@ export function hashPromptMessages(prompt: LanguageModelV3Prompt): string[] {
       const content = Array.isArray(m.content)
         ? (m.content as unknown[]).map((part) => {
             const p = part as HashablePart
-            if (p.type === "text") return { t: "text", v: p.text }
+            if (p.type === "text") return { t: "text", v: m.role === "user" && p.text !== undefined ? normalizeUserText(p.text) : p.text }
             if (p.type === "file") return { t: "file", m: p.mediaType, f: p.filename }
             if (p.type === "image") return { t: "image" }
             if (p.type === "tool-call") return { t: "tc", id: p.toolCallId, n: p.toolName }

@@ -2374,8 +2374,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const steeringKey = affinityFromOptions(options) ? `affinity:${affinityFromOptions(options)}` : `session:${session.sessionId}`
     const currentMessages = midRunUserMessages(options.prompt, false)
-    const deliveries = (await this.steeringLedger.reconcile(steeringKey)).filter(entry =>
-      currentMessages.some(message => message.index === entry.index && message.text === entry.text))
+    await this.steeringLedger.reconcile(steeringKey)
+    const deliveries = this.steeringLedger.matching(steeringKey, currentMessages)
     const carried = deliveries.filter(entry => entry.state === "carried")
     const carriedIndexes = new Set(carried.map(entry => entry.index))
     const query = deliveries.length === 0 ? undefined : [

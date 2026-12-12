@@ -26,6 +26,17 @@ test("the provider gives every model the same steering ledger", () => {
   expect(second.steeringLedger).toBe(first.steeringLedger)
 })
 
+test("matches wrapped text only at the same index without substring matches", () => {
+  const ledger = new SteeringLedger()
+  const client = new ACPClient({ cwd: "." })
+  const message = { index: 3, text: "keep this request", textOnly: true }
+  ledger.record("conversation", message, client, "session", "carried")
+  expect(ledger.matching("conversation", [{ ...message, text: "<system-reminder>The user sent the following message:\nkeep this request</system-reminder>" }])).toHaveLength(1)
+  for (const other of [{ ...message, index: 4 }, { ...message, text: "keep" }, { ...message, text: "do not keep this request" }]) {
+    expect(ledger.matching("conversation", [other])).toEqual([])
+  }
+})
+
 test("tracks exact injection text even when no prompt callback is installed", () => {
   const client = new ACPClient({ cwd: "." })
   const ledger = new SteeringLedger()
