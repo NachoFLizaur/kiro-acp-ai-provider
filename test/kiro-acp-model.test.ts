@@ -115,6 +115,9 @@ function createMockClient(
     }),
     setModel: mock(() => Promise.resolve()),
     setMode: mock(() => Promise.resolve()),
+    steer: mock(async () => true),
+    clearSteers: mock(async () => {}),
+    onSteeringInjected: mock(() => {}),
     executeCommand: mock(() =>
       Promise.resolve({ success: true, message: "ok" }),
     ),
@@ -591,7 +594,7 @@ describe("trailing user messages (#7)", () => {
     "The images follow. Continue the task you were working on from where you left off. Do not start it over.",
   ].join("\n")
 
-  test("image follow-up restates the pending results and does not repeat the user's request", async () => {
+  test("image follow-up restates pending results and includes new user messages", async () => {
     const f = pendingFixture()
     const prompt = requestingGroup()
     await f.send(prompt)
@@ -599,8 +602,11 @@ describe("trailing user messages (#7)", () => {
     expect(f.calls[1].prompt).toEqual([
       { type: "text", text: followUpText(["screenshot", "(no text output)"]) },
       { type: "image", data: "image-result", mimeType: "image/png" },
+      { type: "text", text: "appended reminder" },
+      { type: "text", text: "appended request" },
     ])
-    expect(JSON.stringify(f.calls[1].prompt)).not.toContain("request")
+    expect(JSON.stringify(f.calls[1].prompt)).not.toContain("request part two")
+    expect(f.client.steer).not.toHaveBeenCalled()
   })
 
   test("image follow-up sends the text of an image-only result instead of its JSON", async () => {
@@ -632,7 +638,6 @@ describe("trailing user messages (#7)", () => {
       await f.send(prompt)
       const resumePrompt = [...prompt, call("call1"), result("call1")]
       if (appended) resumePrompt.push(user("appended reminder"), user("appended request"))
-      // TODO: appended user messages are not delivered during pending tool-result resumption.
       const resume = await f.model.doStream(f.options(resumePrompt))
       const collected = collectStream(resume.stream)
       expect(resume.request?.body).toBe("[tool result resumption]")
@@ -640,6 +645,8 @@ describe("trailing user messages (#7)", () => {
       expect(f.client.createSessionWithToolsPath).toHaveBeenCalledTimes(1)
       expect(f.client.setPromptCallback).toHaveBeenCalledTimes(1)
       expect(f.results).toEqual([{ callId: "call1", result: "text-result", isError: false }])
+      expect((f.client.steer as ReturnType<typeof mock>).mock.calls).toEqual(appended
+        ? [["sess-1", "appended reminder"], ["sess-1", "appended request"]] : [])
       expect(JSON.stringify(f.results)).not.toContain("older user turn")
       expect(resume.request?.body).not.toContain("older user turn")
       f.settle()

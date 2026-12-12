@@ -52,6 +52,18 @@ export interface SessionUpdate {
   [key: string]: unknown
 }
 
+/** Return the exact user text confirmed by a steering injection update. */
+export function steeringInjectedContent(update: SessionUpdate): string | undefined {
+  if (update.sessionUpdate === "AgentExecutionSteeringInjected") {
+    return typeof update.content === "string" ? update.content : undefined
+  }
+  const meta = update._meta as { kiro?: { kind?: unknown; content?: unknown } } | undefined
+  if (update.sessionUpdate === "session_info_update" && meta?.kiro?.kind === "steering_injected") {
+    return typeof meta.kiro.content === "string" ? meta.kiro.content : undefined
+  }
+  return undefined
+}
+
 export interface PermissionOption {
   optionId?: string
   /** Fallback identifier when optionId is absent. */
@@ -347,6 +359,7 @@ export class ACPClient {
   private availableTools: AvailableTool[] = []
   private readonly sessionTools = new Map<string, AvailableTool[]>()
   private toolsReadyListeners = new Set<(tools: AvailableTool[], sessionId?: string) => void>()
+  private steeringListeners = new Set<(sessionId: string, text: string) => void>()
 
   /**
    * Per-instance unique ID for tools file isolation. Without this, concurrent
@@ -785,6 +798,20 @@ export class ACPClient {
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
     await this.sendRequest("session/set_mode", { sessionId, modeId })
+  }
+
+  async steer(sessionId: string, text: string): Promise<boolean> {
+    const result = await this.sendRequest("_session/steer", { sessionId, message: text }, 10_000)
+    return typeof result === "object" && result !== null && (result as { queued?: unknown }).queued === true
+  }
+
+  async clearSteers(sessionId: string): Promise<void> {
+    await this.sendRequest("_session/steer/clear", { sessionId }, 10_000)
+  }
+
+  onSteeringInjected(listener: (sessionId: string, text: string) => void): () => void {
+    this.steeringListeners.add(listener)
+    return () => { this.steeringListeners.delete(listener) }
   }
 
   // -------------------------------------------------------------------------
@@ -1480,6 +1507,11 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
+
+    const injected = steeringInjectedContent(update)
+    if (sessionId && injected !== undefined) {
+      for (const listener of this.steeringListeners) listener(sessionId, injected)
+    }
 
     /**
      * Kiro's summarization completion (`_meta.kiro.kind`) is read from the update,

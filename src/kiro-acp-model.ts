@@ -25,6 +25,7 @@ import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
+import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -515,6 +516,23 @@ function isToolMediaMessage(prompt: LanguageModelV3Prompt, index: number): boole
     && files.length > 0 && files.every((part) => part.type === "file")
 }
 
+function userMessages(prompt: LanguageModelV3Prompt, startIndex = 0) {
+  return prompt.flatMap((message, index) => {
+    if (index < startIndex || message.role !== "user" || isToolMediaMessage(prompt, index)) return []
+    const parts: ContentBlock[] = message.content.map(part => part.type === "text"
+      ? { type: "text", text: part.text }
+      : isImageMediaType(part.mediaType)
+        ? { type: "image", data: toBase64Data(part.data), mimeType: normalizeMediaType(part.mediaType) }
+        : { type: "text", text: `[File: ${part.mediaType}]` })
+    return [{ index, text: parts.filter(part => part.type === "text").map(part => part.text ?? "").join("\n"),
+      textOnly: message.content.every(part => part.type === "text"), parts }]
+  })
+}
+
+function midRunUserMessages(prompt: LanguageModelV3Prompt) {
+  return userMessages(prompt, prompt.findLastIndex(message => message.role === "tool") + 1)
+}
+
 function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
   let indexes: number[] = []
   let lastUserIndex: number | undefined
@@ -535,14 +553,14 @@ function hasReplayableHistory(prompt: LanguageModelV3Prompt): boolean {
 }
 
 // kiro-cli keeps assistant/tool history; only fresh user messages belong in the query.
-function extractPrompt(prompt: LanguageModelV3Prompt): {
+function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(prompt), carried = new Set<number>()): {
   systemPrompt: string | undefined
   userParts: ContentBlock[]
   userText: string
 } {
   const systemParts: string[] = []
   const userGroups: ContentBlock[][] = []
-  const queryIndexes = new Set(userQueryIndexes(prompt))
+  const queryIndexes = new Set(query)
 
   for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
@@ -564,6 +582,8 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
             data: toBase64Data(part.data),
             mimeType: normalizeMediaType(part.mediaType),
           })
+        } else if (part.type === "file" && carried.has(index)) {
+          parts.push({ type: "text", text: `[File: ${part.mediaType}]` })
         }
       }
       userGroups.push(parts)
@@ -583,13 +603,14 @@ function extractPrompt(prompt: LanguageModelV3Prompt): {
 }
 
 // Created and reset sessions need ordered history before the current query.
-function formatConversationReplay(prompt: LanguageModelV3Prompt): string {
+function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[]): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
-  const queryIndexes = userQueryIndexes(prompt)
+  const queryIndexes = query ?? userQueryIndexes(prompt)
   // Keep a mid-turn task before its replies instead of resending it as a new query.
-  const midTurn = queryIndexes.length > 0 && prompt
-    .slice(queryIndexes[0] + 1)
+  const promptQueryIndexes = userQueryIndexes(prompt)
+  const midTurn = promptQueryIndexes.length > 0 && prompt
+    .slice(promptQueryIndexes[0] + 1)
     .some((m) => m.role === "assistant" || m.role === "tool")
   const queryOnly = new Set(midTurn ? [] : queryIndexes)
   const queryMessages: string[] = []
@@ -801,6 +822,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private readonly client: ACPClient
   private readonly config: KiroACPModelConfig
+  private readonly steeringLedger: SteeringLedger
   private initPromise: Promise<void> | null = null
   private totalCredits = 0
   private currentAffinityId: string | undefined
@@ -838,6 +860,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.modelId = modelId
     this.client = config.client
     this.config = config
+    this.steeringLedger = steeringLedgerFor(this.client)
   }
 
   // -------------------------------------------------------------------------
@@ -1390,6 +1413,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private interceptOptions(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
     if (!this.config.affinityPrompts) return options
     const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts, this.config.affinityStore)
+    const affinityId = affinityFromOptions(intercepted)
+    if (affinityId && intercepted.headers?.["x-session-reset"] === "true") {
+      this.steeringLedger.reset(`affinity:${affinityId}`)
+    }
     debugLogIntercept(this.modelId, options, intercepted)
     return intercepted
   }
@@ -2339,11 +2366,24 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options = { ...options, headers: { ...options.headers, "x-session-affinity": undefined } }
     }
 
-    const { session, created } = await this.acquireSession(options.tools, affinityFromOptions(options))
+    const sessionAffinity = affinityFromOptions(options)
+    const { session, created } = await this.acquireSession(options.tools, sessionAffinity)
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
 
-    const { systemPrompt, userParts, userText } = extractPrompt(options.prompt)
+    const steeringKey = sessionAffinity ? `affinity:${sessionAffinity}` : `session:${session.sessionId}`
+    let deliveries = this.steeringLedger.entries(steeringKey)
+    if (deliveries.length > 0) {
+      await this.steeringLedger.reconcile(steeringKey)
+      deliveries = this.steeringLedger.matching(steeringKey, userMessages(options.prompt))
+    }
+    const carried = deliveries.filter(entry => entry.state === "carried")
+    const carriedIndexes = new Set(carried.map(entry => entry.index))
+    const query = deliveries.length === 0 ? undefined : [
+      ...carried.map(entry => entry.index).sort((a, b) => a - b),
+      ...userQueryIndexes(options.prompt).filter(index => !deliveries.some(entry => entry.index === index)),
+    ]
+    const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes)
     let deliversInstructions = false
     let promptBlocks: ContentBlock[]
 
@@ -2351,7 +2391,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const hasHistory = (reset || created) && hasReplayableHistory(options.prompt)
 
     if (hasHistory) {
-      const compositeText = formatConversationReplay(options.prompt)
+      const compositeText = formatConversationReplay(options.prompt, query)
       // Replay placeholders do not carry the current query's image bytes.
       const imageBlocks = userParts.filter((p) => p.type === "image")
       promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]
@@ -2423,6 +2463,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       signal: promptAbort.signal,
     })
 
+    if (carried.length) {
+      void promptPromise.then(result => {
+        if (!promptAbort.signal.aborted && result.stopReason !== "cancelled") this.steeringLedger.delivered(carried)
+      }, () => {})
+    }
+
     if (deliveryToken) {
       void promptPromise.then(
         (result) => {
@@ -2469,6 +2515,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // Check if any tool results contain images
     const hasImages = toolResults.some(r => r.content?.some(b => b.type === "image"))
+    const midRun = midRunUserMessages(options.prompt)
+    const steeringKey = turn.affinityId ? `affinity:${turn.affinityId}` : `session:${sessionId}`
 
     if (turn.settled || !hasImages) {
       // Original path: send tool results with content as-is
@@ -2499,6 +2547,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         this.client.setPromptCallback(sessionId, onUpdate)
       }
       replayCarry()
+
+      // Observe prompt settlement before steering; a settled or aborted turn cannot accept user text.
+      let promptOpen = !turn.promptAbort.signal.aborted
+      void turn.promptPromise.then(() => { promptOpen = false }, () => { promptOpen = false })
+      await Promise.resolve()
+      await this.steeringLedger.steerMessages(steeringKey, midRun, this.client, sessionId,
+        () => promptOpen && !turn.promptAbort.signal.aborted
+          && ![...turn.pendingToolCalls.keys()].some(id => this.client.getIPCServer()?.hasRetiredCall(id)))
 
       if (!turn.settled) {
         for (const result of toolResults) {
@@ -2590,6 +2646,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const followUpBlocks: ContentBlock[] = [
       { type: "text", text: imageFollowUpText(toolResults) },
       ...imageBlocks,
+      ...midRun.flatMap(message => message.parts),
     ]
 
     followUpPromise = this.client.prompt({
@@ -2598,6 +2655,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       onUpdate,
       signal: promptAbort.signal,
     })
+
+    const followedUp = midRun.map(message => this.steeringLedger.record(steeringKey, message, this.client, sessionId, "carried"))
+    void followUpPromise.then(result => {
+      if (!promptAbort.signal.aborted && result.stopReason !== "cancelled") this.steeringLedger.delivered(followedUp)
+    }, () => {})
 
     attachPromise(followUpPromise)
 

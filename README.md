@@ -97,6 +97,10 @@ When the provider receives an `x-parent-session-id` header (indicating a subagen
 
 The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. Since ACP doesn't support native fork/truncate, both created and reset sessions replay earlier assistant/tool conversation history as `<context>` in message order, including earlier user messages (images and files as placeholders). The trailing user-message group after the last assistant/tool turn stays the query, with current-query images sent natively and multiple query messages separated by `---`. When joining mid-turn with no trailing user group, the last user message stays in its original place before the replies it produced, and the fresh session is asked to continue rather than start the task over. User-only prompts send all user messages without replay, with images sent natively. Successfully loaded sessions remain incremental unless explicitly reset. This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
 
+### Mid-run messages
+
+Text-only messages sent while tools run go into the same turn, including in subagents. Confirmed messages are not sent again. If steering is unavailable or a message is not used before the turn ends, it goes with the next prompt. Messages with images or files also wait for the next prompt, unless a tool-image follow-up is already needed. Images are attached; other files use a file-type placeholder.
+
 ### MCP Timeout
 
 `mcpTimeout` is the longest a single tool call may run, in minutes (default: 45). The provider waits that long for the host's result and keeps Kiro waiting too. A call that runs longer ends with a tool error naming the limit, and its later result is ignored.
