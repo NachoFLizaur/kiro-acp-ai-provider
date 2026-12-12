@@ -87,6 +87,10 @@ inconclusive answer stops the run. Log in normally outside the runner; it never
 attempts login or refresh recovery. A normal CLI refresh, if needed, updates the
 original store rather than a disposable copy.
 
+Because HOME is unchanged, Kiro also loads your global settings, agents and
+steering. They can affect prompts and results; scratch SDK directories are not a
+sandbox for CLI configuration.
+
 The SDK gets a scratch project, XDG data/config/cache/state directories and
 TMPDIR. Its session mappings stay under the scratch XDG_DATA_HOME, even though
 HOME is unchanged. The PATH wrapper restores the original XDG paths for CLI

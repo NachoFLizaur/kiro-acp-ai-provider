@@ -13,6 +13,12 @@ test("the runner has no credential-copy path or HOME override", () => {
   expect(source).not.toMatch(/HOME:\s*home|USERPROFILE:\s*home/)
 })
 
+test("live guidance warns that the real HOME loads global Kiro configuration", () => {
+  const readme = readFileSync(new URL("../scripts/live/README.md", import.meta.url), "utf8").replace(/\s+/g, " ")
+  expect(readme).toContain("Because HOME is unchanged, Kiro also loads your global settings, agents and steering.")
+  expect(readme).toContain("They can affect prompts and results; scratch SDK directories are not a sandbox for CLI configuration.")
+})
+
 
 test("SDK storage is isolated without changing the real login environment", () => {
   const root = mkdtempSync(join(tmpdir(), "runner-env-"))
