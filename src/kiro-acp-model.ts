@@ -85,6 +85,11 @@ function affinityFromOptions(options: LanguageModelV3CallOptions): string | unde
   return typeof value === "string" ? value : undefined
 }
 
+function hostSessionFromOptions(options: LanguageModelV3CallOptions): string | undefined {
+  const value = options.headers?.["x-opencode-session-id"]
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
 /**
  * Normalize an AI SDK mediaType to a concrete MIME type.
  *
@@ -128,6 +133,8 @@ interface PendingTurnState {
   carry: TurnCarry
   settled?: { stopReason: string; metadata?: SessionMetadata }
   affinityId?: string
+  hostSessionId?: string
+  conversationAffinity?: string
   /** Stall accounting carried across tool-call segments of the same turn. */
   stalledMs: number
   stallHint: string | undefined
@@ -1491,7 +1498,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const toolResults = this.extractToolResults(options.prompt)
 
     if (toolResults.length > 0) {
-      const pendingEntry = this.findPendingTurnForResults(toolResults)
+      const pendingEntry = this.findPendingTurnForResults(toolResults, options)
       if (pendingEntry) {
         return this.resumeWithToolResults(pendingEntry.sessionId, options)
       }
@@ -1702,8 +1709,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   /** Find the pending turn whose tool call IDs match the given tool results. */
   private findPendingTurnForResults(
     toolResults: Array<{ toolCallId: string }>,
+    options: LanguageModelV3CallOptions,
   ): { sessionId: string; state: PendingTurnState } | null {
+    const host = hostSessionFromOptions(options)
+    const affinity = affinityFromOptions(options)
     for (const [sessionId, state] of this.pendingTurns) {
+      if (host !== undefined || state.hostSessionId !== undefined) {
+        if (host !== state.hostSessionId) continue
+      } else if (affinity !== (state.conversationAffinity ?? state.affinityId)) continue
       const pendingCallIds = new Set(state.pendingToolCalls.keys())
       const hasMatch = toolResults.some(r => pendingCallIds.has(r.toolCallId))
       if (hasMatch) return { sessionId, state }
@@ -2553,6 +2566,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           promptAbort,
           carry: state.carry,
           affinityId: affinityFromOptions(options),
+          hostSessionId: hostSessionFromOptions(options),
+          conversationAffinity: affinityId,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
@@ -2746,6 +2761,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           promptAbort,
           carry: state.carry,
           affinityId: turn.affinityId,
+          hostSessionId: turn.hostSessionId,
+          conversationAffinity: turn.conversationAffinity,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
