@@ -112,7 +112,7 @@ On v3:
 - Unusable saved sessions, held sessions and explicit restore mismatches can start a new session with conversation replay. Mode-confirmation and connection failures propagate unchanged. A foreign mode is never used for a prompt.
 - A second prompt on a busy session is rejected locally, without cancelling the running turn. Steering and cancellation keep their existing requests.
 - `trustAllTools` is ignored. Every bridge call goes through the permission check. Approval requires an offered `accept` or `allow_once` ID with a compatible one-time kind; rejection uses `reject` or `reject_once`. Unknown IDs are cancelled, even if labelled one-time. Persistent approvals are not selected.
-- Compaction uses the session compaction method. Reset and `clear` open a new session and close the old one. `executeCommand(sessionId, "clear")` returns the replacement ID in `result.data.sessionId`; use it for later commands.
+- Compaction uses the session compaction method. Reset and `clear` open a new session and close the old one. `executeCommand(sessionId, "clear")` returns the replacement ID in `result.data.sessionId`; the SDK rebinds the conversation and drops its replay prefix. Use the new ID for later direct commands.
 
 ## Session Management
 
@@ -199,7 +199,7 @@ kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's op
 
 ## Utilities
 
-On v3, `await kiro.getClient().executeCommand(sessionId, "clear")` opens a replacement session, closes the old session/bridge and returns its new ID in `result.data.sessionId`. Callers must use that ID for later commands. v2 keeps its native clear behavior and session ID.
+On v3, `await kiro.getClient().executeCommand(sessionId, "clear")` opens a replacement session, closes the old session/bridge and returns its new ID in `result.data.sessionId`. The SDK rebinds the conversation, configured session override and tools file to the replacement, without replaying cleared history on the next prompt. Callers must use the new ID for later direct commands. v2 keeps its native clear behavior and session ID.
 
 Standalone functions that don't require a running provider:
 

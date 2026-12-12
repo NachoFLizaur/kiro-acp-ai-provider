@@ -853,6 +853,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * so concurrent sessions don't overwrite each other's tool definitions.
    */
   private sessionToolsFiles = new Map<string, { filePath: string; toolNames: string; generation?: string }>()
+  private readonly sessionAffinities = new Map<string, Set<string>>()
 
   /**
    * Per-session state for prompts paused waiting for tool results.
@@ -887,6 +888,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.client = config.client
     this.config = config
     this.steeringLedger = steeringLedgerFor(this.client)
+    if (engineFor(this.client).scopedTools) {
+      const owner = new WeakRef(this)
+      const unsubscribe = this.client.onSessionReplaced((previous, replacement) => {
+        const model = owner.deref()
+        if (model) model.rebindSession(previous, replacement)
+        else unsubscribe()
+      })
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -949,10 +958,38 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     })
   }
 
+  private rememberSession(session: ACPSession, created: boolean, affinityId?: string): { session: ACPSession; created: boolean } {
+    if (engineFor(this.client).scopedTools && affinityId) {
+      const affinities = this.sessionAffinities.get(session.sessionId) ?? new Set<string>()
+      affinities.add(affinityId)
+      this.sessionAffinities.set(session.sessionId, affinities)
+    }
+    return { session, created }
+  }
+
+  private rebindSession(previous: string, replacement: string): void {
+    const tools = this.sessionToolsFiles.get(previous)
+    this.sessionToolsFiles.delete(previous)
+    const path = this.client.getSessionToolsFilePath(replacement)
+    if (tools && path) this.sessionToolsFiles.set(replacement, { ...tools, filePath: path })
+    const affinities = this.sessionAffinities.get(previous)
+    this.sessionAffinities.delete(previous)
+    if (affinities) this.sessionAffinities.set(replacement, affinities)
+    for (const affinity of affinities ?? []) {
+      this.supersedeConfiguredSession(previous, affinity)
+      const superseded = loadPersistedSession(this.client.getCwd(), affinity)?.supersededSessionId ?? previous
+      persistSession(this.client.getCwd(), replacement, affinity, true, superseded)
+      this.config.affinityPrompts?.set(affinity, [])
+      this.config.affinityStore?.save(affinity, [])
+      this.steeringLedger.reset(`affinity:${affinity}`)
+    }
+  }
+
   private configuredSession(affinityId?: string): string | undefined {
     const id = this.config.sessionId
     if (!id || !engineFor(this.client).scopedTools || !affinityId) return id
-    return supersededConfiguredSessions.get(this.client)?.has(JSON.stringify([affinityId, id])) ? undefined : id
+    return supersededConfiguredSessions.get(this.client)?.has(JSON.stringify([affinityId, id])) ||
+      loadPersistedSession(this.client.getCwd(), affinityId)?.supersededSessionId === id ? undefined : id
   }
 
   private supersedeConfiguredSession(sessionId: string, affinityId?: string): void {
@@ -1044,7 +1081,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, generation })
           }
           if (!signal) persistSession(this.client.getCwd(), sessionId, affinityId)
-          return { session: loaded, created: false }
+          return this.rememberSession(loaded, false, affinityId)
         } catch (err) {
           if (err instanceof KiroModeError) throw err
           if (engineFor(this.client).scopedTools && !this.client.canRecoverSessionLoad(err, configuredId)) throw err
@@ -1067,7 +1104,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, generation })
             }
             if (!signal) persistSession(this.client.getCwd(), sessionId, affinityId)
-            return { session, created: false }
+            return this.rememberSession(session, false, affinityId)
           }
         } catch (err: unknown) {
           if (err instanceof KiroModeError) throw err
@@ -1099,7 +1136,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       persistSession(this.client.getCwd(), session.sessionId, affinityId)
     }
 
-    return { session, created: true }
+    return this.rememberSession(session, true, affinityId)
   }
 
   // Only the saved mapping's current session may refresh it; others just drop their tools file
@@ -1527,6 +1564,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options = { ...options, headers: { ...options.headers, "x-session-affinity": childAffinity } }
     }
     if (!this.config.affinityPrompts) return options
+    const requestedAffinity = affinityFromOptions(options)
+    const key = requestedAffinity && ((options.tools ?? []).length === 0 ? `${requestedAffinity}:ephemeral` : requestedAffinity)
+    const saved = key ? loadPersistedSession(this.client.getCwd(), key) : null
+    if (key && saved?.cleared === true) {
+      this.config.affinityPrompts.set(key, [])
+      persistSession(this.client.getCwd(), saved.kiroSessionId, key)
+    }
     const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts, this.config.affinityStore)
     const affinityId = affinityFromOptions(intercepted)
     if (affinityId && intercepted.headers?.["x-session-reset"] === "true") {

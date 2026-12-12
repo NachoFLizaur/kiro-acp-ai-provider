@@ -10,6 +10,8 @@ import { homedir } from "node:os"
 export interface PersistedSession {
   kiroSessionId: string
   lastUsed: number
+  cleared?: true
+  supersededSessionId?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -51,14 +53,18 @@ export function getSessionFilePath(cwd: string, affinityId?: string): string {
 // ---------------------------------------------------------------------------
 
 /** Persist a session ID to disk (best-effort, failures silently ignored). */
-export function persistSession(cwd: string, sessionId: string, affinityId?: string): void {
+export function persistSession(cwd: string, sessionId: string, affinityId?: string, cleared = false, supersededSessionId?: string): void {
   try {
     const filePath = getSessionFilePath(cwd, affinityId)
     const dir = join(filePath, "..")
     mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const previous = loadPersistedSession(cwd, affinityId)
+    const superseded = supersededSessionId ?? (previous?.kiroSessionId === sessionId ? previous.supersededSessionId : undefined)
     const data: PersistedSession = {
       kiroSessionId: sessionId,
       lastUsed: Date.now(),
+      ...(cleared ? { cleared: true } : {}),
+      ...(superseded ? { supersededSessionId: superseded } : {}),
     }
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })

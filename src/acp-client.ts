@@ -427,6 +427,7 @@ export class ACPClient {
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
+  private readonly sessionReplacementListeners = new Set<(previous: string, replacement: string) => void>()
 
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
@@ -1369,6 +1370,12 @@ export class ACPClient {
   // Commands
   // -------------------------------------------------------------------------
 
+  /** @internal */
+  onSessionReplaced(listener: (previous: string, replacement: string) => void): () => void {
+    this.sessionReplacementListeners.add(listener)
+    return () => { this.sessionReplacementListeners.delete(listener) }
+  }
+
   /** Run a native command; v3 clear closes the old session and returns a replacement data.sessionId. @since 3.4.0 */
   async executeCommand(
     sessionId: string,
@@ -1380,10 +1387,11 @@ export class ACPClient {
     if (history?.kind === "clear") {
       const previous = this.sessionBridgePaths.get(sessionId)
       const path = previous ? this.createSessionToolsFilePath(randomBytes(4).toString("hex")) : undefined
-      if (path) writeFileSync(path, readFileSync(previous!))
+      if (path) writeFileSync(path, readFileSync(previous!), { mode: 0o600 })
       const entries = path ? this.mcpEntriesForToolsFile(path) : this.sessionMcpEntries.get(sessionId) ?? []
       const session = await this.sendNewSession(entries)
       if (path) this.sessionBridgePaths.set(session.sessionId, path)
+      for (const listener of this.sessionReplacementListeners) listener(sessionId, session.sessionId)
       await this.closeSession(sessionId)
       return { success: true, message: "", data: { sessionId: session.sessionId } }
     }
