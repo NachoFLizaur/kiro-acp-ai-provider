@@ -998,6 +998,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
   }
 
+  private persistSessionBinding(sessionId: string, affinityId: string): void {
+    const configured = this.config.sessionId
+    const superseded = engineFor(this.client).scopedTools && configured && configured !== sessionId ? configured : undefined
+    if (superseded) this.supersedeConfiguredSession(superseded, affinityId)
+    persistSession(this.client.getCwd(), sessionId, affinityId, false, superseded)
+  }
+
   private configuredSession(affinityId?: string): string | undefined {
     const id = this.config.sessionId
     if (!id || !engineFor(this.client).scopedTools || !affinityId) return id
@@ -1096,7 +1103,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (toolsFilePath) {
             this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, generation })
           }
-          if (!signal) persistSession(this.client.getCwd(), sessionId, affinityId)
+          if (!signal) this.persistSessionBinding(sessionId, affinityId)
           return this.rememberSession(loaded, false, affinityId)
         } catch (err) {
           if (err instanceof KiroModeError) throw err
@@ -1119,7 +1126,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             if (toolsFilePath) {
               this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, generation })
             }
-            if (!signal) persistSession(this.client.getCwd(), sessionId, affinityId)
+            if (!signal) this.persistSessionBinding(sessionId, affinityId)
             return this.rememberSession(session, false, affinityId)
           }
         } catch (err: unknown) {
@@ -1149,7 +1156,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (affinityId && !signal) {
-      persistSession(this.client.getCwd(), session.sessionId, affinityId)
+      this.persistSessionBinding(session.sessionId, affinityId)
     }
 
     return this.rememberSession(session, true, affinityId)
@@ -2941,7 +2948,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const deliveryToken = !cancelled() && deliversInstructions
       ? this.client.openInstructionDelivery(sessionId, systemPrompt!)
       : undefined
-    if (recoveryAbort && !cancelled() && affinityId) persistSession(this.client.getCwd(), sessionId, affinityId)
+    if (recoveryAbort && !cancelled() && affinityId) this.persistSessionBinding(sessionId, affinityId)
     const promptPromise = engineFor(this.client).scopedTools && (cancelled() || promptAbort.signal.aborted)
       ? Promise.reject(new Error("Request was cancelled by user")) : this.client.prompt({
       sessionId,
