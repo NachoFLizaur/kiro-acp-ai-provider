@@ -119,7 +119,7 @@ const MAX_SETTLED_TURNS = 64
 const MAX_RETIRED_CALL_IDS = 1_000
 const MAX_SUPERSEDED_CONFIGURED_SESSIONS = 64
 const supersededConfiguredSessions = new WeakMap<ACPClient, Set<string>>()
-const promptSetupLocks = new WeakMap<ACPClient, Promise<void>>()
+const promptSetupLocks = new WeakMap<ACPClient, Map<string, Promise<void>>>()
 
 interface ToolDeliveryContext {
   assertCurrent(callId: string): void
@@ -2783,16 +2783,35 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     superseded?: string,
   ): Promise<LanguageModelV3StreamResult> {
     if (!engineFor(this.client).scopedTools) return this.startFreshPromptUnlocked(options, reset, recoveryAbort, superseded)
-    const previous = promptSetupLocks.get(this.client)
+    const affinity = affinityFromOptions(options), host = hostSessionFromOptions(options)
+    const key = affinity ? `affinity:${affinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
+    if (!key) return this.startFreshPromptUnlocked(options, reset, recoveryAbort, superseded)
+    const signals = [options.abortSignal, recoveryAbort?.signal].filter((signal): signal is AbortSignal => signal !== undefined)
+    for (const signal of signals) signal.throwIfAborted()
+    const locks = promptSetupLocks.get(this.client) ?? new Map<string, Promise<void>>()
+    promptSetupLocks.set(this.client, locks)
+    const previous = locks.get(key) ?? Promise.resolve()
     let release!: () => void
-    const lock = new Promise<void>(resolve => { release = resolve })
-    promptSetupLocks.set(this.client, lock)
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const lock = previous.then(() => gate)
+    locks.set(key, lock)
+    let onAbort: (() => void) | undefined
+    const aborted = signals.length ? new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signals.find(signal => signal.aborted)!.reason)
+      for (const signal of signals) signal.addEventListener("abort", onAbort, { once: true })
+    }) : undefined
     try {
-      await previous
+      await (aborted ? Promise.race([previous, aborted]) : previous)
+      for (const signal of signals) signal.throwIfAborted()
       return await this.startFreshPromptUnlocked(options, reset, recoveryAbort, superseded)
     } finally {
+      if (onAbort) for (const signal of signals) signal.removeEventListener("abort", onAbort)
       release()
-      if (promptSetupLocks.get(this.client) === lock) promptSetupLocks.delete(this.client)
+      // A cancelled waiter remains chained to its predecessor, so later setups cannot overtake it.
+      void lock.then(() => {
+        if (locks.get(key) === lock) locks.delete(key)
+        if (locks.size === 0 && promptSetupLocks.get(this.client) === locks) promptSetupLocks.delete(this.client)
+      })
     }
   }
 
