@@ -1595,18 +1595,11 @@ export class ACPClient {
   }
 
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
-    const previousLock = this.sessionCreationLock
-    let releaseLock: () => void
-    this.sessionCreationLock = new Promise<void>((resolve) => {
-      releaseLock = resolve
-    })
-
-    try {
-      await previousLock
-      return await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
-    } finally {
-      releaseLock!()
-    }
+    const create = () => this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
+    if (this.engine.scopedTools) return create()
+    const pending = this.sessionCreationLock.then(create)
+    this.sessionCreationLock = pending.then(() => {}, () => {})
+    return pending
   }
 
   /**
