@@ -13,8 +13,11 @@ import { observeSubClients } from "./subclient-lifecycle"
 
 export interface KiroACPProviderSettings {
   cwd?: string
+  /** ACP engine, defaulting to v2. @since 3.4.0 */
+  engine?: "v2" | "v3"
   model?: string
   agent?: string
+  /** Ignored on v3; bridge calls still require one-time permission. @since 3.4.0 */
   trustAllTools?: boolean
   agentPrompt?: string
   onPermission?: (request: PermissionRequest) => PermissionDecision
@@ -91,6 +94,7 @@ export interface KiroACPProvider {
 export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPProvider {
   const clientOptions: ACPClientOptions = {
     cwd: settings.cwd ?? process.cwd(),
+    engine: settings.engine,
     agent: settings.agent,
     trustAllTools: settings.trustAllTools,
     agentPrompt: settings.agentPrompt,

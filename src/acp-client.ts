@@ -8,7 +8,8 @@ import { dirname, join, isAbsolute } from "node:path"
 import { existsSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
-import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
+import { getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
+import { v2Engine, v3Engine, type KiroEngine } from "./kiro-engine"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
@@ -129,7 +130,10 @@ export interface SessionMetadata {
 
 export interface ACPClientOptions {
   cwd: string
+  /** ACP engine, defaulting to v2. @since 3.4.0 */
+  engine?: "v2" | "v3"
   agent?: string
+  /** Ignored on v3; bridge calls still require one-time permission. @since 3.4.0 */
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
@@ -345,6 +349,8 @@ export interface AcpStdioMcpServer {
 
 export class ACPClient {
   private readonly options: ACPClientOptions
+  private readonly engine: KiroEngine
+  private logDirectory?: string
   private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
   private processClosed: Promise<void> = Promise.resolve()
@@ -421,6 +427,7 @@ export class ACPClient {
   constructor(options: ACPClientOptions) {
     this.options = options
     observeEnvironment(this, () => this.options.env)
+    this.engine = options.engine === "v3" ? v3Engine : v2Engine
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
   }
 
@@ -438,7 +445,7 @@ export class ACPClient {
     try {
       return await this.startProcess(toolsFilePath, true)
     } catch (error) {
-      if (!(error instanceof KiroACPConnectionError) ||
+      if (this.engine.id !== "v2" || !(error instanceof KiroACPConnectionError) ||
         !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize")) throw error
       // Read rejection stderr only after close; a missing close refuses retry after one second.
       const closed = await new Promise<boolean>(resolve => {
@@ -481,11 +488,7 @@ export class ACPClient {
     // Windows resolves the .exe; elsewhere it is a no-op default.
     const isWin = process.platform === "win32"
 
-    const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
-    if (this.options.agent) {
-      args.push("--agent", this.uniqueAgentName)
-    }
-    if (this.options.trustAllTools) args.push("--trust-all-tools")
+    const args = this.engine.launchArgs(this.options, this.getAgentName(), pinEngine)
 
     // A crash/error restart calls start() without releaseResources(). Proof
     // must therefore change generation on every spawn, not just on stop().
@@ -570,9 +573,9 @@ export class ACPClient {
     )
 
     const initResult = result as InitializeResult
-    if (!initResult || typeof initResult !== "object" || !("agentInfo" in initResult)) {
-      throw new KiroACPError("Invalid response from initialize: missing agentInfo", -1)
-    }
+    const error = this.engine.checkInitialize(initResult)
+    if (error) throw new KiroACPError(error, -1)
+    this.logDirectory = this.engine.logDir(initResult)
     processFailed(this, false)
     return initResult
   }
@@ -699,10 +702,8 @@ export class ACPClient {
   }
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
-    const result = await this.sendRequest("session/new", {
-      cwd: this.options.cwd,
-      mcpServers,
-    })
+    const result = await this.sendRequest("session/new",
+      this.engine.newSessionParams(this.options.cwd, mcpServers, this.getAgentName()))
     const session = result as ACPSession
     if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
       throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
@@ -933,6 +934,12 @@ export class ACPClient {
   getCwd(): string {
     return this.options.cwd
   }
+
+  /** @internal */
+  getEngine(): "v2" | "v3" {
+    return this.engine.id
+  }
+
 
   getAgentName(): string | undefined {
     if (!this.options.agent) return undefined
@@ -1180,7 +1187,7 @@ export class ACPClient {
       }
     }
 
-    const config = generateToollessAgentConfig({
+    const config = this.engine.agentConfig({
       name: this.uniqueAgentName,
       prompt: this.options.agentPrompt,
     })
@@ -1478,7 +1485,7 @@ export class ACPClient {
       const decision = this.options.onPermission(request)
       this.sendResponse(id, decision)
     } else {
-      const desiredKind = this.options.agent ? "reject_once" : "allow_once"
+      const desiredKind = this.options.agent || this.engine.id === "v3" ? "reject_once" : "allow_once"
       this.sendResponse(id, ACPClient.selectPermissionDecision(request, desiredKind))
     }
   }
