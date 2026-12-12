@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { v3Engine } from "../src/kiro-engine"
 import { v3Harness } from "./v3-fixtures"
+import { readFileSync } from "node:fs"
 
 for (const contextWindow of [undefined, 200000]) test(`v3 does not invent a first-turn window: ${contextWindow}`, async () => {
   const h = v3Harness()
@@ -28,4 +29,13 @@ test("a full-capacity breakdown total wins over rounded category shares", () => 
     kind: "context_usage", usagePercentage: 5, breakdown: { total: { tokens: 200000, percent: 100 }, tools: { tokens: 9771, percent: 3.8 } },
   } } } })
   expect(mapped?.kind === "context" ? mapped.contextWindow : undefined).toBe(200000)
+})
+
+test("public context-window guidance stays concise and engine-specific", () => {
+  const source = readFileSync(new URL("../src/kiro-acp-provider.ts", import.meta.url), "utf8")
+  const property = source.indexOf("  contextWindow?: number")
+  const comment = source.slice(source.lastIndexOf("/**", property), property).trim()
+  expect(comment.split("\n").length).toBeLessThanOrEqual(3)
+  expect(comment).toContain("v3")
+  expect(comment).toContain("unknown")
 })

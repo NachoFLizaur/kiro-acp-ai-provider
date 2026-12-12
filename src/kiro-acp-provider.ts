@@ -24,12 +24,8 @@ export interface KiroACPProviderSettings {
   env?: Record<string, string>
   clientInfo?: { name: string; version: string; title?: string }
   sessionId?: string
-  /**
-   * Max context window in tokens, applied to every model from this provider.
-   * Used when no per-call `contextWindow` override and no matching
-   * `contextWindows[modelId]` entry is given. V2 defaults to 1M; v3 leaves
-   * input tokens unknown until a window is configured or reported.
-   */
+  /** Context window in tokens, after model overrides and contextWindows[modelId].
+   * V2 defaults to 1M; v3 input stays unknown without a configured or reported window. */
   contextWindow?: number
   /** Per-model context windows keyed by model id, e.g. relayed from a host's model catalog (models.dev). Used when no per-call `contextWindow` override is given. */
   contextWindows?: Record<string, number>
