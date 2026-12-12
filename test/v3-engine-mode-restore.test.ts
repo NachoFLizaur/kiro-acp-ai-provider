@@ -36,9 +36,10 @@ test.each(["reply", "current_mode_update", "config_option_update"])("v3 confirms
   expect(h.processes[0]!.messages.filter((m) => m.method === "session/cancel")).toHaveLength(0)
 })
 
-for (const failure of ["missing", "foreign"]) test(`v3 replaces a loaded ${failure} mode without repairing it`, async () => {
+for (const failure of ["missing", "foreign"]) test(`v3 replaces a loaded ${failure} mode after confirmation fails`, async () => {
   const h = harness()
   h.handle((m, p) => {
+    if (m.method === "session/set_mode") { p.reply(m.id, { currentModeId: "vibe" }); return true }
     if (m.method === "session/load") {
       p.reply(m.id, { modes: failure === "foreign" ? { currentModeId: "code-old" } : undefined, configOptions: v3ConfigOptions() })
       return true
@@ -58,21 +59,22 @@ for (const failure of ["missing", "foreign"]) test(`v3 replaces a loaded ${failu
   expect(prompts[0]!.params.sessionId).not.toBe("saved")
   expect(prompts[0]!.params.prompt[0].text).toContain("User: Remember zebra42")
   expect(requests.filter((m) => m.method === "session/new")).toHaveLength(1)
-  expect(requests.filter((m) => m.method === "session/set_mode")).toHaveLength(0)
+  expect(requests.filter((m) => m.method === "session/set_mode")).toHaveLength(1)
   expect(requests.filter((m) => m.method === "session/cancel")).toHaveLength(0)
 })
 
-test("v3 never tolerates its own missing agent during load", async () => {
+test("v3 abandons a missing loaded agent when one confirmation attempt fails", async () => {
   const h = harness()
   h.handle((m, p) => {
+    if (m.method === "session/set_mode") { p.reply(m.id, { currentModeId: "vibe" }); return true }
     if (m.method !== "session/load") return
     p.notify("_kiro/customAgent/not_found", { sessionId: "saved", requestedAgent: h.client.getAgentName(), fallbackAgent: "vibe" })
     p.reply(m.id, { modes: { currentModeId: "vibe" }, configOptions: v3ConfigOptions() })
     return true
   })
   await h.client.start()
-  await expect(h.client.loadSession("saved")).rejects.toBeInstanceOf(KiroModeError)
-  expect(h.processes[0]!.messages.some((m) => m.method === "session/set_mode")).toBe(false)
+  await expect(h.client.loadSession("saved")).rejects.toBeInstanceOf(Error)
+  expect(h.processes[0]!.messages.filter(m => m.method === "session/set_mode")).toHaveLength(1)
 })
 
 test("v3 sends at most one cancellation for repeated mode failures", async () => {
@@ -99,7 +101,7 @@ test("v3 refuses prompts after a mode change following the load reply", async ()
   })
   await h.client.start()
   const result = await h.client.loadSession("saved").catch((error) => error)
-  expect(result).toBeInstanceOf(KiroModeError)
+  expect(result).toBeInstanceOf(Error)
   expect(h.client.sessionUsable("saved", "prompt")).toBe(false)
   await expect(h.client.prompt({ sessionId: "saved", prompt: [], onUpdate() {} })).rejects.toBeInstanceOf(Error)
 })

@@ -375,7 +375,7 @@ export class ACPClient {
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
-  private readonly sessionSafety = new Map<string, { confirmation?: boolean; pending?: { modeId?: unknown }; error?: Error; closing?: boolean }>()
+  private readonly sessionSafety = new Map<string, { confirmation?: boolean; pending?: { modeId?: unknown; loading?: boolean }; error?: Error; closing?: boolean }>()
   private readonly sessions = new Map<string, ACPSession>()
   private readonly newSessionNotifications = new Map<string, JsonRpcNotification[] | null>()
   private readonly forgottenSessionIds = new Set<string>()
@@ -872,7 +872,7 @@ export class ACPClient {
       : (this.sessionMcpEntries.get(sessionId) ?? [])
     this.loadingSessions.add(sessionId)
     this.configUpdates.delete(sessionId)
-    const safety = this.engine.scopedTools ? { pending: {} } : undefined
+    const safety = this.engine.scopedTools ? { pending: { loading: true } } : undefined
     if (safety) {
       this.sessionSafety.set(sessionId, safety)
       this.sessionMcpEntries.set(sessionId, mcpServers)
@@ -889,6 +889,11 @@ export class ACPClient {
       if (!session.sessionId) session.sessionId = sessionId
       if (session.sessionId !== sessionId && this.engine.scopedTools) throw new KiroModeError()
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
+      if (safety && this.options.agent) {
+        const modeId = this.getAgentName()!
+        const modes = [session.configOptions?.find(option => option.id === "mode")?.currentValue, this.sessionSafety.get(sessionId)?.pending?.modeId]
+        if (session.modes?.currentModeId !== modeId || modes.some(mode => mode !== undefined && mode !== modeId)) await this.confirmSessionMode(session, modeId)
+      }
       this.cacheSession(session)
       this.validateSessionMode(session)
       return session
@@ -906,11 +911,13 @@ export class ACPClient {
     const state = this.sessionSafety.get(sessionId)
     if (!state || state.error || state.closing) throw state?.error ?? new KiroModeError()
     const pending = state.pending = state.pending ?? {}
+    const deadline = Date.now() + V3_CONFIG_WAIT_MS
     state.confirmation = undefined
     const assertPending = () => {
       if (this.sessionSafety.get(sessionId) !== state || state.pending !== pending || state.error || state.closing) throw state.error ?? new KiroModeError()
     }
     try {
+      pending.loading = false
       pending.modeId = undefined
       this.sessionToolTags.delete(sessionId)
       const result = await this.sendRequest("session/set_mode", { sessionId, modeId }, V3_CONFIG_WAIT_MS) as {
@@ -920,12 +927,15 @@ export class ACPClient {
       const reported = [result?.currentModeId, result?.modes?.currentModeId, result?.configOptions?.find(option => option.id === "mode")?.currentValue].filter(mode => mode !== undefined)
       if (reported.some(mode => mode !== modeId)) throw new KiroSessionRestoreError(sessionId)
       if (reported.includes(modeId)) pending.modeId = modeId
-      await this.waitForSession(sessionId, () => pending.modeId !== undefined)
+      await this.waitForSession(sessionId, () => pending.modeId !== undefined, Math.max(0, deadline - Date.now()))
       assertPending()
       if (pending.modeId !== modeId) throw new KiroACPError(`Timed out waiting for mode confirmation after ${V3_CONFIG_WAIT_MS}ms`, -1)
       session.modes = { ...session.modes, currentModeId: modeId, availableModes: session.modes?.availableModes ?? [] }
       const options = this.configUpdates.get(sessionId) ?? session.configOptions
-      if (options) session.configOptions = options.map(option => option.id === "mode" ? { ...option, currentValue: modeId } : option)
+      if (options) {
+        session.configOptions = options.map(option => option.id === "mode" ? { ...option, currentValue: modeId } : option)
+        this.configUpdates.set(sessionId, session.configOptions)
+      }
       state.pending = undefined
       this.validateSessionTools(sessionId)
       if (state.error) throw state.error
@@ -981,7 +991,7 @@ export class ACPClient {
   private recordSessionMode(sessionId: string, modeId: unknown): boolean {
     const state = this.sessionSafety.get(sessionId)
     if (!state || state.error || state.closing) return false
-    if (this.options.agent && modeId !== this.getAgentName()) {
+    if (this.options.agent && modeId !== this.getAgentName() && !state.pending?.loading) {
       this.failSessionMode(sessionId)
       return false
     }
@@ -2263,7 +2273,7 @@ export class ACPClient {
       }
       if (mapped.kind === "modeNotFound") {
         if (!this.options.agent) return
-        this.failSessionMode(sessionId)
+        this.recordSessionMode(sessionId, "")
         return
       }
       if (mapped.kind === "config") {

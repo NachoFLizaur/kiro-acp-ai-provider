@@ -52,6 +52,7 @@ test.each(["session/new", "session/load"])("not_found before %s registration is 
   const h = harness()
   let attempts = 0
   h.handle((m, p) => {
+    if (m.method === "session/set_mode") { p.reply(m.id, { currentModeId: "vibe" }); return true }
     if (m.method !== method) return
     const sessionId = method === "session/new" ? `session-${++attempts}` : "session"
     p.notify("_kiro/customAgent/not_found", { sessionId, requestedAgent: h.client.getAgentName(), fallbackAgent: "vibe" })
@@ -59,7 +60,7 @@ test.each(["session/new", "session/load"])("not_found before %s registration is 
     return true
   })
   await h.client.start()
-  await expect(method === "session/new" ? h.client.createSession() : h.client.loadSession("session")).rejects.toBeInstanceOf(KiroModeError)
+  await expect(method === "session/new" ? h.client.createSession() : h.client.loadSession("session")).rejects.toBeInstanceOf(method === "session/new" ? KiroModeError : Error)
 })
 
 for (const ongoing of [false, true]) test(`late not_found blocks prompting with ongoing turn ${ongoing}`, async () => {
