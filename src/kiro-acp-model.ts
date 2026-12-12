@@ -1151,7 +1151,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Rejections propagate and prevent the prompt; no instance cache bypasses this.
    */
   private async ensureModel(session: ACPSession): Promise<void> {
-    if (engineFor(this.client).scopedTools) await this.client.waitForModelOption(session.sessionId)
+    if (engineFor(this.client).scopedTools) await this.client.waitForModelOption(session.sessionId, this.modelId)
     if (session.models?.currentModelId === this.modelId) return
 
     await this.client.setModel(session.sessionId, this.modelId)

@@ -22,7 +22,7 @@ function withoutEffort(metadata = true) {
   return options
 }
 
-for (const metadata of [true, false]) test(`late v3 effort applies before prompting with initial metadata ${metadata}`, async () => {
+for (const metadata of [true, false]) test(`late v3 effort waits only when metadata advertises support: ${metadata}`, async () => {
   const h = harness()
   let timer: ReturnType<typeof setTimeout> | undefined
   cleanups.push(() => clearTimeout(timer))
@@ -47,9 +47,11 @@ for (const metadata of [true, false]) test(`late v3 effort applies before prompt
   const result = await model.doStream({ headers: { "x-session-affinity": "effort-cache" }, prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] })
   for await (const _part of result.stream) {}
   const requests = h.processes[0]!.messages
-  expect(requests.map((m) => m.method)).toEqual(["initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/prompt"])
-  expect(requests[3]!.params).toEqual({ sessionId: "session", configId: "effortLevel", value: "low" })
-  expect((await h.client.requestEffortOptions("session"))?.baselineEffort).toBe("low")
+  expect(requests.map((m) => m.method)).toEqual(["initialize", "session/new", "session/set_config_option", ...(metadata ? ["session/set_config_option"] : []), "session/prompt"])
+  if (metadata) {
+    expect(requests[3]!.params).toEqual({ sessionId: "session", configId: "effortLevel", value: "low" })
+    expect((await h.client.requestEffortOptions("session"))?.baselineEffort).toBe("low")
+  }
 })
 
 test("v3 effort discovery times out without setting effort and logs the no-op", async () => {

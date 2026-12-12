@@ -1226,7 +1226,7 @@ export class ACPClient {
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
     if (this.engine.config) {
-      await this.waitForModelOption(sessionId)
+      await this.waitForModelOption(sessionId, modelId)
       await this.setConfigOption(sessionId, "model", modelId)
       return
     }
@@ -1234,7 +1234,7 @@ export class ACPClient {
   }
 
   /** @internal */
-  async waitForModelOption(sessionId: string): Promise<void> {
+  async waitForModelOption(sessionId: string, requestedModel?: string): Promise<void> {
     if (!this.engine.config) return
     const catalogReady = (): boolean => {
       const options = this.sessions.get(sessionId)?.configOptions
@@ -1252,7 +1252,9 @@ export class ACPClient {
     await this.waitForSession(sessionId, () => catalogReady() || !this.sessions.has(sessionId))
     this.assertSessionMode(sessionId)
     if (!this.running) throw new KiroACPConnectionError("Client is not running")
-    if (!catalogReady()) throw new KiroACPError(`Model options did not become available within ${V3_CONFIG_WAIT_MS}ms`, -1)
+    const model = this.sessions.get(sessionId)?.configOptions?.find(option => option.id === "model")
+    const soleRequested = requestedModel !== undefined && model?.options?.length === 1 && model.options[0]?.value === requestedModel
+    if (!catalogReady() && !soleRequested) throw new KiroACPError(`Model options did not become available within ${V3_CONFIG_WAIT_MS}ms`, -1)
   }
 
   async setEffort(sessionId: string, level: KiroEffort): Promise<CommandResult> {
@@ -1264,7 +1266,7 @@ export class ACPClient {
       const effort = session?.configOptions?.find((option) => option.id === "effortLevel")
       if (effort) {
         if (effort.currentValue !== level) await this.setConfigOption(sessionId, "effortLevel", level)
-      } else if (session && this.engine.config.supportsEffort(session) !== false) {
+      } else if (session && this.engine.config.supportsEffort(session) === true) {
         return { success: false, message: `Effort options did not become available within ${V3_CONFIG_WAIT_MS}ms` }
       }
       return { success: true, message: "" }
@@ -1273,12 +1275,11 @@ export class ACPClient {
   }
 
   private async waitForEffortOption(sessionId: string): Promise<void> {
-    // Cold catalogs can omit both effort metadata and the effort option.
     const ready = (): boolean => {
       const session = this.sessions.get(sessionId)
       return !session || this.modeErrors.has(sessionId) ||
         session.configOptions?.some((option) => option.id === "effortLevel") === true ||
-        this.engine.config!.supportsEffort(session) === false
+        this.engine.config!.supportsEffort(session) !== true
     }
     await this.waitForSession(sessionId, ready)
   }
