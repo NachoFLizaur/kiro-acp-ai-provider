@@ -1,4 +1,8 @@
-import { createKiroAcp, type CancelTurnOptions } from "../../src/index"
+import { createKiroAcp, type CancelTurnOptions, type KiroACPModelConfig, type TurnRegistry } from "../../src/index"
+
+declare const config: KiroACPModelConfig
+const registry: TurnRegistry | undefined = config.turns
+void registry
 
 const provider = createKiroAcp()
 const options: CancelTurnOptions = { sessionId: "host-session" }

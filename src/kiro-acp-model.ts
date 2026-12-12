@@ -159,7 +159,6 @@ export interface KiroACPStallSettings {
 }
 
 export interface KiroACPModelConfig {
-  turns?: TurnRegistry
   client: ACPClient
   sessionId?: string
   /** Max context window in tokens. Default: 1_000_000. */
@@ -189,6 +188,7 @@ export interface KiroACPModelConfig {
    */
   affinityPrompts?: Map<string, string[]>
   affinityStore?: AffinityHashStore
+  turns?: TurnRegistry
 }
 
 // ---------------------------------------------------------------------------
