@@ -56,7 +56,7 @@ export interface ToolExecuteResponse {
 export interface IPCServerOptions {
   host?: string
   callMs?: number
-  /** Recheck call ownership before success settlement and the held response write; false/throw cancels.
+  /** Check call ownership at admission, success settlement and response write; false/throw cancels.
    * Omit to preserve legacy admission. */
   canDeliverResult?: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => boolean
 }
@@ -252,7 +252,7 @@ class IPCServerImpl implements IPCServer {
     const { callId, result, isError, content } = request
     const pending = this.pendingCalls.get(callId)
     if (!pending) return
-    if (!isError && !this.resultAllowed(callId, pending)) {
+    if (!isError && !this.callAllowed(callId, pending)) {
       this.cancelToolCall(callId)
       return
     }
@@ -268,7 +268,7 @@ class IPCServerImpl implements IPCServer {
     })
   }
 
-  private resultAllowed(callId: string, pending: PendingCallEntry): boolean {
+  private callAllowed(callId: string, pending: Pick<PendingCallEntry, "laneId" | "laneGeneration">): boolean {
     if (!this.canDeliverResult) return true
     try { return this.canDeliverResult({ callId, laneId: pending.laneId, laneGeneration: pending.laneGeneration }) === true }
     catch { return false }
@@ -359,6 +359,11 @@ class IPCServerImpl implements IPCServer {
       respond(res, 200, { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
       return
     }
+    if (!this.callAllowed(callId, body)) {
+      this.retireCall(callId)
+      respond(res, 200, { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
+      return
+    }
 
     // Reject if too many pending calls (Fix 5: prevent resource exhaustion)
     if (this.pendingCalls.size >= MAX_PENDING_CALLS) {
@@ -417,7 +422,7 @@ class IPCServerImpl implements IPCServer {
     const result = await resultPromise
     res.off("close", release)
     if (!res.destroyed && !req.socket.destroyed) {
-      if (result.status === "success" && !this.resultAllowed(callId, entry)) {
+      if (result.status === "success" && !this.callAllowed(callId, entry)) {
         this.retireCall(callId)
         respond(res, 200, { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
       } else respond(res, 200, result)

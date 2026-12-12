@@ -55,10 +55,11 @@ for (const signal of ["mode", "silent"]) for (const endpoint of ["http", "public
 })
 
 for (const settlement of ["cancel", "error"]) test(`owner refusal still permits ${settlement} settlement`, async () => {
-  let checks = 0
-  const ipc = createIPCServer({ canDeliverResult: () => { checks++; return false } })
+  let checks = 0, allowed = true
+  const ipc = createIPCServer({ canDeliverResult: () => { checks++; return allowed } })
   await ipc.start()
   ipc.getLaneRouter().register("session", call => {
+    allowed = false
     if (settlement === "cancel") ipc.cancelToolCall(call.callId)
     else ipc.resolveToolResult({ callId: call.callId, result: "host error", isError: true })
   }, "lane", "turn")
@@ -66,6 +67,6 @@ for (const settlement of ["cancel", "error"]) test(`owner refusal still permits 
     const response = await fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${ipc.getSecret()}` },
       body: JSON.stringify({ callId: "failure", toolName: "echo", laneId: "lane", laneGeneration: "turn" }) })
     expect(await response.json()).toMatchObject(settlement === "cancel" ? { status: "error", code: "TOOL_CANCELLED" } : { status: "error", error: "host error" })
-    expect(checks).toBe(0)
+    expect(checks).toBe(1)
   } finally { await ipc.stop() }
 })
