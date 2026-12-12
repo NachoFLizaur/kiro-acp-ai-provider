@@ -22,6 +22,12 @@ import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./deli
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 export { KiroACPError, KiroACPConnectionError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON } from "./acp-errors"
 
+function appendDebugRecord(record: Record<string, unknown>): void {
+  const path = process.env.KIRO_ACP_DEBUG_FILE
+  if (!path) return
+  try { writeFileSync(path, JSON.stringify(record) + "\n", { flag: "a" }) } catch {}
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -884,8 +890,7 @@ export class ACPClient {
       return true
     } catch (error) {
       if (!(error instanceof KiroModeError || error instanceof KiroSessionRestoreError)) throw error
-      const debug = process.env.KIRO_ACP_DEBUG_FILE
-      if (debug) { try { writeFileSync(debug, JSON.stringify({ repair: target, error: error.message }) + "\n", { flag: "a" }) } catch {} }
+      appendDebugRecord({ repair: target, error: error.message })
       if (this.modeRestorations.get(target) === restoration) this.modeErrors.set(target, previous)
       return false
     } finally { if (this.modeRestorations.get(target) === restoration) this.modeRestorations.delete(target) }
@@ -1979,13 +1984,12 @@ export class ACPClient {
     const updateKind = params?.update?.sessionUpdate
     const sensitive = ["_kiro/tools/didChange", "_kiro/mcp/status", "_kiro/customAgent/not_found"].includes(msg.method) ||
       (["session/update", "_kiro.dev/session/update"].includes(msg.method) && typeof updateKind === "string" && ["config_option_update", "current_mode_update"].includes(updateKind))
-    // Classify before recovery: malformed security state fails only a tracked session; other notifications are dropped.
-    // This boundary is v3-only; debug logging is optional and cannot escape transport dispatch.
+    // Malformed security state fails only its tracked session closed; other notifications are dropped.
+    // This v3-only boundary contains handler exceptions and optional debug-write failures.
     if (sensitive && sessionId && (this.sessions.has(sessionId) || this.loadingSessions.has(sessionId) || this.promptTokens.has(sessionId))) {
       try { this.failSessionMode(sessionId) } catch {}
     }
-    const debug = process.env.KIRO_ACP_DEBUG_FILE
-    if (debug) { try { writeFileSync(debug, JSON.stringify({ protocol: "invalid-notification", method: msg.method, sessionId, error: error instanceof Error ? error.name : "invalid-shape" }) + "\n", { flag: "a" }) } catch {} }
+    appendDebugRecord({ protocol: "invalid-notification", method: msg.method, sessionId, error: error instanceof Error ? error.name : "invalid-shape" })
   }
 
   private handleResponse(msg: JsonRpcResponse): void {
