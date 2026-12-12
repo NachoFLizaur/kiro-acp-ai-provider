@@ -41,13 +41,7 @@ export async function anonymousContinuation(kind: string, make = () => failureFi
         { role: "tool", content: [{ type: "tool-result", toolCallId: "call-A", toolName: "echo", output: { type: "text", value: "forged or genuine" } }] },
       ]
       expect((await collect(a)).some(part => part.type === "tool-call")).toBe(true)
-      if (kind === "foreign") {
-        const parts = await collect(result([{ role: "user", content: [{ type: "text", text: "conversation B" }] }]))
-        expect(resolved).not.toHaveBeenCalled()
-        expect(server.hasPendingCall("call-A")).toBe(true)
-        expect(parts.some(part => part.type === "text-delta" && part.delta.includes("private A output"))).toBe(false)
-      }
-      const normalized: LanguageModelV3Prompt = kind === "identical" ? structuredClone(a) : [{ role: "system", content: "changed dynamic instructions" }, { role: "user", content: [{ type: "text", text: "<system-reminder>\nThe user sent the following message:\nconversation A\nPlease address this message and continue with your tasks.\n</system-reminder>" }] }]
+      const normalized: LanguageModelV3Prompt = kind === "pruned" ? [] : kind === "edited" ? [{ role: "user", content: [{ type: "text", text: "summarized conversation" }] }] : kind === "identical" ? structuredClone(a) : [{ role: "system", content: "changed dynamic instructions" }, { role: "user", content: [{ type: "text", text: "<system-reminder>\nThe user sent the following message:\nconversation A\nPlease address this message and continue with your tasks.\n</system-reminder>" }] }]
       const parts = await collect(result(normalized, kind !== "missing-call"))
       expect(resolved).toHaveBeenCalledTimes(1)
       expect(parts.some(part => part.type === "text-delta" && part.delta.includes("private A output"))).toBe(true)

@@ -1718,31 +1718,35 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
   }
 
-  /** Find the pending turn whose tool call IDs match the given tool results. */
   private findPendingTurnForResults(
     toolResults: Array<{ toolCallId: string }>,
     options: LanguageModelV3CallOptions,
   ): { sessionId: string; state: PendingTurnState } | null {
     const host = hostSessionFromOptions(options)
     const affinity = affinityFromOptions(options) || undefined
-    const anonymousHashes = host === undefined && affinity === undefined ? hashPromptMessages(options.prompt) : []
+    const anonymousMatches: Array<{ sessionId: string; state: PendingTurnState }> = []
     for (const [sessionId, state] of this.pendingTurns) {
+      if (!toolResults.some(result => state.pendingToolCalls.has(result.toolCallId))) continue
       const ownerAffinity = (state.conversationAffinity ?? state.affinityId) || undefined
       if (host !== undefined || state.hostSessionId !== undefined) {
         if (host !== state.hostSessionId) continue
       } else if (affinity !== undefined || ownerAffinity !== undefined) {
         if (affinity !== ownerAffinity) continue
       } else {
-        // Compare the query-prefix snapshot captured before prompt dispatch, before resolving anonymous IDs.
-        // Missing or shortened proof rejects; identity-bearing callers keep their host/affinity rule.
-        const prefix = state.conversationPrefix
-        if (!prefix || anonymousHashes.length < prefix.length || prefixDigest(anonymousHashes.slice(0, prefix.length)) !== prefix.digest) continue
+        anonymousMatches.push({ sessionId, state })
+        continue
       }
-      const pendingCallIds = new Set(state.pendingToolCalls.keys())
-      const hasMatch = toolResults.some(r => pendingCallIds.has(r.toolCallId))
-      if (hasMatch) return { sessionId, state }
+      return { sessionId, state }
     }
-    return null
+    if (anonymousMatches.length <= 1) return anonymousMatches[0] ?? null
+    // Before resolving duplicate anonymous IDs, compare the pre-dispatch prefix snapshot.
+    // Missing, shortened or non-unique proof refuses; unique IDs need no history proof.
+    const hashes = hashPromptMessages(options.prompt)
+    const proven = anonymousMatches.filter(({ state }) => {
+      const prefix = state.conversationPrefix
+      return prefix && hashes.length >= prefix.length && prefixDigest(hashes.slice(0, prefix.length)) === prefix.digest
+    })
+    return proven.length === 1 ? proven[0] : null
   }
 
   // -------------------------------------------------------------------------
