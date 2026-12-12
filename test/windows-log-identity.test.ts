@@ -9,7 +9,10 @@ for (const [name, before, after, readable] of [
   ["same", [1, 2], [1, 2], true],
   ["inode changed", [1, 2], [1, 3], false],
   ["device changed", [1, 2], [4, 2], false],
-  ["identity unavailable", [0, 0], [1, 3], true],
+  ["identity unavailable", [0, 0], [1, 3], false],
+  ["descriptor identity unavailable", [1, 2], [0, 0], false],
+  ["path inode unavailable", [1, 0], [1, 2], false],
+  ["descriptor inode unavailable", [1, 2], [1, 0], false],
 ] as const) test(`Windows log descriptor identity: ${name}`, async () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!
   Object.defineProperty(process, "platform", { value: "win32" })

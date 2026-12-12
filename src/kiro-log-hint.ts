@@ -131,8 +131,8 @@ function pickJsonHintDetail(text: string, truncatedHead: boolean, sinceEpochMs: 
   }
 }
 
-// Windows compares nonzero path/descriptor identities before reading; a changed file yields no hint.
-// Unix requires no-follow/nonblocking flags; unavailable identities preserve Windows' regular-file checks.
+// Windows requires matching nonzero path/descriptor identities before reading; missing proof yields no hint.
+// Unix requires no-follow/nonblocking flags; unsupported flags or failed checks yield no hint.
 async function readTail(
   path: string,
   maxBytes: number,
@@ -151,7 +151,7 @@ async function readTail(
   try {
     const info = await handle.stat()
     if (!info.isFile()) return undefined
-    if (before?.dev && before.ino && info.dev && info.ino && (before.dev !== info.dev || before.ino !== info.ino)) return undefined
+    if (before && (!before.dev || !before.ino || !info.dev || !info.ino || before.dev !== info.dev || before.ino !== info.ino)) return undefined
     const { size } = info
     if (size <= 0) return undefined
     const length = Math.min(size, maxBytes)
