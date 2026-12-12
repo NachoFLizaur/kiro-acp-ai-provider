@@ -861,7 +861,8 @@ export class ACPClient {
     }
   }
 
-  /** @internal */
+  /** @internal Re-read the written profile digest before reuse; changes require rewrite and mode confirmation.
+   * v3 agent sessions stay blocked until confirmation; other engines and agentless clients bypass repair. */
   async repairAgentMode(sessionId?: string): Promise<boolean> {
     if (this.engine.id !== "v3" || !this.options.agent) return true
     if (sessionId) this.assertSessionIdle(sessionId)
@@ -931,6 +932,8 @@ export class ACPClient {
     const sessionId = session.sessionId
     const agent = this.getAgentName()!
     const state = this.modeRestorations.get(sessionId)!
+    /* Re-read restoration identity and mode/restore/bridge errors after every wait.
+       A missing or replaced v3 restoration refuses confirmation instead of reviving a retired session. */
     const assertRestoration = () => {
       if (!state || this.modeRestorations.get(sessionId) !== state) throw new KiroModeError()
       const error = this.restoreFailures.get(sessionId) ?? this.bridgeErrors.get(sessionId) ?? this.modeErrors.get(sessionId)
@@ -1258,8 +1261,8 @@ export class ACPClient {
       const options = this.sessions.get(sessionId)?.configOptions
       const model = options?.find(option => option.id === "model")
       if (!model) return false
-      // One bare model is a bootstrap placeholder, not a settled catalog.
-      // Runtime metadata, effort options, or additional choices end that wait.
+      // A bare single-model catalogue may still be a bootstrap placeholder.
+      // Metadata, effort options or additional choices allow it to settle sooner.
       const values = Array.isArray(model.options) ? model.options.filter(option => option && typeof option.value === "string" && option.value.length > 0) : []
       const sole = values.length === 1 ? values[0] : undefined
       const meta = sole?._meta?.kiro

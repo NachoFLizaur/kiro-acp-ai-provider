@@ -2207,9 +2207,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const trackedTurn = !this.sideSessions.has(sessionId) && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => this.retireTurn(sessionId, promptAbort)) : undefined
 
+    /* Re-read client session safety before admission and before buffered calls are emitted.
+       v3 failures cancel those calls; v2 keeps its existing tool path. */
+    const sessionAllowsTools = (): boolean => {
+      if (!engineFor(this.client).scopedTools) return true
+      try { this.client.assertSessionMode(sessionId); return true } catch { return false }
+    }
+
     const flushToolCalls = async (): Promise<void> => {
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       if (streamClosed || bufferedToolCalls.length === 0) return
+      if (!sessionAllowsTools()) {
+        for (const call of bufferedToolCalls) this.client.getIPCServer()?.cancelToolCall(call.callId)
+        bufferedToolCalls = []
+        return
+      }
       bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
       if (bufferedToolCalls.length === 0) return
 
@@ -2283,7 +2295,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const onToolCall = (pendingCall: PendingToolCall): void => {
       if (!this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       trackedTurn?.calls.add(pendingCall.callId)
-      if (promptAbort.signal.aborted) {
+      if (promptAbort.signal.aborted || !sessionAllowsTools()) {
         this.client.getIPCServer()?.cancelToolCall(pendingCall.callId)
         return
       }
@@ -2878,6 +2890,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) { controller.enqueue({ type: "error", error: turn.failure! }); controller.close() } }) }
     }
 
+    if (engineFor(this.client).scopedTools) this.client.assertSessionMode(sessionId)
+
     options = { ...options, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }
     if (turn.settled) {
       this.config.turns?.release(turn.promptAbort)
@@ -2932,9 +2946,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         () => promptOpen && !turn.promptAbort.signal.aborted
           && ![...turn.pendingToolCalls.keys()].some(id => this.client.getIPCServer()?.hasRetiredCall(id)))
 
+      if (engineFor(this.client).scopedTools) {
+        try { this.client.assertSessionMode(sessionId) }
+        catch (error) {
+          attachPromise(Promise.reject(error))
+          return { stream: readable }
+        }
+      }
       if (!turn.settled) {
         for (const result of toolResults) {
-          this.sendToolResult(result.toolCallId, result.result, false, result.content)
+          this.sendToolResult(sessionId, result.toolCallId, result.result, false, result.content)
         }
       }
 
@@ -2965,7 +2986,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Only strip content from results that actually have images
     for (const result of toolResults) {
       const hasImageContent = result.content?.some(b => b.type === "image")
-      this.sendToolResult(result.toolCallId, hasImageContent ? toolResultText(result) : result.result, false, hasImageContent ? undefined : result.content)
+      this.sendToolResult(sessionId, result.toolCallId, hasImageContent ? toolResultText(result) : result.result, false, hasImageContent ? undefined : result.content)
     }
 
     // 3. Abort the first response — we don't need the text-only hallucination.
@@ -3056,11 +3077,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
 
   private sendToolResult(
+    sessionId: string,
     callId: string,
     result: string,
     isError: boolean,
     content?: IPCContentBlock[],
   ): void {
+    if (engineFor(this.client).scopedTools) this.client.assertSessionMode(sessionId)
     const ipcServer = this.client.getIPCServer()
     if (!ipcServer) {
       throw new Error("IPC server not available for sending tool result")
