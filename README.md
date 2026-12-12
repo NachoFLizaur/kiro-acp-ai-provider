@@ -59,9 +59,10 @@ The default engine is pinned with `kiro-cli acp --agent-engine v2`, independentl
 ```typescript
 const kiro = createKiroAcp({
   cwd: "/path/to/project",        // Working directory (default: process.cwd())
+  engine: "v2",                  // ACP engine: "v2" (default) or "v3"
   model: "claude-sonnet-4.6",     // Default model ID
-  agent: "my-agent",              // Custom agent name (--agent flag); required for host tools
-  trustAllTools: true,            // Auto-approve all tool calls
+  agent: "my-agent",              // Custom agent name; required for host tools
+  trustAllTools: true,            // v2 only; ignored on v3
   agentPrompt: "You are a ...",   // Custom system prompt
   contextWindow: 200_000,         // Max context window in tokens (default: 1_000_000)
   contextWindows: {               // Per-model context windows keyed by model ID;
@@ -87,7 +88,30 @@ const kiro = createKiroAcp({
 })
 ```
 
-Calls to the session's own recorded bridge are approved with an offered `allow_once` option before any `onPermission` handler is called, or cancelled if that option isn't offered; custom handlers do not see these requests. Other permission requests go to `onPermission` when provided. Without `onPermission`, those requests are answered with `reject_once` when an `agent` is set and `allow_once` otherwise (cancelled if that option isn't offered); `trustAllTools` does not change this.
+Calls to the session's own recorded bridge are approved with an offered `allow_once` option before any `onPermission` handler is called, or cancelled if that option isn't offered; custom handlers do not see these requests. Other permission requests go to `onPermission` when provided. Without `onPermission`, those requests select `reject_once` when an `agent` is set or the engine is v3; agentless v2 clients select `allow_once` instead. A missing option cancels the request. `trustAllTools` does not change this permission handling.
+
+### Engine
+
+`engine` defaults to `"v2"`. To use v3, install **kiro-cli 3.10+** and opt in:
+
+```typescript
+const kiro = createKiroAcp({
+  cwd: process.cwd(),
+  agent: "my-agent",
+  engine: "v3",
+})
+
+const models = await listModels({ cwd: process.cwd(), engine: "v3" })
+```
+
+On v3:
+
+- The generated agent is selected as a session mode. New sessions must confirm it. A saved session is switched back to the current agent and checked before prompting; a missing current agent fails the request.
+- Model and effort settings use session config options. `listModels()` reads the model catalogue and advertised effort levels from one session without switching models.
+- Session loading is strict. A confirmed missing session or explicit mode mismatch starts a new session with conversation replay; timeouts and connection errors propagate unchanged. A foreign mode is never used for a prompt.
+- A second prompt on a busy session is rejected locally, without cancelling the running turn. Steering and cancellation keep their existing requests.
+- `trustAllTools` is ignored. Every bridge call goes through the permission check, and only an offered `allow_once` can approve the session's own bridge. Persistent approvals are not selected.
+- Compaction uses the session compaction method. Reset and `clear` open a new session and close the old one. `executeCommand(sessionId, "clear")` returns the replacement ID in `result.data.sessionId`; use it for later commands.
 
 ## Session Management
 
@@ -143,7 +167,7 @@ providerMetadata.kiro.status = {
 }
 ```
 
-`hint` is best-effort: it is read from kiro-cli's log file (`kiro-log/kiro-chat.log` under `$XDG_RUNTIME_DIR` on Linux when that path is absolute, otherwise in the OS temp directory), ANSI-stripped and truncated to about 160 characters, and is omitted when the log is missing or unreadable. It never blocks or fails the stream.
+`hint` is best-effort: on v2 it is read from `kiro-log/kiro-chat.log` under `$XDG_RUNTIME_DIR` on Linux when that path is absolute, otherwise in the OS temp directory. On v3 it is read from the process's `kiro.log` in the directory advertised during initialization. Only ERROR records from the current turn qualify. Hints are ANSI-stripped and truncated to about 160 characters, and omitted when the log is missing or unreadable. Log files are only read; hint lookup never blocks or fails the stream.
 
 Stall hints use bounded, shared in-flight log reads. Unix-like platforms require no-follow/nonblocking file-open support; Windows checks for a regular, non-symlink path before a read-only open. Both paths require a regular file descriptor, and different callers keep their own timestamp bounds.
 
@@ -212,15 +236,16 @@ Both probes accept `{ env: { HOME: "..." } }` overrides. Nonempty overrides use 
 
 Available models depend on the current Kiro runtime and subscription. `listModels()`
 starts a temporary ACP client, returns runtime model IDs exactly as received, and
-always stops the client. It checks each model serially by switching to that exact
-ID and requesting its effort options, then best-effort restores the original model.
+always stops the client. On v2 it checks each model serially by switching to that
+exact ID and requesting its effort options, then best-effort restores the original
+model. On v3 it reads model and effort metadata from one session without switching.
 
 Every `ModelWithEfforts` owns a `runtimeEfforts` array. It contains validated opaque
 values in runtime order, or `[]` when switching or option discovery is unavailable,
-invalid, incomplete, or unsupported. `baselineEffort` is present only when the same
-validated runtime response identifies one active value that belongs to that model's
+invalid, incomplete, or unsupported. `baselineEffort` is the active value on v2 or
+the advertised default on v3, and is present only when it belongs to that model's
 `runtimeEfforts`. Raw model fields cannot spoof either effort field; other model
-metadata is preserved.
+metadata is preserved on v2.
 
 ## Reasoning effort
 
