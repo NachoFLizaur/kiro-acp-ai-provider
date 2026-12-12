@@ -894,8 +894,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private sessionObservation?: () => void
   private readonly sessionObserver = {
     replaced: (previous: string, replacement: string) => this.rebindSession(previous, replacement),
-    forgotten: (sessionId: string) => { this.sessionAffinities.delete(sessionId); this.sessionToolsFiles.delete(sessionId) },
-    stopped: () => { this.sessionAffinities.clear(); this.sessionToolsFiles.clear(); this.sessionObservation = undefined },
+    forgotten: (sessionId: string) => {
+      if (this.pendingTurns.get(sessionId)?.settled) this.discardPendingTurn(sessionId)
+      this.sessionAffinities.delete(sessionId)
+      this.sessionToolsFiles.delete(sessionId)
+    },
+    stopped: () => {
+      for (const [sessionId, turn] of this.pendingTurns) if (turn.settled) this.discardPendingTurn(sessionId)
+      this.sessionAffinities.clear()
+      this.sessionToolsFiles.clear()
+      this.sessionObservation = undefined
+    },
   }
 
   constructor(modelId: string, config: KiroACPModelConfig) {
@@ -1662,6 +1671,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (toolResults.length > 0) {
       const pendingEntry = this.findPendingTurnForResults(toolResults, options)
       if (pendingEntry) {
+        if (engineFor(this.client).scopedTools && (pendingEntry.state.settled || !this.client.sessionUsable(pendingEntry.sessionId, "tool"))) {
+          this.discardPendingTurn(pendingEntry.sessionId)
+          await this.client.abandonSession(pendingEntry.sessionId)
+          if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === pendingEntry.sessionId) clearPersistedSession(this.client.getCwd(), affinityId)
+          return this.startFreshPrompt(options, true, undefined, pendingEntry.sessionId)
+        }
         return this.resumeWithToolResults(pendingEntry.sessionId, options)
       }
       let trailingStart = options.prompt.length
@@ -1910,6 +1925,22 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * and completion/error handlers that wire up the prompt promise to the
    * stream lifecycle.
    */
+  private discardPendingTurn(sessionId: string): void {
+    const turn = this.pendingTurns.get(sessionId)
+    if (!turn) return
+    this.pendingTurns.delete(sessionId)
+    this.retireTurn(sessionId, turn.promptAbort)
+    this.config.turns?.release(turn.promptAbort)
+    for (const callId of turn.pendingToolCalls.keys()) {
+      this.client.getIPCServer()?.retireCall(callId)
+      this.client.getIPCServer()?.cancelToolCall(callId)
+    }
+    turn.pendingToolCalls.clear()
+    turn.carry.events.length = 0
+    turn.carry.chars = 0
+    if (this.promptAborts.get(sessionId) === turn.promptAbort) this.promptAborts.delete(sessionId)
+  }
+
   private retireTurn(sessionId: string, abort: AbortController): void {
     const entry = this.turnRetirements.get(abort)
     if (!entry || entry.sessionId !== sessionId) return
@@ -2510,7 +2541,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             let retained = false
             if (turn?.carry === carry) {
               const ipc = this.client.getIPCServer()
-              if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id))) {
+              if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id)) &&
+                (!engineFor(this.client).scopedTools || this.client.sessionUsable(sessionId, "tool"))) {
                 turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
                 retained = true
                 laneRouter?.unregister(sessionId, onToolCall)

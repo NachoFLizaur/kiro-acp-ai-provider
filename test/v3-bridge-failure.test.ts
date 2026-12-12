@@ -5,7 +5,7 @@ import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/p
 import { failureFixture } from "./failure-fixtures"
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
-test("a failed own bridge errors the continuation and the next turn gets a fresh session", async () => {
+test("a failed own bridge replays the continuation on a fresh session", async () => {
   const h = failureFixture({ engine: "v3" }); cleanup.push(() => h.dispose()); await h.client.start()
   const pending = spyOn(h.client.getIPCServer()!, "hasPendingCall").mockReturnValue(true)
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true); cleanup.push(() => { pending.mockRestore(); ready.mockRestore() })
@@ -30,10 +30,10 @@ test("a failed own bridge errors the continuation and the next turn gets a fresh
   const resumed = await model.doStream({ headers, tools, prompt: initial })
   h.processes[0].reply(promptId, { stopReason: "end_turn" })
   for await (const part of resumed.stream) parts.push(part)
-  expect(parts.some((part) => part.type === "error")).toBe(true)
-  const error = parts.find(part => part.type === "error")?.error
-  expect(error).toBeInstanceOf(KiroACPError)
-  expect(error).toMatchObject({ data: { reason: KIRO_BRIDGE_REASON } })
+  expect(parts.some((part) => part.type === "error")).toBe(false)
+  const recovery = h.processes[0].messages.filter((m: any) => m.method === "session/prompt").at(-1)
+  expect(recovery.params.sessionId).not.toBe("session-1")
+  expect(JSON.stringify(recovery.params.prompt)).toContain("host result")
   for await (const _part of (await model.doStream({ headers, tools, prompt: [{ role: "user", content: [{ type: "text", text: "next" }] }] })).stream) {}
   const prompts = h.processes[0].messages.filter((m: any) => m.method === "session/prompt")
   expect(prompts.at(-1).params.sessionId).not.toBe("session-1")
