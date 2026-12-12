@@ -137,6 +137,8 @@ export interface AvailableTool {
 }
 
 export interface SessionMetadata {
+  /** Context window inferred from v3 context breakdowns. @since 3.4.0 */
+  contextWindow?: number
   sessionId: string
   contextUsagePercentage?: number
   meteringUsage?: Array<{ unit: string; unitPlural: string; value: number }>
@@ -1062,7 +1064,7 @@ export class ACPClient {
     }
     if (this.engine.id === "v3") {
       const previous = this.metadata.get(sessionId)
-      this.metadata.set(sessionId, { sessionId, contextUsagePercentage: previous?.contextUsagePercentage })
+      this.metadata.set(sessionId, { sessionId, contextUsagePercentage: previous?.contextUsagePercentage, ...(previous?.contextWindow ? { contextWindow: previous.contextWindow } : {}) })
     }
 
     const token = Symbol()
@@ -1948,7 +1950,7 @@ export class ACPClient {
         if (mapped.metering) this.sessionUsage.set(sessionId, mapped.metering)
       } else if (mapped.kind === "context") {
         this.instructionDelivery.recordUsage(sessionId, mapped.percentage)
-        this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, contextUsagePercentage: mapped.percentage })
+        this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, contextUsagePercentage: mapped.percentage, ...(mapped.contextWindow ? { contextWindow: mapped.contextWindow } : {}) })
       } else if (mapped.kind === "turn" && !mapped.replay && !this.loadingSessions.has(sessionId) && this.promptTokens.has(sessionId)) {
         this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, ...mapped.metadata })
       }

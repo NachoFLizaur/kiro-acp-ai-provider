@@ -144,8 +144,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       contextWindow:
         overrides?.contextWindow ??
         settings.contextWindows?.[modelId] ??
-        settings.contextWindow ??
-        1_000_000,
+        settings.contextWindow,
       // Explicit effort precedence: model override -> per-model setting -> provider.
       effort:
         overrides?.effort ??

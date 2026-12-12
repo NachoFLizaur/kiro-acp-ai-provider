@@ -34,7 +34,7 @@ type EngineNotification =
   | { kind: "modeNotFound"; sessionId: string; requestedAgent: unknown }
   | { kind: "turn"; sessionId: string; metadata: Partial<SessionMetadata>; replay: boolean }
   | { kind: "usage"; sessionId: string; metering: SessionMetadata["meteringUsage"] }
-  | { kind: "context"; sessionId: string; percentage: number }
+  | { kind: "context"; sessionId: string; percentage: number; contextWindow?: number }
   | { kind: "config"; sessionId: string; configOptions: SessionConfigOption[] }
   | { kind: "mode"; sessionId: string; modeId: unknown }
 
@@ -205,7 +205,12 @@ export const v3Engine: KiroEngine = {
     if (kiro.kind === "session_usage") return { kind: "usage", sessionId, metering: creditMetering(kiro.credits) }
     if (kiro.kind === "context_usage") {
       const usage = (kiro.contextUsage as { usagePercentage?: unknown } | undefined)?.usagePercentage ?? kiro.usagePercentage
-      if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0) return { kind: "context", sessionId, percentage: usage }
+      const breakdown = kiro.breakdown
+      const entries = typeof breakdown === "object" && breakdown !== null ? Object.values(breakdown) as Array<{ tokens?: number; percent?: number }> : []
+      const best = entries.filter((item) => item && typeof item.tokens === "number" && item.tokens > 0 && typeof item.percent === "number" && item.percent > 0).sort((a, b) => b.percent! - a.percent!)[0]
+      const inferred = best ? Math.round(best.tokens! * 100 / best.percent!) : undefined
+      const contextWindow = inferred && Number.isSafeInteger(inferred) ? inferred : undefined
+      if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0) return { kind: "context", sessionId, percentage: usage, contextWindow }
     }
   },
   isInternalToolCall(update) {

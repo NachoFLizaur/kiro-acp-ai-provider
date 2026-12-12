@@ -898,6 +898,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return this.totalCredits
   }
 
+  private turnUsage(chars: number, metadata: SessionMetadata | undefined): LanguageModelV3Usage {
+    if (!engineFor(this.client).scopedTools) return estimateUsage(chars, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000)
+    const configured = this.config.contextWindow !== undefined
+    const window = (configured ? this.config.contextWindow : metadata?.contextWindow) ?? 1_000_000
+    const usage = estimateUsage(chars, metadata?.contextUsagePercentage, window)
+    usage.inputTokens.total = metadata?.contextUsagePercentage != null ? Math.round(metadata.contextUsagePercentage / 100 * window) : undefined
+    usage.inputTokens.noCache = usage.inputTokens.total
+    usage.raw = { outputEstimated: true, contextWindow: window, contextWindowEstimated: !configured }
+    return usage
+  }
+
   // -------------------------------------------------------------------------
   // Session creation — one session per doStream() lifecycle
   // -------------------------------------------------------------------------
@@ -2227,7 +2238,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       writePart({
         type: "finish",
         finishReason: { unified: "tool-calls", raw: "tool_use" },
-        usage: estimateUsage(outputCharCount, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000),
+        usage: this.turnUsage(outputCharCount, metadata),
       })
 
       removeAbortListener()
@@ -2473,7 +2484,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           writePart({
             type: "finish",
             finishReason: mapStopReason(result.stopReason),
-            usage: estimateUsage(outputCharCount, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000),
+            usage: this.turnUsage(outputCharCount, metadata),
             providerMetadata: {
               kiro: metadata
                 ? {
