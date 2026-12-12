@@ -156,7 +156,9 @@ export const v3Engine: KiroEngine = {
   },
   permissionOptionAllowed(option) {
     const id = option.optionId ?? option.id
-    return id !== "always-accept" && id !== "allow_always" && option.kind !== "allow_always"
+    const kind = option.kind ?? id
+    return (kind === "allow_once" && (id === "accept" || id === "allow_once")) ||
+      (kind === "reject_once" && (id === "reject" || id === "reject_once"))
   },
   config: {
     updateSession(session) {

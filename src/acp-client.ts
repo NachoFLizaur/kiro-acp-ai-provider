@@ -2024,7 +2024,7 @@ export class ACPClient {
       const noIdentity = ![meta, intervention].some(value => "mcpTool" in value || "mcpToolIdentity" in value || "serverName" in value)
       const sessionId = request.sessionId
       const own = typeof sessionId === "string" && this.ownedSessions.has(sessionId) && this.sessions.has(sessionId) &&
-        !this.modeErrors.has(sessionId) && !this.restoreFailures.has(sessionId) && !this.bridgeErrors.has(sessionId)
+        !this.sessionError(sessionId) && !this.modeRestorations.has(sessionId)
       const exact = record(intervention) && intervention.toolId === "user_input" && noIdentity && own &&
         record(request.toolCall) && typeof request.toolCall.toolCallId === "string"
       const cancel = exact ? options!.find(option => (option.optionId ?? option.id) === "cancel" &&
@@ -2033,7 +2033,7 @@ export class ACPClient {
       if (exact) this.sendNotification("session/cancel", { sessionId })
       return
     }
-    if (request?.sessionId && this.modeErrors.has(request.sessionId)) {
+    if (request?.sessionId && (this.sessionError(request.sessionId) || this.modeRestorations.has(request.sessionId))) {
       this.sendResponse(id, ACPClient.selectPermissionDecision(request, "reject_once", this.engine.permissionOptionAllowed))
       return
     }
@@ -2043,6 +2043,7 @@ export class ACPClient {
     if (
       typeof request?.sessionId === "string" &&
       typeof serverName === "string" &&
+      (this.engine.id !== "v3" || (this.sessions.has(request.sessionId) && !!this.options.agent)) &&
       this.sessionMcpEntries.get(request.sessionId)?.some((entry) => entry.name === serverName)
     ) {
       this.sendResponse(id, ACPClient.selectPermissionDecision(request, "allow_once", this.engine.permissionOptionAllowed))
@@ -2050,16 +2051,18 @@ export class ACPClient {
     }
 
     if (this.options.onPermission) {
-      const decision = this.options.onPermission(request)
-      if (this.engine.id === "v3" && decision.outcome.outcome === "selected") {
-        const optionId = decision.outcome.optionId
-        const offered = options!.find((option) => (option.optionId ?? option.id) === optionId)
-        const kind = offered?.kind ?? offered?.optionId ?? offered?.id
-        this.sendResponse(id, offered && this.engine.permissionOptionAllowed(offered) && (kind === "allow_once" || kind === "reject_once")
-          ? decision : { outcome: { outcome: "cancelled" } })
-      } else {
-        this.sendResponse(id, decision)
+      if (this.engine.id !== "v3") {
+        this.sendResponse(id, this.options.onPermission(request))
+        return
       }
+      let decision: PermissionDecision | undefined
+      try { decision = this.options.onPermission(request) } catch {}
+      const outcome = decision?.outcome
+      const offered = outcome?.outcome === "selected"
+        ? options!.find(option => (option.optionId ?? option.id) === outcome.optionId) : undefined
+      const kind = offered?.kind ?? offered?.optionId ?? offered?.id
+      this.sendResponse(id, offered && this.engine.permissionOptionAllowed(offered) && kind === "reject_once"
+        ? decision : { outcome: { outcome: "cancelled" } })
     } else {
       const desiredKind = this.options.agent || this.engine.id === "v3" ? "reject_once" : "allow_once"
       this.sendResponse(id, ACPClient.selectPermissionDecision(request, desiredKind, this.engine.permissionOptionAllowed))
