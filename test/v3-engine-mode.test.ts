@@ -69,7 +69,7 @@ for (const ongoing of [false, true]) test(`late not_found blocks prompting with 
   await expect(h.client.prompt({ sessionId: session.sessionId, prompt: [], onUpdate() {} })).rejects.toBeInstanceOf(KiroModeError)
 })
 
-test("mode failures on either load path never create a replacement session", async () => {
+test("mode failures on either load path create a replacement session", async () => {
   const h = harness()
   await h.client.start()
   const create = spyOn(h.client, "createSession")
@@ -79,9 +79,11 @@ test("mode failures on either load path never create a replacement session", asy
     const affinity = `mode-${configured}`
     if (!configured) persistSession(h.cwd, "saved", affinity)
     const model = new KiroACPLanguageModel("claude-haiku-5.5", { client: h.client, ...(configured ? { sessionId: "saved" } : {}) })
-    await expect((model as any).acquireSession(undefined, affinity)).rejects.toBeInstanceOf(KiroModeError)
+    const acquired = await (model as any).acquireSession(undefined, affinity)
+    expect(acquired.created).toBe(true)
+    expect(acquired.session.sessionId).not.toBe("saved")
   }
-  expect(create).not.toHaveBeenCalled()
+  expect(create).toHaveBeenCalledTimes(2)
 })
 
 for (const ongoing of [false, true]) test(`not_found after load blocks prompting with ongoing turn ${ongoing}`, async () => {

@@ -98,7 +98,7 @@ test.each([
   expect(h.processes[0]!.messages.some((m) => m.method === "session/new")).toBe(true)
 })
 
-test("v3 own-agent load failures are fatal without replacement", async () => {
+test("v3 own-agent load failures replay on a replacement", async () => {
   const h = harness()
   h.handle((m, p) => {
     if (m.method !== "session/load") return
@@ -107,8 +107,10 @@ test("v3 own-agent load failures are fatal without replacement", async () => {
     return true
   })
   const model = new KiroACPLanguageModel("claude-haiku-5.5", { client: h.client, sessionId: "saved" })
-  await expect(model.doStream({ headers: { "x-session-affinity": "mode-load" }, prompt: history })).rejects.toBeInstanceOf(KiroModeError)
-  expect(h.processes[0]!.messages.some((m) => m.method === "session/new")).toBe(false)
+  const parts = await collect((await model.doStream({ headers: { "x-session-affinity": "mode-load" }, prompt: history })).stream)
+  expect(parts.some(part => part.type === "finish")).toBe(true)
+  expect(h.processes[0]!.messages.some((m) => m.method === "session/new")).toBe(true)
+  expect(h.processes[0]!.messages.find(m => m.method === "session/prompt").params.sessionId).not.toBe("saved")
 })
 
 test("v2 load parameters remain unchanged and v3 agentless loads are strict", () => {

@@ -1055,6 +1055,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const oldPath = this.client.getSessionToolsFilePath(sessionId)
       this.supersedeConfiguredSession(sessionId, affinityId)
       await this.client.abandonSession(sessionId)
+      if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) clearPersistedSession(this.client.getCwd(), affinityId)
+      await this.client.repairAgentMode()
       this.sessionToolsFiles.delete(sessionId)
       if (oldPath && oldPath === toolsFilePath) {
         toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
@@ -1106,7 +1108,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (!signal) this.persistSessionBinding(sessionId, affinityId)
           return this.rememberSession(loaded, false, affinityId)
         } catch (err) {
-          if (err instanceof KiroModeError) throw err
+          if (err instanceof KiroModeError && !engineFor(this.client).scopedTools) throw err
           if (engineFor(this.client).scopedTools && !this.client.canRecoverSessionLoad(err, configuredId)) throw err
           if (engineFor(this.client).scopedTools) await abandon(configuredId)
           // Fall through to persisted session or create new
@@ -1130,7 +1132,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             return this.rememberSession(session, false, affinityId)
           }
         } catch (err: unknown) {
-          if (err instanceof KiroModeError) throw err
+          if (err instanceof KiroModeError && !engineFor(this.client).scopedTools) throw err
           if (engineFor(this.client).scopedTools && !this.client.canRecoverSessionLoad(err, persisted.kiroSessionId)) throw err
           if (engineFor(this.client).scopedTools) await abandon(persisted.kiroSessionId)
           // Fall through to create new session

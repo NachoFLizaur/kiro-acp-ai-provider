@@ -1005,6 +1005,7 @@ export class ACPClient {
 
   /** @internal */
   canRecoverSessionLoad(error: unknown, sessionId: string): boolean {
+    if (this.engine.scopedTools && error instanceof KiroModeError) return true
     if (error instanceof KiroBridgeError) return error.sessionId === sessionId
     if (error instanceof KiroSessionRestoreError) return error.sessionId === sessionId
     return !(error instanceof KiroModeError) && this.engine.isMissingSession(error, sessionId)
