@@ -917,7 +917,11 @@ export class ACPClient {
       await this.confirmSessionMode(target, this.getAgentName()!)
       return true
     } catch (error) {
-      if (!(error instanceof KiroModeError || error instanceof KiroSessionRestoreError)) throw error
+      if (!(error instanceof KiroModeError || error instanceof KiroSessionRestoreError)) {
+        if (error instanceof KiroACPConnectionError || error instanceof KiroBridgeError ||
+          (error instanceof KiroACPError && (error.data as { reason?: unknown } | undefined)?.reason === KIRO_SESSION_CLOSED_REASON)) throw error
+        throw new KiroModeError(error)
+      }
       appendDebugRecord({ repair: target, error: error.message })
       return false
     }

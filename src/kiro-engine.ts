@@ -66,7 +66,10 @@ function configValues(session: ACPSession, id: string): SessionConfigOption["opt
 }
 
 export class KiroModeError extends KiroACPError {
-  constructor() { super("Kiro did not activate the configured agent mode", -1, { reason: KIRO_MODE_REASON }) }
+  constructor(cause?: unknown) {
+    super("Kiro did not activate the configured agent mode", -1, { reason: KIRO_MODE_REASON })
+    if (cause !== undefined) this.cause = cause
+  }
 }
 
 interface V3InitializeResult { agentCapabilities: Record<string, unknown> }
