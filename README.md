@@ -283,6 +283,12 @@ Tools work through the standard AI SDK contract. The provider includes an MCP br
 
 Both engines send `tools/list_changed` only when tool definitions change. Rewriting a tools file with unchanged definitions does not send another notification.
 
+Both engines now use content-hash names for extracted bridges and check their directories; POSIX checks include ownership and ancestor permissions.
+
+Windows log hints require matching nonzero file identities on both engines.
+
+Both engines reject late session replies after shutdown rather than registering them.
+
 Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
 
 ### Large v3 tool results
