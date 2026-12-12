@@ -318,6 +318,7 @@ function containsNotLoggedInPhrase(message: string): boolean {
 // ---------------------------------------------------------------------------
 
 interface PendingRequest {
+  sessionId?: string
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   method: string
@@ -345,6 +346,7 @@ export class ACPClient {
   private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
   private readline: ReadlineInterface | null = null
+  private readlineClosed = true
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
@@ -511,7 +513,7 @@ export class ACPClient {
         }
       }
 
-      if (this.readline) {
+      if (this.readline && !this.readlineClosed) {
         this.readline.once("close", rejectPending)
       } else {
         rejectPending()
@@ -529,6 +531,8 @@ export class ACPClient {
     })
 
     this.readline = createInterface({ input: this.process.stdout! })
+    this.readlineClosed = false
+    this.readline.once("close", () => { this.readlineClosed = true })
     this.readline.on("line", (line) => this.handleLine(line))
 
     const clientInfo = this.options.clientInfo ?? {
@@ -761,6 +765,15 @@ export class ACPClient {
     let abortHandler: (() => void) | undefined
     if (signal) {
       abortHandler = () => {
+        if (!this.running) {
+          for (const [id, pending] of this.pending) {
+            if (pending.method !== "session/prompt" || pending.sessionId !== sessionId) continue
+            this.pending.delete(id)
+            clearTimeout(pending.timer ?? undefined)
+            pending.reject(new KiroACPConnectionError("Client is not running"))
+          }
+          return
+        }
         this.sendNotification("session/cancel", { sessionId })
       }
       if (signal.aborted) {
@@ -1341,7 +1354,7 @@ export class ACPClient {
           }, timeoutMs)
         : null
 
-      this.pending.set(id, { resolve, reject, method, timer })
+      this.pending.set(id, { resolve, reject, method, timer, sessionId: (params as { sessionId?: string })?.sessionId })
 
       const line = JSON.stringify(request) + "\n"
       this.process!.stdin!.write(line)
