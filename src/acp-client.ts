@@ -15,6 +15,7 @@ import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
+import { hasLostProcess, processFailed } from "./client-failure"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 
 // ---------------------------------------------------------------------------
@@ -430,6 +431,7 @@ export class ACPClient {
 
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
+    if (hasLostProcess(this)) await this.ipcServer?.stop()
     try {
       return await this.startProcess(toolsFilePath, true)
     } catch (error) {
@@ -498,6 +500,7 @@ export class ACPClient {
     // rejecting pending requests — the process can write a valid response
     // to stdout and then exit.
     this.process.on("exit", (code, signal) => {
+      if (this.running) processFailed(this, true)
       this.running = false
 
       const rejectPending = () => {
@@ -521,6 +524,7 @@ export class ACPClient {
     })
 
     this.process.on("error", (err) => {
+      processFailed(this, true)
       this.running = false
       for (const [id, pending] of this.pending) {
         const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
@@ -555,6 +559,7 @@ export class ACPClient {
     if (!initResult || typeof initResult !== "object" || !("agentInfo" in initResult)) {
       throw new KiroACPError("Invalid response from initialize: missing agentInfo", -1)
     }
+    processFailed(this, false)
     return initResult
   }
 
@@ -889,6 +894,7 @@ export class ACPClient {
   isRunning(): boolean {
     return this.running
   }
+
 
   getStderr(): string {
     return this.stderrBuffer

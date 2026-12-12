@@ -28,6 +28,7 @@ import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
 import { subClientsChanged } from "./subclient-lifecycle"
+import { hasLostProcess } from "./client-failure"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -606,7 +607,7 @@ function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(p
 }
 
 // Created and reset sessions need ordered history before the current query.
-function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[]): string {
+function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[], includeCalls = false): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
   const queryIndexes = query ?? userQueryIndexes(prompt)
@@ -653,6 +654,7 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
         if (part.type === "text") {
           parts.push(part.text)
         }
+        if (includeCalls && part.type === "tool-call") parts.push(`Earlier tool call: ${part.toolName} ${JSON.stringify(part.input)}`)
         // Skip tool-call parts — including tool names primes the model
         // to reference tools that may not be available in the new session.
       }
@@ -2454,6 +2456,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     reset = false,
   ): Promise<LanguageModelV3StreamResult> {
+    const recoveringCrash = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
     let beside = false
     if (!reset && affinityId) {
@@ -2488,10 +2491,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let promptBlocks: ContentBlock[]
 
     // Loaded sessions already retain history in kiro-cli.
-    const hasHistory = (reset || created) && hasReplayableHistory(options.prompt)
+    const trailing = options.prompt.at(-1)
+    const unmatched = trailing?.role === "tool" || (trailing?.role === "user" && isToolMediaMessage(options.prompt, options.prompt.length - 1))
+    const hasHistory = (reset || created || (recoveringCrash && unmatched)) && hasReplayableHistory(options.prompt)
 
     if (hasHistory) {
-      const compositeText = formatConversationReplay(options.prompt, query)
+      const compositeText = formatConversationReplay(options.prompt, query, recoveringCrash && unmatched)
       // Replay placeholders do not carry the current query's image bytes.
       const imageBlocks = userParts.filter((p) => p.type === "image")
       promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]
