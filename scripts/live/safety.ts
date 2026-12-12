@@ -2,6 +2,19 @@ import { createHash } from "node:crypto"
 import { lstatSync, readFileSync, readdirSync, readlinkSync, rmSync } from "node:fs"
 import { join } from "node:path"
 
+/** Wait for login preparation without allowing an interrupted run to start a worker. */
+export async function runPreflight<T>(prepare: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted()
+  let onAbort!: () => void
+  const interrupted = new Promise<never>((_resolve, reject) => { onAbort = () => reject(signal.reason) })
+  signal.addEventListener("abort", onAbort, { once: true })
+  try {
+    const result = await Promise.race([prepare(), interrupted])
+    signal.throwIfAborted()
+    return result
+  } finally { signal.removeEventListener("abort", onAbort) }
+}
+
 /** Build SDK isolation without replacing the account's HOME or copying login files. */
 export function buildEnvironment(root: string, realKiro: string, inherited: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const home = inherited.HOME ?? ""

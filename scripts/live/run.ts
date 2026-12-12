@@ -3,7 +3,7 @@ import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { spawn } from "node:child_process"
 import { cases } from "./cases"
-import { buildEnvironment, cleanupScratch, snapshotConfiguration } from "./safety"
+import { buildEnvironment, cleanupScratch, runPreflight, snapshotConfiguration } from "./safety"
 import { runChecks, type Options, type Report } from "./harness"
 
 export function parse(args: string[]): Options {
@@ -71,11 +71,20 @@ async function main(): Promise<void> {
   chmodSync(scratch, 0o700)
   let child: ReturnType<typeof spawn> | undefined
   const killGroup = () => { if (child?.pid) { try { process.kill(-child.pid, "SIGKILL") } catch {} } }
-  const signal = () => { killGroup() }
-  process.once("SIGINT", signal); process.once("SIGTERM", signal)
+  const interrupted = new AbortController()
+  const signal = (name: "SIGINT" | "SIGTERM") => {
+    interrupted.abort(new Error(`Live checks interrupted by ${name}`))
+    process.exitCode = name === "SIGINT" ? 130 : 143
+    killGroup()
+  }
+  const onInterrupt = () => signal("SIGINT"), onTerminate = () => signal("SIGTERM")
+  process.once("SIGINT", onInterrupt); process.once("SIGTERM", onTerminate)
   try {
-    const sdk: typeof import("../../src/index") = await import(new URL("../../dist/index.js", import.meta.url).href)
-    const auth = await sdk.verifyAuthAsync({ fresh: true })
+    const auth = await runPreflight(async () => {
+      const sdk: typeof import("../../src/index") = await import(new URL("../../dist/index.js", import.meta.url).href)
+      interrupted.signal.throwIfAborted()
+      return sdk.verifyAuthAsync({ fresh: true })
+    }, interrupted.signal)
     if (!auth.installed || !auth.authenticated || auth.inconclusive) throw new Error("Existing login required: kiro-cli whoami did not confirm an account; log in normally outside this runner")
     writeFileSync(join(scratch, "owner.pid"), String(process.pid), { mode: 0o600 })
     for (const name of ["project", "bin", "data", "config", "cache", "state", "tmp"]) mkdirSync(join(scratch, name), { mode: 0o700 })
@@ -95,6 +104,7 @@ exec "$KIRO_LIVE_REAL" "$@"
     const env = buildEnvironment(scratch, realKiro)
     env.KIRO_LIVE_AUTHENTICATED = "1"
     env.KIRO_LIVE_VERSION = auth.version
+    interrupted.signal.throwIfAborted()
     child = spawn(process.execPath, [resolve(import.meta.path), ...process.argv.slice(2)], { cwd: repository, env, detached: true, stdio: ["ignore", "ignore", "pipe"] })
     // A separate process group bounds even a blocked worker; SDK shutdown is
     // checked first by the worker, before this last-resort cleanup can hide leaks.
@@ -114,7 +124,7 @@ exec "$KIRO_LIVE_REAL" "$@"
     if (exit !== 0 || report.cases.some(row => row.result === "FAIL")) process.exitCode = 1
   } finally {
     killGroup()
-    process.removeListener("SIGINT", signal); process.removeListener("SIGTERM", signal)
+    process.removeListener("SIGINT", onInterrupt); process.removeListener("SIGTERM", onTerminate)
     rmSync(scratch, { recursive: true, force: true })
     if (snapshotConfiguration(home) !== before) {
       console.error("Real Kiro settings or agents changed; no automatic restore was attempted")
@@ -123,4 +133,4 @@ exec "$KIRO_LIVE_REAL" "$@"
   }
 }
 
-if (import.meta.main) await main().catch(error => { console.error(error instanceof Error ? error.message : "Live runner failed"); process.exitCode = 1 })
+if (import.meta.main) await main().catch(error => { console.error(error instanceof Error ? error.message : "Live runner failed"); if (!process.exitCode) process.exitCode = 1 })
