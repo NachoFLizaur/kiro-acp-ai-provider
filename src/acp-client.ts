@@ -1362,8 +1362,16 @@ export class ACPClient {
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
-    if (this.engine.id === "v3") {
-      if (this.options.agent && modeId !== this.getAgentName()) throw new KiroModeError()
+    if (this.engine.scopedTools && !this.options.agent) {
+      const generation = this.getSessionGeneration(sessionId)
+      this.assertSessionAction(sessionId, generation)
+      const result = await this.sendRequest("session/set_mode", { sessionId, modeId }) as { currentModeId?: unknown } | undefined
+      this.assertSessionAction(sessionId, generation)
+      if (result?.currentModeId === modeId) this.recordSessionMode(sessionId, modeId)
+      return
+    }
+    if (this.engine.id === "v3" && this.options.agent) {
+      if (modeId !== this.getAgentName()) throw new KiroModeError()
       this.assertSessionIdle(sessionId)
       const session = this.sessions.get(sessionId)
       if (!session) throw new KiroModeError()
