@@ -14,6 +14,7 @@ import * as fs from "node:fs"
 import * as http from "node:http"
 import { randomBytes } from "node:crypto"
 import { basename, dirname } from "node:path"
+import { ToolResultPager, PAGE_CHARS } from "./tool-result-pager"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { ToolExecuteResponse } from "./ipc-server"
 import { deriveToolTimeLimits } from "./tool-time-limit"
@@ -169,6 +170,8 @@ function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: str
 // ---------------------------------------------------------------------------
 
 class MCPBridgeServer {
+  private readonly resultReader = `read_tool_result_${randomBytes(8).toString("hex")}`
+  private readonly resultPager = new ToolResultPager(this.resultReader)
   private tools: MCPToolDefinition[]
   private readonly cwd: string
   private readonly toolsPath: string
@@ -272,11 +275,11 @@ class MCPBridgeServer {
       jsonrpc: "2.0",
       id: request.id,
       result: {
-        tools: this.tools.map((tool) => ({
+        tools: [...this.tools.map((tool) => ({
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
-        })),
+        })), ...(this.refreshOnCall ? [{ name: this.resultReader, description: "Read a retained page of this bridge's large tool result. IDs come from a previous result; pages are 1-based.", inputSchema: { type: "object", properties: { id: { type: "string" }, page: { type: "integer", minimum: 1 } }, required: ["id", "page"] } }] : [])],
       },
     }
   }
@@ -295,6 +298,7 @@ class MCPBridgeServer {
         this.ipcSecret = parsed.ipcSecret
       }
       this.laneGeneration = typeof parsed.laneGeneration === "string" ? parsed.laneGeneration : undefined
+      this.resultPager.setGeneration(this.laneGeneration)
       return Array.isArray(parsed.tools)
     } catch (err) {
       log("warn", `Failed to re-read tools file: ${err}`)
@@ -319,6 +323,10 @@ class MCPBridgeServer {
 
     const toolName = params.name
     const toolArgs = params.arguments ?? {}
+    if (this.refreshOnCall && toolName === this.resultReader) {
+      const result = this.resultPager.read(toolArgs.id, toolArgs.page)
+      return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: result.text }], isError: result.isError } }
+    }
 
     log("info", `Tool call: ${toolName}`, `args: [${Object.keys(toolArgs).join(", ")}]`)
 
@@ -331,7 +339,14 @@ class MCPBridgeServer {
       }
     }
 
-    return this.delegateToIPC(request.id, toolName, toolArgs, this.laneGeneration)
+    const generation = this.laneGeneration
+    const response = await this.delegateToIPC(request.id, toolName, toolArgs, generation)
+    if (this.refreshOnCall && response?.result) {
+      const result = response.result as MCPToolResult
+      const text = result.content.filter((block) => block.type === "text").map((block) => (block as { text: string }).text).join("\n")
+      if (text.length > PAGE_CHARS) return { ...response, result: { ...result, content: [{ type: "text", text: this.resultPager.first(text, generation) }, ...result.content.filter((block) => block.type !== "text")] } }
+    }
+    return response
   }
 
   updateTools(tools: MCPToolDefinition[], ipcPort?: number, ipcSecret?: string): void {
