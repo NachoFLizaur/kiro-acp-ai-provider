@@ -1,6 +1,6 @@
 import type { ACPClient, ACPClientOptions, ACPSession, PermissionRequest, EffortOptionsResult, Model, AvailableTool, SessionMetadata, SessionUpdate, SessionConfigOption } from "./acp-client"
 import { generateToollessAgentConfig } from "./agent-config"
-import { KiroACPError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON } from "./acp-errors"
+import { KiroACPError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON } from "./acp-errors"
 import { isAbsolute, join } from "node:path"
 import { kiroChatLogPath } from "./kiro-log-hint"
 
@@ -55,6 +55,10 @@ export class KiroModeError extends KiroACPError {
 interface V3InitializeResult { agentCapabilities: Record<string, unknown> }
 export class KiroSessionRestoreError extends KiroACPError {
   constructor(readonly sessionId: string) { super("Could not restore the configured agent mode", -1, { reason: KIRO_SESSION_RESTORE_REASON }) }
+}
+
+export class KiroBridgeError extends KiroACPError {
+  constructor(readonly sessionId: string) { super("The session's host-tool bridge disconnected", -1, { reason: KIRO_BRIDGE_REASON }) }
 }
 
 export const v2Engine: KiroEngine = {

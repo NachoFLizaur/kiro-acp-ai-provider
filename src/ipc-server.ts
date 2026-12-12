@@ -59,6 +59,7 @@ export interface IPCServerOptions {
 }
 
 export interface IPCServer {
+  cancelLane?(laneId: string): void
   start(): Promise<number>
   stop(): Promise<void>
   getPort(): number | null
@@ -110,6 +111,7 @@ function respond(res: http.ServerResponse, statusCode: number, body: unknown): v
 // ---------------------------------------------------------------------------
 
 interface PendingCallEntry {
+  laneId?: string
   resolve: (result: ToolExecuteResponse) => void
   reject: (error: Error) => void
   toolName: string
@@ -121,6 +123,10 @@ const MAX_PENDING_CALLS = 1_000
 const MAX_RETIRED_CALL_IDS = 1_000
 
 class IPCServerImpl implements IPCServer {
+  cancelLane(laneId: string): void {
+    for (const [id, call] of this.pendingCalls) if (call.laneId === laneId) this.cancelToolCall(id)
+    this.laneRouter.cancel(laneId)
+  }
   private server: http.Server | null = null
   private port: number | null = null
   private readonly host: string
@@ -352,7 +358,7 @@ class IPCServerImpl implements IPCServer {
         })
       }, this.callMs)
 
-      entry = { resolve, reject, toolName, timer }
+      entry = { resolve, reject, toolName, timer, laneId: typeof body.laneId === "string" ? body.laneId : undefined }
       this.pendingCalls.set(callId, entry)
     })
 

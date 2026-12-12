@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync
 import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
 import { getMcpServerName, mcpServerEntry, writeAgentConfig, writeV3AgentConfig, removeAgentConfig } from "./agent-config"
-import { v2Engine, v3Engine, bindEngine, KiroModeError, KiroSessionRestoreError, type KiroEngine } from "./kiro-engine"
+import { v2Engine, v3Engine, bindEngine, KiroModeError, KiroSessionRestoreError, KiroBridgeError, type KiroEngine } from "./kiro-engine"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
@@ -364,6 +364,7 @@ export class ACPClient {
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly modeErrors = new Map<string, KiroModeError>()
   private readonly restoreFailures = new Map<string, KiroSessionRestoreError>()
+  private readonly bridgeErrors = new Map<string, KiroBridgeError>()
   private readonly modeRestorations = new Map<string, { modeId?: unknown }>()
   private readonly loadedSessions = new Set<string>()
   private readonly sessions = new Map<string, ACPSession>()
@@ -672,6 +673,7 @@ export class ACPClient {
     this.metadata.clear()
     this.modeErrors.clear()
     this.restoreFailures.clear()
+    this.bridgeErrors.clear()
     this.modeRestorations.clear()
     this.loadedSessions.clear()
     this.sessions.clear()
@@ -946,8 +948,19 @@ export class ACPClient {
 
   /** @internal */
   canRecoverSessionLoad(error: unknown, sessionId: string): boolean {
+    if (error instanceof KiroBridgeError) return error.sessionId === sessionId
     if (error instanceof KiroSessionRestoreError) return error.sessionId === sessionId
     return !(error instanceof KiroModeError) && this.engine.isMissingSession(error, sessionId)
+  }
+
+  private failBridge(sessionId: string): void {
+    if (this.bridgeErrors.has(sessionId)) return
+    const error = new KiroBridgeError(sessionId)
+    this.bridgeErrors.set(sessionId, error)
+    const path = this.sessionBridgePaths.get(sessionId)
+    if (path) this.ipcServer?.cancelLane?.(path)
+    if (this.promptTokens.has(sessionId)) this.sendNotification("session/cancel", { sessionId })
+    this.rejectSessionPrompts(sessionId, error)
   }
 
   private validateSessionMode(session: ACPSession): void {
@@ -978,6 +991,7 @@ export class ACPClient {
     this.sessionUsage.delete(sessionId)
     this.modeRestorations.delete(sessionId)
     this.restoreFailures.delete(sessionId)
+    this.bridgeErrors.delete(sessionId)
     this.modeErrors.delete(sessionId)
     this.loadedSessions.delete(sessionId)
     this.loadingSessions.delete(sessionId)
@@ -1004,7 +1018,7 @@ export class ACPClient {
     if (error) throw error
   }
 
-  private sessionError(sessionId: string): Error | undefined { return this.modeErrors.get(sessionId) ?? this.restoreFailures.get(sessionId) }
+  private sessionError(sessionId: string): Error | undefined { return this.modeErrors.get(sessionId) ?? this.restoreFailures.get(sessionId) ?? this.bridgeErrors.get(sessionId) }
 
   private async waitForSession(sessionId: string, ready: () => boolean, timeoutMs = V3_CONFIG_WAIT_MS): Promise<void> {
     const done = () => ready() || !this.running || this.sessionError(sessionId) !== undefined ||
@@ -1371,7 +1385,7 @@ export class ACPClient {
 
   /** @internal */
   getSessionToolsFilePath(sessionId: string): string | undefined {
-    if (this.engine.id !== "v3" || !this.running || this.promptTokens.has(sessionId)) return undefined
+    if (this.engine.id !== "v3" || !this.running || this.promptTokens.has(sessionId) || this.bridgeErrors.has(sessionId)) return undefined
     return this.sessionBridgePaths.get(sessionId)
   }
 
@@ -1947,6 +1961,10 @@ export class ACPClient {
 
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
+    if (this.engine.id === "v3" && msg.method === "_kiro/mcp/status" && typeof params.sessionId === "string" && Array.isArray(params.servers)) {
+      const own = this.sessionMcpEntries.get(params.sessionId) ?? []
+      if (params.servers.some((server) => own.some((entry) => entry.name === server?.name) && ["failed", "disconnected", "error", "stopped"].includes(server?.status))) this.failBridge(params.sessionId)
+    }
     const mapped = this.engine.mapNotification?.(msg.method, params)
     if (mapped) {
       const sessionId = mapped.sessionId

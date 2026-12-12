@@ -17,7 +17,7 @@ import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } f
 import { createHash, randomBytes } from "node:crypto"
 import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
-import { KiroModeError, KiroSessionRestoreError, engineFor } from "./kiro-engine"
+import { KiroModeError, KiroSessionRestoreError, KiroBridgeError, engineFor } from "./kiro-engine"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
@@ -125,6 +125,7 @@ interface TurnCarry {
 }
 
 interface PendingTurnState {
+  failure?: Error
   sessionId: string
   promptPromise: Promise<{ stopReason: string }>
   pendingToolCalls: Map<string, PendingToolCall>
@@ -414,7 +415,7 @@ function formatReasonSuffix(reason: string | undefined): string {
 // ---------------------------------------------------------------------------
 
 function buildStreamError(err: unknown, env?: Record<string, string>): Error {
-  if (err instanceof KiroModeError || err instanceof KiroSessionRestoreError) return err
+  if (err instanceof KiroModeError || err instanceof KiroSessionRestoreError || err instanceof KiroBridgeError) return err
   if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) {
     return new KiroACPError(NOT_LOGGED_IN_MESSAGE, err.code, err.data)
   }
@@ -2514,6 +2515,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           await writer.close()
         })
         .catch(async (err: unknown) => {
+          const failedTurn = this.pendingTurns.get(sessionId)
+          if (err instanceof KiroBridgeError && streamClosed && failedTurn?.promptAbort === promptAbort) {
+            failedTurn.failure = err
+            this.config.turns?.release(promptAbort)
+            clearStallTimer()
+            return
+          }
           if (!streamClosed || this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) {
             this.pendingTurns.delete(sessionId)
             laneRouter?.unregister(sessionId)
@@ -2827,6 +2835,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const turn = this.pendingTurns.get(sessionId)
     if (!turn) {
       throw new Error(`No pending turn for session ${sessionId}`)
+    }
+    if (turn.failure) {
+      this.pendingTurns.delete(sessionId)
+      this.cleanupSessionToolsFile(sessionId)
+      return { stream: new ReadableStream<LanguageModelV3StreamPart>({ start(controller) { controller.enqueue({ type: "error", error: turn.failure! }); controller.close() } }) }
     }
 
     options = { ...options, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }
