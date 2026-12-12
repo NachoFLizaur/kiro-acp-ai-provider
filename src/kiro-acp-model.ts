@@ -14,12 +14,12 @@ import type {
   SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
 import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
-import { interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
+import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
@@ -135,6 +135,7 @@ interface PendingTurnState {
   affinityId?: string
   hostSessionId?: string
   conversationAffinity?: string
+  conversationPrefix?: { length: number; digest: string }
   /** Stall accounting carried across tool-call segments of the same turn. */
   stalledMs: number
   stallHint: string | undefined
@@ -557,6 +558,17 @@ function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
     }
   }
   return indexes.length > 0 ? indexes : lastUserIndex === undefined ? [] : [lastUserIndex]
+}
+
+function prefixDigest(hashes: string[]): string {
+  return createHash("sha256").update(JSON.stringify(hashes)).digest("hex")
+}
+
+function conversationPrefix(prompt: LanguageModelV3Prompt): PendingTurnState["conversationPrefix"] {
+  const end = prompt.findLastIndex((message, index) => message.role === "user" && !isToolMediaMessage(prompt, index))
+  if (end < 0) return undefined
+  const hashes = hashPromptMessages(prompt.slice(0, end + 1))
+  return { length: hashes.length, digest: prefixDigest(hashes) }
 }
 
 function hasReplayableHistory(prompt: LanguageModelV3Prompt): boolean {
@@ -1712,11 +1724,20 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
   ): { sessionId: string; state: PendingTurnState } | null {
     const host = hostSessionFromOptions(options)
-    const affinity = affinityFromOptions(options)
+    const affinity = affinityFromOptions(options) || undefined
+    const anonymousHashes = host === undefined && affinity === undefined ? hashPromptMessages(options.prompt) : []
     for (const [sessionId, state] of this.pendingTurns) {
+      const ownerAffinity = (state.conversationAffinity ?? state.affinityId) || undefined
       if (host !== undefined || state.hostSessionId !== undefined) {
         if (host !== state.hostSessionId) continue
-      } else if (affinity !== (state.conversationAffinity ?? state.affinityId)) continue
+      } else if (affinity !== undefined || ownerAffinity !== undefined) {
+        if (affinity !== ownerAffinity) continue
+      } else {
+        // Compare the query-prefix snapshot captured before prompt dispatch, before resolving anonymous IDs.
+        // Missing or shortened proof rejects; identity-bearing callers keep their host/affinity rule.
+        const prefix = state.conversationPrefix
+        if (!prefix || anonymousHashes.length < prefix.length || prefixDigest(anonymousHashes.slice(0, prefix.length)) !== prefix.digest) continue
+      }
       const pendingCallIds = new Set(state.pendingToolCalls.keys())
       const hasMatch = toolResults.some(r => pendingCallIds.has(r.toolCallId))
       if (hasMatch) return { sessionId, state }
@@ -2503,6 +2524,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       ...userQueryIndexes(options.prompt).filter(index => !deliveries.some(entry => entry.index === index)),
     ]
     const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes)
+    const prefix = conversationPrefix(options.prompt)
     let deliversInstructions = false
     let promptBlocks: ContentBlock[]
 
@@ -2568,6 +2590,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           affinityId: affinityFromOptions(options),
           hostSessionId: hostSessionFromOptions(options),
           conversationAffinity: affinityId,
+          conversationPrefix: prefix,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
@@ -2763,6 +2786,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           affinityId: turn.affinityId,
           hostSessionId: turn.hostSessionId,
           conversationAffinity: turn.conversationAffinity,
+          conversationPrefix: turn.conversationPrefix,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
