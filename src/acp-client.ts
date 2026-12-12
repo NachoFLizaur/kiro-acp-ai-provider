@@ -442,9 +442,12 @@ export class ACPClient {
       if (!(error instanceof KiroACPConnectionError) ||
         !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize") ||
         !/unexpected argument ['"]--agent-engine['"]/.test(this.stderrBuffer)) throw error
-      const toolless = this.startedToolless
-      await this.stop()
-      this.startedToolless = toolless
+      this.readline?.close()
+      this.readline = null
+      this.process = null
+      await this.ipcServer?.stop()
+      this.ipcServer = null
+      this.ipcPort = null
       return this.startProcess(toolsFilePath, false)
     }
   }

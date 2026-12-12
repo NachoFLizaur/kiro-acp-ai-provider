@@ -2,16 +2,20 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import * as childProcess from "node:child_process"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { ACPClient } from "../src/acp-client"
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
-function launch(rejection?: string, rpcError = false, exitCode = 2) {
+function launch(rejection?: string, rpcError = false, exitCode = 2, agent = false) {
   const cwd = mkdtempSync(join(tmpdir(), "v2-launch-"))
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }))
+  if (agent) {
+    const bridge = join(cwd, "node_modules/kiro-acp-ai-provider/dist")
+    mkdirSync(bridge, { recursive: true }); writeFileSync(join(bridge, "mcp-bridge.mjs"), "")
+  }
   const requests: any[] = []
   const spawn = spyOn(childProcess, "spawn").mockImplementation((_command, argv) => {
     const proc = new EventEmitter() as any
@@ -37,7 +41,7 @@ function launch(rejection?: string, rpcError = false, exitCode = 2) {
     return proc
   })
   cleanups.push(() => spawn.mockRestore())
-  const client = new ACPClient({ cwd, clientInfo: { name: "custom-host", version: "1" } })
+  const client = new ACPClient({ cwd, ...(agent ? { agent: "code" } : {}), clientInfo: { name: "custom-host", version: "1" } })
   cleanups.push(() => client.stop())
   return { client, spawn, requests }
 }
@@ -54,6 +58,21 @@ test("older CLIs retry once without an explicitly rejected engine argument", asy
   await h.client.start()
   expect(h.spawn.mock.calls.map((call) => call[1])).toEqual([["acp", "--agent-engine", "v2"], ["acp"]])
   expect(h.requests.filter((request) => request.method === "initialize")).toHaveLength(2)
+})
+
+test("an engine-flag retry preserves the caller's tracked tools file until stop", async () => {
+  const h = launch("error: unexpected argument '--agent-engine' found\n", false, 2, true)
+  const path = h.client.createSessionToolsFilePath("retry-tools")
+  const contents = JSON.stringify({ tools: [{ name: "echo", inputSchema: {} }] })
+  writeFileSync(path, contents)
+  h.client.startedToolless = true
+  await h.client.start(path)
+  expect(existsSync(path)).toBe(true)
+  expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ ...JSON.parse(contents), ipcPort: h.client.getIPCServer()!.getPort(), ipcSecret: h.client.getIPCServer()!.getSecret() })
+  expect(h.client.startedToolless).toBe(true)
+  expect(h.spawn).toHaveBeenCalledTimes(2)
+  await h.client.stop()
+  expect(existsSync(path)).toBe(false)
 })
 
 test("v2 does not retry when a different argument is rejected", async () => {
