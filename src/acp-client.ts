@@ -376,8 +376,8 @@ export class ACPClient {
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly sessionSafety = new Map<string, { confirmation?: string; pending?: { modeId?: unknown }; error?: Error; closing?: boolean }>()
   private readonly sessions = new Map<string, ACPSession>()
-  private newSessionNotifications: JsonRpcNotification[] = []
-  private newSessionNotificationOverflow = false
+  private readonly newSessionNotifications = new Map<string, JsonRpcNotification[] | null>()
+  private readonly forgottenSessionIds = new Set<string>()
   private readonly newSessionCreations = new Set<symbol>()
   private readonly newSessionRegistrations = new Map<string, symbol>()
   private readonly configUpdates = new Map<string, SessionConfigOption[]>()
@@ -716,8 +716,8 @@ export class ACPClient {
     this.sessionUsage.clear()
     this.logDirectory = undefined
     this.loadingSessions.clear()
-    this.newSessionNotifications = []
-    this.newSessionNotificationOverflow = false
+    this.newSessionNotifications.clear()
+    this.forgottenSessionIds.clear()
     this.newSessionCreations.clear()
     this.newSessionRegistrations.clear()
     this.promptCallbacks.clear()
@@ -791,7 +791,7 @@ export class ACPClient {
         throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
       }
       if (this.engine.scopedTools) {
-        if (this.sessionMcpEntries.has(session.sessionId) || this.sessions.has(session.sessionId) || this.loadingSessions.has(session.sessionId) || this.newSessionRegistrations.has(session.sessionId)) {
+        if (this.forgottenSessionIds.has(session.sessionId) || this.sessionMcpEntries.has(session.sessionId) || this.sessions.has(session.sessionId) || this.loadingSessions.has(session.sessionId) || this.newSessionRegistrations.has(session.sessionId)) {
           throw new KiroACPError("Session ID is already registered", -1)
         }
         registering = session.sessionId
@@ -804,12 +804,11 @@ export class ACPClient {
       }
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
       if (this.engine.scopedTools) {
-        if (this.newSessionNotificationOverflow) throw new KiroModeError()
+        const notifications = this.newSessionNotifications.get(session.sessionId)
+        if (notifications === null) throw new KiroModeError()
         this.loadingSessions.add(session.sessionId)
         try {
-          for (const notification of this.newSessionNotifications) {
-            if ((notification.params as { sessionId?: unknown })?.sessionId === session.sessionId) this.handleNotification(notification)
-          }
+          for (const notification of notifications ?? []) this.handleNotification(notification)
         } finally { this.loadingSessions.delete(session.sessionId) }
         if (this.newSessionRegistrations.get(session.sessionId) !== creation) throw new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON })
       }
@@ -822,18 +821,18 @@ export class ACPClient {
     } finally {
       if (registering !== undefined) {
         if (this.newSessionRegistrations.get(registering) === creation) this.newSessionRegistrations.delete(registering)
-        this.newSessionNotifications = this.newSessionNotifications.filter(notification => (notification.params as { sessionId?: unknown })?.sessionId !== registering)
+        this.newSessionNotifications.delete(registering)
       }
       this.newSessionCreations.delete(creation)
       if (this.newSessionCreations.size === 0) {
-        this.newSessionNotifications = []
-        this.newSessionNotificationOverflow = false
+        this.newSessionNotifications.clear()
       }
     }
   }
 
   // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
+    if (this.engine.scopedTools && this.forgottenSessionIds.has(sessionId)) throw new KiroModeError()
     this.assertSessionIdle(sessionId)
     const previousPath = this.engine.id === "v3" ? this.sessionBridgePaths.get(sessionId) : undefined
     const effectivePath = previousPath ?? toolsFilePath
@@ -1037,6 +1036,8 @@ export class ACPClient {
   }
 
   private forgetSession(sessionId: string): void {
+    this.forgottenSessionIds.add(sessionId)
+    this.newSessionNotifications.delete(sessionId)
     const path = this.sessionBridgePaths.get(sessionId)
     if (path) this.ipcServer?.cancelLane?.(path)
     if (this.toolsFilePath === path) this.toolsFilePath = null
@@ -2240,11 +2241,11 @@ export class ACPClient {
     const params = (msg.params ?? {}) as Record<string, unknown>
     if (this.engine.scopedTools && typeof params.sessionId === "string" &&
       !this.sessions.has(params.sessionId) && !this.loadingSessions.has(params.sessionId)) {
-      // Retain at most 128 updates through response processing and registration; overflow refuses creation.
-      // Outside a creation transaction, unknown and retired IDs cannot create session state.
-      if (this.newSessionCreations.size > 0) {
-        if (this.newSessionNotifications.length < 128) this.newSessionNotifications.push(msg)
-        else this.newSessionNotificationOverflow = true
+      if (this.newSessionCreations.size > 0 && !this.forgottenSessionIds.has(params.sessionId)) {
+        const notifications = this.newSessionNotifications.get(params.sessionId)
+        if (notifications === undefined) this.newSessionNotifications.set(params.sessionId, [msg])
+        else if (notifications && notifications.length < 128) notifications.push(msg)
+        else this.newSessionNotifications.set(params.sessionId, null)
       }
       return
     }

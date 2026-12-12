@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { failureFixture } from "./failure-fixtures"
 
-for (const state of ["forgotten", "reloaded"]) test(`retirement during steering cannot deliver into a ${state} session`, async () => {
+for (const state of ["forgotten", "replacement"]) test(`retirement during steering cannot deliver into a ${state} session`, async () => {
   const h = failureFixture({ engine: "v3" })
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
   let releaseSteering = () => {}
@@ -41,7 +41,7 @@ for (const state of ["forgotten", "reloaded"]) test(`retirement during steering 
     const resuming = model.doStream({ ...options, prompt })
     await entering
     await h.client.closeSession(sessionId)
-    if (state === "reloaded") await h.client.loadSession(sessionId)
+    if (state === "replacement") await h.client.createSession()
     releaseSteering()
     const result = await resuming.catch(error => error)
     if (result?.stream) for await (const _part of result.stream) {}

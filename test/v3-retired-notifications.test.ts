@@ -41,7 +41,7 @@ test("repair targets only the requested session", async () => {
   } finally { await h.dispose() }
 })
 
-test("unbounded pre-registration notifications refuse new sessions", async () => {
+test("foreign pre-registration notifications do not refuse unrelated sessions", async () => {
   const h = v3Harness()
   h.handle((m, p) => {
     if (m.method !== "session/new") return
@@ -51,8 +51,8 @@ test("unbounded pre-registration notifications refuse new sessions", async () =>
   })
   try {
     await h.client.start()
-    await expect(h.client.createSession()).rejects.toBeInstanceOf(Error)
-    expect(Reflect.get(h.client, "sessionSafety").size).toBe(0)
-    expect(Reflect.get(h.client, "newSessionNotifications")).toHaveLength(0)
+    expect((await h.client.createSession()).sessionId).toBe("new")
+    expect(Reflect.get(h.client, "sessionSafety").size).toBe(1)
+    expect(Reflect.get(h.client, "newSessionNotifications").size).toBe(0)
   } finally { await h.dispose() }
 })

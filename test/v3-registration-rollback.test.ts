@@ -18,7 +18,7 @@ test("rejected creations roll back their state without touching a sibling", asyn
     })
     for (let i = 0; i < 8; i++) await expect(h.client.createSession()).rejects.toBeInstanceOf(Error)
     for (let i = 0; i < names.length; i++) expect(Reflect.get(h.client, names[i]!).size).toBe(sizes[i])
-    expect(Reflect.get(h.client, "newSessionNotifications")).toHaveLength(0)
+    expect(Reflect.get(h.client, "newSessionNotifications").size).toBe(0)
     expect(Reflect.get(h.client, "newSessionRegistrations")?.size ?? 0).toBe(0)
     expect(h.client.getResidentSession(sibling.sessionId)).toBe(sibling)
   } finally { await h.dispose() }
