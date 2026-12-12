@@ -181,14 +181,16 @@ test("v3 sums credit summaries only and ignores invalid metering", () => {
   if (mapped?.kind === "turn") expect(mapped.metadata.meteringUsage).toEqual([{ unit: "credit", unitPlural: "credits", value: 0.03 }])
 })
 
-test("v3 filters loader updates structurally and retains bridge events titled Tool Load", () => {
+test("v3 filters loader updates structurally and retains bridge events titled Tool Load", async () => {
   const onUpdate = mock(() => {})
-  const client = new ACPClient({ cwd: process.cwd(), engine: "v3", onUpdate })
-  cleanups.push(() => client.stop())
+  const h = harness({ onUpdate })
+  const client = h.client
+  await client.start()
+  const { sessionId } = await client.createSession()
   const loader: SessionUpdate = { sessionUpdate: "tool_call", toolCallId: "loader", title: "Tool Load", kind: "other", status: "in_progress",
     rawInput: { id: "tool::bridge-q::q_echo" }, _meta: { kiro: { toolOrigin: "default" } },
   }
-  const update = (update: SessionUpdate) => dispatch(client, "session/update", { sessionId: "session", update })
+  const update = (update: SessionUpdate) => dispatch(client, "session/update", { sessionId, update })
   update(loader)
   update({ sessionUpdate: "tool_call_update", toolCallId: "loader", status: "completed", rawInput: loader.rawInput })
   expect(onUpdate).not.toHaveBeenCalled()
@@ -199,7 +201,7 @@ test("v3 filters loader updates structurally and retains bridge events titled To
   update({ ...loader, toolCallId: "ordinary-id", rawInput: { id: "document" } })
   update({ sessionUpdate: "tool_call_update", toolCallId: "loader", status: "completed" })
   expect(onUpdate).toHaveBeenCalledTimes(5)
-  expect(onUpdate.mock.calls[0]).toEqual(["session", bridge])
+  expect(onUpdate.mock.calls[0]).toEqual([sessionId, bridge])
 })
 
 test("v2 continues forwarding loader-shaped calls unchanged", () => {

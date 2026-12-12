@@ -368,6 +368,8 @@ export class ACPClient {
   private readonly modeRestorations = new Map<string, { modeId?: unknown; previousError?: KiroModeError; failed?: boolean }>()
   private readonly loadedSessions = new Set<string>()
   private readonly sessions = new Map<string, ACPSession>()
+  private newSessionNotifications: JsonRpcNotification[] = []
+  private newSessionNotificationOverflow = false
   private readonly configUpdates = new Map<string, SessionConfigOption[]>()
   private readonly configListeners = new Map<string, Set<() => void>>()
   private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
@@ -699,6 +701,8 @@ export class ACPClient {
     this.sessionUsage.clear()
     this.logDirectory = undefined
     this.loadingSessions.clear()
+    this.newSessionNotifications = []
+    this.newSessionNotificationOverflow = false
     this.promptCallbacks.clear()
     this.promptTokens.clear()
     this.toolsReadyListeners.clear()
@@ -757,17 +761,33 @@ export class ACPClient {
   }
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
-    const result = await this.sendRequest("session/new",
-      this.engine.newSessionParams(this.options.cwd, mcpServers, this.getAgentName()))
-    const session = result as ACPSession
-    if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
-      throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
+    try {
+      const result = await this.sendRequest("session/new",
+        this.engine.newSessionParams(this.options.cwd, mcpServers, this.getAgentName()))
+      const session = result as ACPSession
+      if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
+        throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
+      }
+      this.sessionMcpEntries.set(session.sessionId, mcpServers)
+      if (this.engine.scopedTools) {
+        if (this.newSessionNotificationOverflow) throw new KiroModeError()
+        this.loadingSessions.add(session.sessionId)
+        try {
+          for (const notification of this.newSessionNotifications) {
+            if ((notification.params as { sessionId?: unknown })?.sessionId === session.sessionId) this.handleNotification(notification)
+          }
+        } finally { this.loadingSessions.delete(session.sessionId) }
+      }
+      this.validateSessionMode(session)
+      this.cacheSession(session)
+      if (this.engine.scopedTools) this.ownedSessions.add(session.sessionId)
+      return session
+    } finally {
+      if (![...this.pending.values()].some(request => request.method === "session/new")) {
+        this.newSessionNotifications = []
+        this.newSessionNotificationOverflow = false
+      }
     }
-    this.sessionMcpEntries.set(session.sessionId, mcpServers)
-    this.validateSessionMode(session)
-    this.cacheSession(session)
-    if (this.engine.scopedTools) this.ownedSessions.add(session.sessionId)
-    return session
   }
 
   // Restate this session's recorded bridge unless a new tools file replaces it.
@@ -831,10 +851,10 @@ export class ACPClient {
     if (this.engine.id !== "v3" || !this.options.agent) return true
     // Kiro may omit its not-found notification after a profile disappears.
     const missing = this.agentConfigPath !== null && !existsSync(this.agentConfigPath)
-    if (!missing && this.modeErrors.size === 0) return true
+    if (!missing && (!sessionId || !this.modeErrors.has(sessionId))) return true
     this.setupAgentConfig()
-    const target = sessionId ?? this.modeErrors.keys().next().value
-    if (!target) return true
+    const target = sessionId
+    if (!target || !this.sessions.has(target)) return true
     const previous = this.modeErrors.get(target) ?? new KiroModeError()
     this.modeErrors.set(target, previous)
     this.modeRestorations.set(target, { previousError: previous })
@@ -2065,6 +2085,16 @@ export class ACPClient {
 
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
+    if (this.engine.scopedTools && typeof params.sessionId === "string" &&
+      !this.sessions.has(params.sessionId) && !this.loadingSessions.has(params.sessionId)) {
+      // Before a new-session reply, retain at most 128 updates; overflow refuses the new session.
+      // Outside that request window, unknown and retired IDs cannot create session state.
+      if ([...this.pending.values()].some(request => request.method === "session/new")) {
+        if (this.newSessionNotifications.length < 128) this.newSessionNotifications.push(msg)
+        else this.newSessionNotificationOverflow = true
+      }
+      return
+    }
     const mapped = this.engine.mapNotification?.(msg.method, params)
     if (mapped) {
       const sessionId = mapped.sessionId
