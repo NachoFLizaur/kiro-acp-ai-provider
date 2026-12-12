@@ -44,7 +44,7 @@ for (const metadata of [true, false]) test(`late v3 effort applies before prompt
     }
   })
   const model = new KiroACPLanguageModel("claude-haiku-5.5", { client: h.client, effort: "low", stall: { afterMs: 0 } })
-  const result = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] })
+  const result = await model.doStream({ headers: { "x-session-affinity": "effort-cache" }, prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] })
   for await (const _part of result.stream) {}
   const requests = h.processes[0]!.messages
   expect(requests.map((m) => m.method)).toEqual(["initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/prompt"])

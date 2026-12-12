@@ -15,7 +15,7 @@ test("abandonment clears every session container and instruction proof, not anot
     const token = h.client.openInstructionDelivery(a.sessionId, "instructions")
     h.client.acknowledgeInstructionDelivery(token, "end_turn")
     expect(h.client.needsInstructions(a.sessionId, "instructions")).toBe(false)
-    h.client.abandonSession(a.sessionId)
+    await h.client.abandonSession(a.sessionId)
     for (const name of names) {
       const container = Reflect.get(h.client, name)
       if (container instanceof Map || container instanceof Set) {

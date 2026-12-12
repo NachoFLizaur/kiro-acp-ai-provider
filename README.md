@@ -174,6 +174,8 @@ kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's op
 
 ## Utilities
 
+On v3, `await kiro.getClient().executeCommand(sessionId, "clear")` opens a replacement session, closes the old session/bridge and returns its new ID in `result.data.sessionId`. Callers must use that ID for later commands. v2 keeps its native clear behavior and session ID.
+
 Standalone functions that don't require a running provider:
 
 ```typescript

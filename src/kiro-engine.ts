@@ -27,6 +27,7 @@ export interface KiroEngine {
   }
   mapNotification?(method: string, params: Record<string, unknown>): EngineNotification | undefined
   isInternalToolCall?(update: SessionUpdate): boolean
+  historyCommand?(command: string, sessionId: string): { kind: "clear" } | { kind: "compact"; method: string; params: { sessionId: string } } | undefined
 }
 
 type EngineNotification =
@@ -221,6 +222,10 @@ export const v3Engine: KiroEngine = {
     return typeof input === "object" && input !== null && !Array.isArray(input) &&
       Object.keys(input).length === 1 && typeof (input as { id?: unknown }).id === "string" &&
       (input as { id: string }).id.startsWith("tool::")
+  },
+  historyCommand(command, sessionId) {
+    if (command === "compact") return { kind: "compact", method: "_kiro/session/compact", params: { sessionId } }
+    if (command === "clear") return { kind: "clear" }
   },
 }
 

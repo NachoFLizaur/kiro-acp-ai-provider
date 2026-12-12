@@ -1095,6 +1095,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       persistSession(this.client.getCwd(), sessionId, affinityId)
     } else {
       this.cleanupSessionToolsFile(sessionId)
+      if (engineFor(this.client).scopedTools) {
+        this.promptAborts.delete(sessionId)
+        this.sideSessions.delete(sessionId)
+        void this.client.abandonSession(sessionId)
+      }
     }
   }
 
@@ -1565,6 +1570,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return this.doStreamIsolated(options, this.childSessionKey(options) ?? affinityId ?? `child:${options.headers?.["x-parent-session-id"]}`)
     }
 
+    const reset = options.headers?.["x-session-reset"] === "true"
+    const superseded = engineFor(this.client).scopedTools && reset && affinityId ? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
     const toolResults = this.extractToolResults(options.prompt)
 
     if (toolResults.length > 0) {
@@ -1585,12 +1592,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     // Session reset: clear persisted mapping so acquireSession() creates a fresh session
-    const reset = options.headers?.["x-session-reset"] === "true"
     if (reset && affinityId) {
       clearPersistedSession(this.client.getCwd(), affinityId)
     }
 
-    return this.startFreshPrompt(options, reset)
+    return this.startFreshPrompt(options, reset, undefined, superseded)
   }
 
   // -------------------------------------------------------------------------
@@ -2629,6 +2635,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     reset = false,
     recoveryAbort?: AbortController,
+    superseded?: string,
   ): Promise<LanguageModelV3StreamResult> {
     const restartingProcess = hasLostProcess(this.client)
     const cancelled = (): boolean => engineFor(this.client).scopedTools && (recoveryAbort?.signal.aborted === true || options.abortSignal?.aborted === true)
@@ -2646,6 +2653,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const sessionAffinity = affinityFromOptions(options)
     const { session, created } = await this.acquireSession(options.tools, sessionAffinity, reset && engineFor(this.client).scopedTools, recoveryAbort?.signal)
+    if (superseded && superseded !== session.sessionId && engineFor(this.client).scopedTools) {
+      const old = this.pendingTurns.get(superseded)
+      const abort = old?.promptAbort ?? this.promptAborts.get(superseded)
+      if (abort) this.retireTurn(superseded, abort)
+      await this.client.closeSession(superseded)
+      this.cleanupSessionToolsFile(superseded)
+      this.promptAborts.delete(superseded)
+    }
     const cancelAcquisition = (): boolean => {
       if (!cancelled()) return false
       this.cleanupSessionToolsFile(session.sessionId)

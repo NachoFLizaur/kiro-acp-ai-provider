@@ -26,12 +26,13 @@ export function failureFixture(options: Partial<ACPClientOptions> = {}) {
     p.stdin.on("data", (chunk: Buffer) => {
       const m = JSON.parse(chunk.toString()); p.messages.push(m)
       if (handler(m, p)) return
-      if (m.method === "initialize") p.reply(m.id, { agentInfo: { name: "kiro-cli", version: "3.10.2" }, agentCapabilities: {} })
+      if (m.method === "initialize") p.reply(m.id, { agentInfo: { name: "kiro-cli", version: "3.10.2" }, agentCapabilities: options.engine === "v3" ? { sessionCapabilities: { close: {} } } : {} })
       if (m.method === "session/new") p.reply(m.id, { sessionId: `session-${++sessions}`,
         modes: { currentModeId: options.engine === "v3" ? m.params._meta.kiro.modeId : argv![argv!.indexOf("--agent") + 1], availableModes: [] },
         models: { currentModelId: "model", availableModels: [] },
         ...(options.engine === "v3" ? { configOptions: [{ id: "model", currentValue: "model", options: [] }] } : {}) })
       if (m.method === "session/prompt") p.reply(m.id, { stopReason: "end_turn" })
+      if (options.engine === "v3" && m.method === "session/close") p.reply(m.id, {})
       if (options.engine === "v3" && m.method === "session/load") p.reply(m.id, { sessionId: m.params.sessionId,
         modes: { currentModeId: client.getAgentName(), availableModes: [] }, models: { currentModelId: "model", availableModels: [] },
         configOptions: [{ id: "model", currentValue: "model", options: [] }] })

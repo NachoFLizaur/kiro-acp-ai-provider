@@ -352,6 +352,8 @@ export class ACPClient {
   private readonly options: ACPClientOptions
   private readonly engine: KiroEngine
   private logDirectory?: string
+  private supportsClose = false
+  private readonly ownedSessions = new Set<string>()
   private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
   private processClosed: Promise<void> = Promise.resolve()
@@ -597,6 +599,7 @@ export class ACPClient {
     const error = this.engine.checkInitialize(initResult)
     if (error) throw new KiroACPError(error, -1)
     this.logDirectory = this.engine.logDir(initResult)
+    this.supportsClose = !!(initResult.agentCapabilities?.sessionCapabilities as { close?: unknown } | undefined)?.close
     processFailed(this, false)
     return initResult
   }
@@ -672,6 +675,7 @@ export class ACPClient {
     this.modeRestorations.clear()
     this.loadedSessions.clear()
     this.sessions.clear()
+    this.ownedSessions.clear()
     for (const listeners of this.configListeners.values()) for (const listener of listeners) listener()
     this.configListeners.clear()
     this.configUpdates.clear()
@@ -744,6 +748,7 @@ export class ACPClient {
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
     this.validateSessionMode(session)
     this.cacheSession(session)
+    if (this.engine.scopedTools) this.ownedSessions.add(session.sessionId)
     return session
   }
 
@@ -840,6 +845,15 @@ export class ACPClient {
     if (!session || this.sessionError(sessionId)) return undefined
     this.validateSessionMode(session)
     return session
+  }
+
+  /** @internal */
+  async closeSession(sessionId: string): Promise<void> {
+    if (!this.engine.scopedTools) return
+    try {
+      if (this.promptTokens.has(sessionId)) this.sendNotification("session/cancel", { sessionId })
+      if (this.running && this.supportsClose && this.ownedSessions.has(sessionId)) await this.sendRequest("session/close", { sessionId }, V3_CONFIG_WAIT_MS)
+    } catch {} finally { this.forgetSession(sessionId) }
   }
 
   /** @internal */
@@ -948,6 +962,7 @@ export class ACPClient {
 
   private forgetSession(sessionId: string): void {
     const path = this.sessionBridgePaths.get(sessionId)
+    if (this.toolsFilePath === path) this.toolsFilePath = null
     if (path) this.removeSessionToolsFile(path)
     this.sessionBridgePaths.delete(sessionId)
     this.rejectSessionPrompts(sessionId, new KiroModeError())
@@ -956,6 +971,7 @@ export class ACPClient {
     this.metadata.delete(sessionId)
     this.instructionDelivery.forget(sessionId)
     this.sessions.delete(sessionId)
+    this.ownedSessions.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
     this.sessionTools.delete(sessionId)
     this.configUpdates.delete(sessionId)
@@ -971,7 +987,7 @@ export class ACPClient {
   }
 
   /** @internal */
-  abandonSession(sessionId: string): void { if (this.engine.scopedTools) this.forgetSession(sessionId) }
+  async abandonSession(sessionId: string): Promise<void> { if (this.engine.scopedTools) await this.closeSession(sessionId) }
 
   private rejectSessionPrompts(sessionId: string, error: Error): void {
     for (const [id, pending] of this.pending) {
@@ -1100,6 +1116,7 @@ export class ACPClient {
       if (!promptResult || typeof promptResult !== "object" || typeof promptResult.stopReason !== "string") {
         throw new KiroACPError("Invalid response from session/prompt: missing stopReason", -1)
       }
+      if (this.engine.scopedTools && this.sessions.has(sessionId)) this.ownedSessions.add(sessionId)
       return promptResult
     } finally {
       // Only the current prompt may clear its handler; callback swaps keep this token.
@@ -1234,12 +1251,25 @@ export class ACPClient {
   // Commands
   // -------------------------------------------------------------------------
 
+  /** Run a native command; v3 clear closes the old session and returns a replacement data.sessionId. @since 3.4.0 */
   async executeCommand(
     sessionId: string,
     command: string,
     args: Record<string, unknown> = {},
   ): Promise<CommandResult> {
-    const result = await this.sendRequest("_kiro.dev/commands/execute", {
+    const history = this.engine.historyCommand?.(command, sessionId)
+    if (history) this.assertSessionMode(sessionId)
+    if (history?.kind === "clear") {
+      const previous = this.sessionBridgePaths.get(sessionId)
+      const path = previous ? this.createSessionToolsFilePath(randomBytes(4).toString("hex")) : undefined
+      if (path) writeFileSync(path, readFileSync(previous!))
+      const entries = path ? this.mcpEntriesForToolsFile(path) : this.sessionMcpEntries.get(sessionId) ?? []
+      const session = await this.sendNewSession(entries)
+      if (path) this.sessionBridgePaths.set(session.sessionId, path)
+      await this.closeSession(sessionId)
+      return { success: true, message: "", data: { sessionId: session.sessionId } }
+    }
+    const result = await this.sendRequest(history?.method ?? "_kiro.dev/commands/execute", history?.params ?? {
       sessionId,
       command: { command, args },
     })
@@ -1247,7 +1277,7 @@ export class ACPClient {
     if (!commandResult || typeof commandResult !== "object" || typeof commandResult.success !== "boolean") {
       throw new KiroACPError("Invalid response from commands/execute: missing success field", -1)
     }
-    return commandResult
+    return history ? { ...commandResult, message: commandResult.message ?? "" } : commandResult
   }
 
   // -------------------------------------------------------------------------
