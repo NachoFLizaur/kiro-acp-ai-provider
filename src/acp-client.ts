@@ -336,6 +336,7 @@ interface PendingRequest {
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000 // 5 minutes (prompts can be long)
 const INITIALIZE_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 10_000
+const PROCESS_CLOSE_TIMEOUT_MS = 1_000
 
 /** One stdio MCP server entry in a `session/new` / `session/load` request. */
 export interface AcpStdioMcpServer {
@@ -349,6 +350,7 @@ export class ACPClient {
   private readonly options: ACPClientOptions
   private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
+  private processClosed: Promise<void> = Promise.resolve()
   private readline: ReadlineInterface | null = null
   private readlineClosed = true
   private nextId = 0
@@ -440,8 +442,13 @@ export class ACPClient {
       return await this.startProcess(toolsFilePath, true)
     } catch (error) {
       if (!(error instanceof KiroACPConnectionError) ||
-        !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize") ||
-        !/unexpected argument ['"]--agent-engine['"]/.test(this.stderrBuffer)) throw error
+        !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize")) throw error
+      // Read rejection stderr only after close; a missing close refuses retry after one second.
+      const closed = await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => resolve(false), PROCESS_CLOSE_TIMEOUT_MS)
+        void this.processClosed.then(() => { clearTimeout(timer); resolve(true) })
+      })
+      if (!closed || !/unexpected argument ['"]--agent-engine['"]/.test(this.stderrBuffer)) throw error
       this.readline?.close()
       this.readline = null
       this.process = null
@@ -493,6 +500,7 @@ export class ACPClient {
       shell: isWin, // resolve kiro-cli.exe / PATHEXT on Windows
       windowsHide: true, // no empty console window when the host has none (OpenCode 2 service)
     })
+    this.processClosed = new Promise(resolve => { this.process!.once("close", () => resolve()) })
 
     this.running = true
 

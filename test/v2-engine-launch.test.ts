@@ -9,10 +9,10 @@ import { ACPClient } from "../src/acp-client"
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
-function launch(rejection?: string, rpcError = false, exitCode = 2, agent = false) {
+function launch(rejection?: string, rpcError = false, exitCode = 2, options: { agent?: boolean; stderrAfterExit?: boolean; close?: boolean } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "v2-launch-"))
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }))
-  if (agent) {
+  if (options.agent) {
     const bridge = join(cwd, "node_modules/kiro-acp-ai-provider/dist")
     mkdirSync(bridge, { recursive: true }); writeFileSync(join(bridge, "mcp-bridge.mjs"), "")
   }
@@ -28,8 +28,15 @@ function launch(rejection?: string, rpcError = false, exitCode = 2, agent = fals
       requests.push(message)
       if (message.method !== "initialize") return
       if (rejection && argv?.includes("--agent-engine")) {
-        proc.stderr.write(rejection)
-        queueMicrotask(() => { proc.emit("exit", exitCode, null); proc.stdout.end() })
+        if (!options.stderrAfterExit) proc.stderr.write(rejection)
+        queueMicrotask(() => {
+          proc.emit("exit", exitCode, null); proc.stdout.end()
+          setImmediate(() => {
+            if (options.stderrAfterExit) proc.stderr.write(rejection)
+            proc.stderr.end()
+            if (options.close !== false) proc.emit("close", exitCode, null)
+          })
+        })
       } else if (rpcError) {
         proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "Unexpected initialize failure" } }) + "\n")
       } else {
@@ -41,7 +48,7 @@ function launch(rejection?: string, rpcError = false, exitCode = 2, agent = fals
     return proc
   })
   cleanups.push(() => spawn.mockRestore())
-  const client = new ACPClient({ cwd, ...(agent ? { agent: "code" } : {}), clientInfo: { name: "custom-host", version: "1" } })
+  const client = new ACPClient({ cwd, ...(options.agent ? { agent: "code" } : {}), clientInfo: { name: "custom-host", version: "1" } })
   cleanups.push(() => client.stop())
   return { client, spawn, requests }
 }
@@ -61,7 +68,7 @@ test("older CLIs retry once without an explicitly rejected engine argument", asy
 })
 
 test("an engine-flag retry preserves the caller's tracked tools file until stop", async () => {
-  const h = launch("error: unexpected argument '--agent-engine' found\n", false, 2, true)
+  const h = launch("error: unexpected argument '--agent-engine' found\n", false, 2, { agent: true })
   const path = h.client.createSessionToolsFilePath("retry-tools")
   const contents = JSON.stringify({ tools: [{ name: "echo", inputSchema: {} }] })
   writeFileSync(path, contents)
@@ -73,6 +80,18 @@ test("an engine-flag retry preserves the caller's tracked tools file until stop"
   expect(h.spawn).toHaveBeenCalledTimes(2)
   await h.client.stop()
   expect(existsSync(path)).toBe(false)
+})
+
+test("engine-flag rejection stderr can arrive after exit but before close", async () => {
+  const h = launch("error: unexpected argument '--agent-engine' found\n", false, 2, { stderrAfterExit: true })
+  await h.client.start()
+  expect(h.spawn.mock.calls.map(call => call[1])).toEqual([["acp", "--agent-engine", "v2"], ["acp"]])
+})
+
+test("engine-flag retry refuses incomplete stderr after a bounded close wait", async () => {
+  const h = launch("error: unexpected argument '--agent-engine' found\n", false, 2, { close: false })
+  await expect(h.client.start()).rejects.toThrow("code=2")
+  expect(h.spawn).toHaveBeenCalledTimes(1)
 })
 
 test("v2 does not retry when a different argument is rejected", async () => {
