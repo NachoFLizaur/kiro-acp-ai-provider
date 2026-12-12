@@ -49,7 +49,16 @@ export class SteeringLedger {
   }
 
   entries(key: string): readonly DeliveryEntry[] {
-    return this.conversations.get(key) ?? []
+    return this.touch(key) ?? []
+  }
+
+  private touch(key: string): DeliveryEntry[] | undefined {
+    const entries = this.conversations.get(key)
+    if (entries) {
+      this.conversations.delete(key)
+      this.conversations.set(key, entries)
+    }
+    return entries
   }
 
   matching(key: string, messages: UserMessage[]): readonly DeliveryEntry[] {
@@ -57,7 +66,7 @@ export class SteeringLedger {
   }
 
   record(key: string, message: UserMessage, client: ACPClient, sessionId: string, state: DeliveryState): DeliveryEntry {
-    let entries = this.conversations.get(key)
+    let entries = this.touch(key)
     if (!entries) {
       entries = []
       this.conversations.set(key, entries)

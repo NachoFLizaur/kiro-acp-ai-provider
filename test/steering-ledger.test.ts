@@ -27,6 +27,40 @@ test("the provider gives every model the same steering ledger", () => {
   expect(second.steeringLedger).toBe(first.steeringLedger)
 })
 
+for (const operation of ["read", "write"]) {
+  test(`evicts the least recently used conversation after a ${operation}`, () => {
+    const ledger = new SteeringLedger()
+    const client = new ACPClient({ cwd: "." })
+    const message = { index: 0, text: "continue", textOnly: true }
+    for (let index = 0; index < 128; index++) {
+      ledger.record(`conversation-${index}`, message, client, "session", "delivered")
+    }
+    if (operation === "read") ledger.entries("conversation-0")
+    else ledger.record("conversation-0", message, client, "session", "delivered")
+    ledger.record("new", message, client, "session", "delivered")
+    expect(ledger.entries("conversation-0")).toHaveLength(1)
+    expect(ledger.entries("conversation-1")).toEqual([])
+    expect(ledger.entries("new")).toHaveLength(1)
+  })
+}
+
+test("evicting pending records releases their injection subscriptions", () => {
+  const ledger = new SteeringLedger()
+  const client = new ACPClient({ cwd: "." })
+  const otherClient = new ACPClient({ cwd: "." })
+  const message = { index: 0, text: "continue", textOnly: true }
+  ledger.record("first", message, client, "session", "steered")
+  for (let index = 0; index < 128; index++) {
+    ledger.record(`conversation-${index}`, message, otherClient, "other", "delivered")
+  }
+  expect(Reflect.get(client, "steeringListeners").size).toBe(0)
+  ledger.record("new", message, client, "session", "steered")
+  for (let index = 1; index <= 256; index++) {
+    ledger.record("new", { ...message, index }, otherClient, "other", "delivered")
+  }
+  expect(Reflect.get(client, "steeringListeners").size).toBe(0)
+})
+
 test("matches wrapped text only at the same index without substring matches", () => {
   const ledger = new SteeringLedger()
   const client = new ACPClient({ cwd: "." })
