@@ -75,14 +75,10 @@ test("a holder blocks subsequent prompts after another client changes its mode",
       return true
     }
     if (m.method === "session/load") {
-      p.reply(m.id, { modes: { currentModeId: h.client.getAgentName() }, configOptions: v3ConfigOptions() })
-      return true
-    }
-    if (m.method === "session/set_mode") {
       h.processes[0]!.notify("session/update", { sessionId: "shared", update: { sessionUpdate: "config_option_update",
         configOptions: [{ id: "mode", currentValue: borrower.getAgentName(), options: [] }],
       } })
-      p.reply(m.id, { modes: { currentModeId: borrower.getAgentName() } })
+      p.reply(m.id, { modes: { currentModeId: borrower.getAgentName() }, configOptions: v3ConfigOptions() })
       return true
     }
     if (m.method === "session/prompt") {

@@ -33,3 +33,20 @@ test("a not-found mode signal cannot be ignored during initial load", async () =
     expect(h.client.getResidentSession("saved")).toBeUndefined()
   } finally { await h.dispose() }
 })
+
+for (const mode of ["vibe", undefined]) test(`a load reply without our mode is abandoned instead of repaired: ${mode}`, async () => {
+  const h = v3Harness()
+  h.handle((m, p) => {
+    if (m.method === "session/load") {
+      p.reply(m.id, { modes: mode ? { currentModeId: mode } : undefined, configOptions: v3ConfigOptions() })
+      return true
+    }
+    if (m.method === "session/set_mode") { p.reply(m.id, { currentModeId: h.client.getAgentName() }); return true }
+  })
+  try {
+    await h.client.start()
+    await expect(h.client.loadSession("saved")).rejects.toBeInstanceOf(KiroModeError)
+    expect(h.client.getResidentSession("saved")).toBeUndefined()
+    expect(h.processes[0]!.messages.filter(m => m.method === "session/set_mode")).toHaveLength(0)
+  } finally { await h.dispose() }
+})

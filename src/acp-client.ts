@@ -867,7 +867,6 @@ export class ACPClient {
       if (!session.sessionId) session.sessionId = sessionId
       if (session.sessionId !== sessionId && this.engine.scopedTools) throw new KiroModeError()
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
-      if (safety && this.options.agent) await this.confirmSessionMode(session)
       this.cacheSession(session)
       this.validateSessionMode(session)
       if (this.engine.scopedTools && effectivePath && mcpServers.length) this.sessionBridgePaths.set(session.sessionId, effectivePath)
@@ -894,7 +893,7 @@ export class ACPClient {
     return usable
   }
 
-  private async confirmSessionMode(session: ACPSession, modeId = this.getAgentName()!, force = false): Promise<void> {
+  private async confirmSessionMode(session: ACPSession, modeId: string): Promise<void> {
     const sessionId = session.sessionId
     const state = this.sessionSafety.get(sessionId)
     if (!state || state.error || state.closing) throw state?.error ?? new KiroModeError()
@@ -904,22 +903,18 @@ export class ACPClient {
       if (this.sessionSafety.get(sessionId) !== state || state.pending !== pending || state.error || state.closing) throw state.error ?? new KiroModeError()
     }
     try {
-      const modes = [session.modes?.currentModeId, session.configOptions?.find(option => option.id === "mode")?.currentValue, pending.modeId]
-      if (force || modes[0] !== modeId || modes.some(mode => mode !== undefined && mode !== modeId)) {
-        pending.modeId = undefined
-        this.sessionToolTags.delete(sessionId)
-        const result = await this.sendRequest("session/set_mode", { sessionId, modeId }, V3_CONFIG_WAIT_MS) as {
-          currentModeId?: unknown; modes?: { currentModeId?: unknown }; configOptions?: SessionConfigOption[]
-        } | undefined
-        assertPending()
-        const reported = [result?.currentModeId, result?.modes?.currentModeId, result?.configOptions?.find(option => option.id === "mode")?.currentValue].filter(mode => mode !== undefined)
-        if (reported.some(mode => mode !== modeId)) throw new KiroSessionRestoreError(sessionId)
-        if (reported.includes(modeId)) pending.modeId = modeId
-        await this.waitForSession(sessionId, () => pending.modeId !== undefined)
-        assertPending()
-        if (pending.modeId !== modeId) throw new KiroACPError(`Timed out waiting for mode confirmation after ${V3_CONFIG_WAIT_MS}ms`, -1)
-      }
+      pending.modeId = undefined
+      this.sessionToolTags.delete(sessionId)
+      const result = await this.sendRequest("session/set_mode", { sessionId, modeId }, V3_CONFIG_WAIT_MS) as {
+        currentModeId?: unknown; modes?: { currentModeId?: unknown }; configOptions?: SessionConfigOption[]
+      } | undefined
       assertPending()
+      const reported = [result?.currentModeId, result?.modes?.currentModeId, result?.configOptions?.find(option => option.id === "mode")?.currentValue].filter(mode => mode !== undefined)
+      if (reported.some(mode => mode !== modeId)) throw new KiroSessionRestoreError(sessionId)
+      if (reported.includes(modeId)) pending.modeId = modeId
+      await this.waitForSession(sessionId, () => pending.modeId !== undefined)
+      assertPending()
+      if (pending.modeId !== modeId) throw new KiroACPError(`Timed out waiting for mode confirmation after ${V3_CONFIG_WAIT_MS}ms`, -1)
       session.modes = { ...session.modes, currentModeId: modeId, availableModes: session.modes?.availableModes ?? [] }
       const options = this.configUpdates.get(sessionId) ?? session.configOptions
       if (options) session.configOptions = options.map(option => option.id === "mode" ? { ...option, currentValue: modeId } : option)
@@ -1379,7 +1374,7 @@ export class ACPClient {
       this.assertSessionIdle(sessionId)
       const session = this.sessions.get(sessionId)
       if (!session) throw new KiroModeError()
-      await this.confirmSessionMode(session, modeId, true)
+      await this.confirmSessionMode(session, modeId)
       return
     }
     await this.sendRequest("session/set_mode", { sessionId, modeId })
