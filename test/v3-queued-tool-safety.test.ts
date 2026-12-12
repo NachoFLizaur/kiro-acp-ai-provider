@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { v3Harness } from "./v3-fixtures"
 
-for (const failure of ["mode", "close", "bridge", "turn"]) test(`backpressured tool events recheck safety at delivery: ${failure}`, async () => {
+for (const failure of ["mode", "close", "bridge", "turn", "call"]) test(`backpressured tool events recheck safety at delivery: ${failure}`, async () => {
   const h = v3Harness()
   let reader: ReadableStreamDefaultReader<any> | undefined
   let restore = () => {}
@@ -32,6 +32,7 @@ for (const failure of ["mode", "close", "bridge", "turn"]) test(`backpressured t
     if (failure === "mode") h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
     else if (failure === "close") await h.client.closeSession(sessionId)
     else if (failure === "bridge") h.processes[0]!.notify("_kiro/mcp/status", { sessionId, servers: [{ name: server, status: "failed" }] })
+    else if (failure === "call") pending.mockReturnValue(false)
     else {
       Reflect.get(model, "promptAborts").set(sessionId, new AbortController())
       Reflect.get(model, "sessionToolsFiles").set(sessionId, { filePath: path, generation: "next" })

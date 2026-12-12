@@ -2001,6 +2001,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               const currentLane = this.sessionToolsFiles.get(sessionId)
               if (promptAbort.signal.aborted || this.discardedTurns.has(promptAbort) || this.promptAborts.get(sessionId) !== promptAbort ||
                 currentLane?.filePath !== laneId || currentLane?.generation !== laneGeneration) throw new Error("Tool turn is no longer active")
+              if (!this.client.getIPCServer()?.hasPendingCall(callId)) throw new Error("Tool call is no longer pending")
             } catch (error) {
               deliveryError ??= error
               blockedToolCalls.add(callId)
