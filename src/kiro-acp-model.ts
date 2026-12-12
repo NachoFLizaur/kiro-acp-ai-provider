@@ -1594,7 +1594,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (!this.config.affinityPrompts) return options
     const requestedAffinity = affinityFromOptions(options)
     const key = requestedAffinity && ((options.tools ?? []).length === 0 ? `${requestedAffinity}:ephemeral` : requestedAffinity)
-    const saved = key ? loadPersistedSession(this.client.getCwd(), key) : null
+    const saved = key && engineFor(this.client).id === "v3" ? loadPersistedSession(this.client.getCwd(), key) : null
     if (key && saved?.cleared === true) {
       this.config.affinityPrompts.set(key, [])
       persistSession(this.client.getCwd(), saved.kiroSessionId, key)
