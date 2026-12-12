@@ -801,12 +801,12 @@ export class ACPClient {
   }
 
   async steer(sessionId: string, text: string): Promise<boolean> {
-    const result = await this.sendRequest("_session/steer", { sessionId, message: text })
+    const result = await this.sendRequest("_session/steer", { sessionId, message: text }, 10_000)
     return typeof result === "object" && result !== null && (result as { queued?: unknown }).queued === true
   }
 
   async clearSteers(sessionId: string): Promise<void> {
-    await this.sendRequest("_session/steer/clear", { sessionId })
+    await this.sendRequest("_session/steer/clear", { sessionId }, 10_000)
   }
 
   onSteeringInjected(listener: (sessionId: string, text: string) => void): void {

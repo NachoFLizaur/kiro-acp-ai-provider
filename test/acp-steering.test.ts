@@ -8,7 +8,7 @@ describe("steering requests", () => {
       const send = mock(async () => response)
       ;(client as any).sendRequest = send
       expect(await client.steer("session", "user text")).toBe(response?.queued === true)
-      expect(send.mock.calls).toEqual([["_session/steer", { sessionId: "session", message: "user text" }]])
+      expect(send.mock.calls).toEqual([["_session/steer", { sessionId: "session", message: "user text" }, 10_000]])
     })
   }
 
@@ -17,7 +17,7 @@ describe("steering requests", () => {
     const send = mock(async () => ({ cleared: true }))
     ;(client as any).sendRequest = send
     await client.clearSteers("session")
-    expect(send.mock.calls).toEqual([["_session/steer/clear", { sessionId: "session" }]])
+    expect(send.mock.calls).toEqual([["_session/steer/clear", { sessionId: "session" }, 10_000]])
   })
 
   for (const code of [-32601, -32602, -32603]) {
