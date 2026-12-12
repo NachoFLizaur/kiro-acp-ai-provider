@@ -1,6 +1,8 @@
 import type { ACPClient, ACPClientOptions, ACPSession, PermissionRequest, EffortOptionsResult, Model, AvailableTool, SessionMetadata, SessionUpdate, SessionConfigOption } from "./acp-client"
 import { generateToollessAgentConfig } from "./agent-config"
 import { KiroACPError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON } from "./acp-errors"
+import { isAbsolute, join } from "node:path"
+import { kiroChatLogPath } from "./kiro-log-hint"
 
 export interface KiroEngine {
   readonly id: "v2" | "v3"
@@ -14,6 +16,7 @@ export interface KiroEngine {
   loadParams(sessionId: string, cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
   isMissingSession(error: unknown, sessionId: string): boolean
   isHeldElsewhere(error: unknown): boolean
+  stallLog(logDir?: string): { path: string; format: "text" | "jsonl" } | undefined
   checkSessionMode(session: ACPSession, agentName?: string): void
   permissionServerName(request: PermissionRequest): unknown
   config?: {
@@ -74,6 +77,7 @@ export const v2Engine: KiroEngine = {
   loadParams(sessionId, cwd, mcpServers) { return { sessionId, cwd, mcpServers } },
   isMissingSession() { return true },
   isHeldElsewhere() { return false },
+  stallLog() { return { path: kiroChatLogPath(), format: "text" } },
   checkSessionMode() {},
   permissionServerName(request) { return request?._meta?.mcpToolIdentity?.serverName },
 }
@@ -116,6 +120,9 @@ export const v3Engine: KiroEngine = {
     if (typeof error !== "object" || error === null) return false
     const response = error as { code?: unknown; data?: { errorType?: unknown } }
     return response.code === -32000 && response.data?.errorType === "SessionHeldElsewhereError"
+  },
+  stallLog(logDir) {
+    return logDir && isAbsolute(logDir) ? { path: join(logDir, "kiro.log"), format: "jsonl" } : undefined
   },
   checkSessionMode(session, agentName) {
     if (agentName && session.modes?.currentModeId !== agentName) throw new KiroModeError()

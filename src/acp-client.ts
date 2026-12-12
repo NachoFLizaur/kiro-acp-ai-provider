@@ -674,6 +674,7 @@ export class ACPClient {
     this.configListeners.clear()
     this.configUpdates.clear()
     this.sessionUsage.clear()
+    this.logDirectory = undefined
     this.loadingSessions.clear()
     this.promptCallbacks.clear()
     this.promptTokens.clear()
@@ -1303,6 +1304,11 @@ export class ACPClient {
     return this.engine.id
   }
 
+
+  /** @internal */
+  getStallLog(): { path: string; format: "text" | "jsonl" } | undefined {
+    return this.engine.stallLog(this.logDirectory)
+  }
 
   getAgentName(): string | undefined {
     if (!this.options.agent) return undefined

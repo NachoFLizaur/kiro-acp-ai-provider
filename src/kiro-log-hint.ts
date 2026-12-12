@@ -96,6 +96,7 @@ export async function readStallHint(
 export async function readStallHintDetail(
   sinceEpochMs: number,
   logPath: string = kiroChatLogPath(),
+  format: "text" | "jsonl" = "text",
 ): Promise<StallHintDetail | undefined> {
   try {
     const key = resolve(logPath)
@@ -107,9 +108,26 @@ export async function readStallHintDetail(
     }
     const tail = await reading
     if (tail === undefined) return undefined
-    return pickHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
+    return format === "jsonl" ? pickJsonHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
+      : pickHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
   } catch {
     return undefined
+  }
+}
+
+function pickJsonHintDetail(text: string, truncatedHead: boolean, sinceEpochMs: number): StallHintDetail | undefined {
+  const lines = text.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= (truncatedHead ? 1 : 0); i--) {
+    let entry: { timestamp?: unknown; level?: unknown; message?: unknown } | null
+    try { entry = JSON.parse(lines[i]!) } catch { continue }
+    if (!entry || typeof entry.level !== "string" || entry.level.toUpperCase() !== "ERROR" ||
+      typeof entry.timestamp !== "string" || typeof entry.message !== "string") continue
+    if (TIMESTAMP_PATTERN.exec(entry.timestamp)?.[0] !== entry.timestamp) continue
+    const timestamp = parseLeadingTimestamp(entry.timestamp)
+    if (timestamp === undefined || timestamp < sinceEpochMs) continue
+    const normalized = `${entry.timestamp} ERROR ${entry.message}`.replace(ANSI_PATTERN, "")
+      .replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim()
+    return { hint: truncate(normalized, STALL_HINT_MAX_CHARS), reason: stallReason(normalized) }
   }
 }
 
