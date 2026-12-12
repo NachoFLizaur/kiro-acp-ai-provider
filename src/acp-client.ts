@@ -489,7 +489,7 @@ export class ACPClient {
       return await this.startProcess(toolsFilePath, true)
     } catch (error) {
       if (this.engine.id === "v3") {
-        await this.stop()
+        await this.stopTransport()
         throw error
       }
       if (this.engine.id !== "v2" || !(error instanceof KiroACPConnectionError) ||
@@ -551,8 +551,8 @@ export class ACPClient {
 
     const args = this.engine.launchArgs(this.options, this.getAgentName(), pinEngine)
 
-    // A crash/error restart calls start() without releaseResources(). Proof
-    // must therefore change generation on every spawn, not just on stop().
+    // Every spawn changes delivery proof, including recovery that preserves crash markers.
+    // Cleanup alone does not establish proof for the replacement transport.
     this.instructionDelivery.advanceGeneration()
     this.process = childProcess.spawn("kiro-cli", args, {
       cwd: this.options.cwd,
@@ -658,6 +658,10 @@ export class ACPClient {
    * failure cannot skip the rest. Never throws.
    */
   async stop(): Promise<void> {
+    try { await this.stopTransport() } finally { forgetLostPrompts(this) }
+  }
+
+  private async stopTransport(): Promise<void> {
     const proc = this.process
     if (this.running && proc) {
       this.running = false
@@ -708,7 +712,6 @@ export class ACPClient {
       }
     }
     this.pending.clear()
-    forgetLostPrompts(this)
     this.metadata.clear()
     this.modeErrors.clear()
     this.restoreFailures.clear()
