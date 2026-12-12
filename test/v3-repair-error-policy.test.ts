@@ -8,7 +8,7 @@ import { failureFixture } from "./failure-fixtures"
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose() })
 
-for (const failure of ["error", "timeout"]) test(`failed repair surfaces the stable mode policy without prompting: ${failure}`, async () => {
+for (const failure of ["error", "timeout"]) test(`unsafe sessions are replaced without attempting repair: ${failure}`, async () => {
   const h = failureFixture({ engine: "v3" })
   cleanup.push(() => h.dispose())
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
@@ -25,12 +25,10 @@ for (const failure of ["error", "timeout"]) test(`failed repair surfaces the sta
     return true
   })
   const before = h.processes[0].messages.length
-  const error = await model.doStream(options).catch(error => error)
-  expect(error).toBeInstanceOf(KiroModeError)
-  expect(error.message).toBe("Kiro did not activate the configured agent mode")
-  expect(error.data.reason).toBe(KIRO_MODE_REASON)
-  expect(error.cause).toBeInstanceOf(KiroACPError)
-  expect(error.cause.message).toContain(failure === "error" ? "injected set_mode failure" : "session/set_mode")
-  expect(h.processes[0].messages.slice(before).some((m: any) => m.method === "session/prompt" || m.method === "session/new")).toBe(false)
+  for await (const _part of (await model.doStream(options)).stream) {}
+  expect(h.processes[0].messages.slice(before).some((m: any) => m.method === "session/set_mode")).toBe(false)
+  const prompts = h.processes[0].messages.slice(before).filter((m: any) => m.method === "session/prompt")
+  expect(prompts).toHaveLength(1)
+  expect(prompts[0].params.sessionId).not.toBe(sessionId)
   expect(h.client.getResidentSession(sessionId)).toBeUndefined()
 })

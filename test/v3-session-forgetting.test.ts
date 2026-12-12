@@ -6,7 +6,7 @@ test("abandonment clears every session container and instruction proof, not anot
   try {
     await h.client.start()
     const a = await h.client.createSession(), b = await h.client.createSession()
-    const names = ["metadata", "modeErrors", "restoreFailures", "bridgeErrors", "loadedSessions", "closingSessions", "loadingSessions", "sessions", "configUpdates", "sessionUsage", "sessionToolTags", "sessionBridgePaths", "sessionMcpEntries", "sessionTools", "modeRestorations", "ownedSessions", "promptCallbacks", "promptTokens"]
+    const names = ["metadata", "sessionSafety", "loadingSessions", "sessions", "configUpdates", "sessionUsage", "sessionToolTags", "sessionBridgePaths", "sessionMcpEntries", "sessionTools", "ownedSessions", "promptCallbacks", "promptTokens"]
     for (const name of names) {
       const container = Reflect.get(h.client, name)
       if (container instanceof Map) { container.set(a.sessionId, {}); container.set(b.sessionId, {}) }

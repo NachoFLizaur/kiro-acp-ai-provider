@@ -23,7 +23,7 @@ for (const failure of ["error", "timeout"]) test(`failed reload confirmation can
   const { sessionId } = await h.client.createSession()
   const error = await h.client.loadSession(sessionId).catch(error => error)
   expect(error).toBeInstanceOf(Error)
-  expect(h.client.canRecoverSessionLoad(error, sessionId)).toBe(false)
+  expect(h.client.canRecoverSessionLoad(error, sessionId)).toBe(true)
   expect(h.client.getResidentSession(sessionId)).toBeUndefined()
   await expect(h.client.prompt({ sessionId, prompt: [], onUpdate() {} })).rejects.toBeInstanceOf(Error)
 })
@@ -43,14 +43,13 @@ for (const operation of ["load", "repair", "config"]) test(`retired sessions can
   })
   await h.client.start()
   const { sessionId } = await h.client.createSession()
-  if (operation === "repair") h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
-  const running = (operation === "load" ? h.client.loadSession(sessionId) : operation === "repair" ? h.client.repairAgentMode(sessionId) : h.client.setModel(sessionId, "claude-haiku-4.5")).catch(error => error)
+  const running = (operation === "load" ? h.client.loadSession(sessionId) : operation === "repair" ? h.client.setMode(sessionId, h.client.getAgentName()!) : h.client.setModel(sessionId, "claude-haiku-4.5")).catch(error => error)
   for (let i = 0; i < 10 && !reply; i++) await Promise.resolve()
   expect(reply).toBeDefined()
   await h.client.abandonSession(sessionId)
   reply!()
   await running
-  for (const name of ["sessions", "loadedSessions", "modeErrors", "restoreFailures", "bridgeErrors", "configUpdates", "sessionMcpEntries", "modeRestorations"]) {
+  for (const name of ["sessions", "sessionSafety", "configUpdates", "sessionMcpEntries"]) {
     expect(Reflect.get(h.client, name).has(sessionId)).toBe(false)
   }
 })

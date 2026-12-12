@@ -17,7 +17,7 @@ test("late and foreign notifications cannot repopulate retired session state", a
         { kind: "session_usage", credits: [{ unit: "credit", usage: 1 }] },
         { kind: "context_usage", usagePercentage: 50 },
       ]) p.notify("session/update", { sessionId: id, update: { sessionUpdate: "session_info_update", _meta: { kiro } } })
-      for (const name of ["modeErrors", "restoreFailures", "bridgeErrors", "configUpdates", "sessionTools", "sessionToolTags", "sessionUsage", "metadata"]) {
+      for (const name of ["sessionSafety", "configUpdates", "sessionTools", "sessionToolTags", "sessionUsage", "metadata"]) {
         expect(Reflect.get(h.client, name).has(id)).toBe(false)
       }
     }
@@ -52,7 +52,7 @@ test("unbounded pre-registration notifications refuse new sessions", async () =>
   try {
     await h.client.start()
     await expect(h.client.createSession()).rejects.toBeInstanceOf(Error)
-    expect(Reflect.get(h.client, "modeErrors").size).toBe(0)
+    expect(Reflect.get(h.client, "sessionSafety").size).toBe(0)
     expect(Reflect.get(h.client, "newSessionNotifications")).toHaveLength(0)
   } finally { await h.dispose() }
 })

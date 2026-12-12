@@ -7,7 +7,7 @@ test("rejected creations roll back their state without touching a sibling", asyn
     await h.client.start()
     const sibling = await h.client.createSession()
     let attempt = 0
-    const names = ["sessions", "ownedSessions", "sessionMcpEntries", "modeErrors", "bridgeErrors", "restoreFailures", "configUpdates", "sessionTools", "sessionToolTags", "metadata", "sessionUsage", "loadingSessions", "modeRestorations"]
+    const names = ["sessions", "ownedSessions", "sessionMcpEntries", "sessionSafety", "configUpdates", "sessionTools", "sessionToolTags", "metadata", "sessionUsage", "loadingSessions"]
     const sizes = names.map(name => Reflect.get(h.client, name).size)
     h.handle((m, p) => {
       if (m.method !== "session/new") return

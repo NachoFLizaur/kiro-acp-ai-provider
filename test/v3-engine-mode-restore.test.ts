@@ -38,7 +38,7 @@ test.each(["reply", "current_mode_update", "config_option_update"])("v3 restores
   const session = await h.client.loadSession("saved")
   expect(session.modes.currentModeId).toBe(h.client.getAgentName()!)
   h.processes[0]!.notify("_kiro/customAgent/not_found", { sessionId: "saved", requestedAgent: "code-old", fallbackAgent: "vibe" })
-  await expect(h.client.prompt({ sessionId: "saved", prompt: [], onUpdate() {} })).resolves.toEqual({ stopReason: "end_turn" })
+  await expect(h.client.prompt({ sessionId: "saved", prompt: [], onUpdate() {} })).rejects.toBeInstanceOf(KiroModeError)
   expect(h.processes[0]!.messages.filter((m) => m.method === "session/cancel")).toHaveLength(0)
 })
 
@@ -61,11 +61,6 @@ for (const failure of ["error", "foreign"]) test(`v3 handles mode restoration ${
     { role: "assistant", content: [{ type: "text", text: "Remembered" }] },
     { role: "user", content: [{ type: "text", text: "What did I say?" }] },
   ] })
-  if (failure === "error") {
-    await expect(running).rejects.toMatchObject({ code: -32603, message: "Mode unavailable" })
-    expect(h.processes[0]!.messages.some(m => m.method === "session/new" || m.method === "session/prompt")).toBe(false)
-    return
-  }
   const result = await running
   for await (const _part of result.stream) {}
   const requests = h.processes[0]!.messages

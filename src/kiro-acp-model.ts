@@ -2327,7 +2327,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
        v3 failures cancel those calls; v2 keeps its existing tool path. */
     const sessionAllowsTools = (): boolean => {
       if (!engineFor(this.client).scopedTools) return true
-      try { this.client.assertSessionMode(sessionId); return true } catch { return false }
+      return this.client.sessionUsable(sessionId, "tool")
     }
 
     const flushToolCalls = async (): Promise<void> => {

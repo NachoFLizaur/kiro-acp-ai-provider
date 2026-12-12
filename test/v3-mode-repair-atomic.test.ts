@@ -24,7 +24,7 @@ for (const failure of ["error", "timeout"]) test(`mode repair remains fail-close
   expect(h.processes[0]!.messages.filter(m => m.method === "session/prompt")).toHaveLength(0)
 })
 
-test("a parallel prompt cannot pass an unconfirmed mode repair", async () => {
+test("a parallel prompt cannot pass an unconfirmed mode switch", async () => {
   const h = v3Harness()
   cleanups.push(() => h.dispose())
   let confirm: (() => void) | undefined
@@ -35,13 +35,12 @@ test("a parallel prompt cannot pass an unconfirmed mode repair", async () => {
   })
   await h.client.start()
   const { sessionId } = await h.client.createSession()
-  h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
-  const repairing = h.client.repairAgentMode(sessionId)
+  const repairing = h.client.setMode(sessionId, h.client.getAgentName()!)
   expect(confirm).toBeDefined()
   const resident = h.client.getResidentSession(sessionId)
   const parallel = await h.client.prompt({ sessionId, prompt: [], onUpdate() {} }).catch(error => error)
   confirm!()
-  expect(await repairing).toBe(true)
+  await repairing
   expect(resident).toBeUndefined()
   expect(parallel).toBeInstanceOf(KiroModeError)
   await expect(h.client.prompt({ sessionId, prompt: [], onUpdate() {} })).resolves.toEqual({ stopReason: "end_turn" })

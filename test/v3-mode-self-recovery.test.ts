@@ -6,7 +6,7 @@ import { KiroModeError } from "../src/kiro-engine"
 import { failureFixture } from "./failure-fixtures"
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
-test.each(["restore", "fork", "fail"])("v3 repairs a prior mode violation once before prompting (%s)", async (kind) => {
+test.each(["restore", "fork", "fail"])("v3 abandons a prior mode violation before prompting (%s)", async (kind) => {
   const h = failureFixture({ engine: "v3" }); cleanup.push(() => h.dispose())
   let fresh = 0
   h.handle((m, p) => {
@@ -25,7 +25,7 @@ test.each(["restore", "fork", "fail"])("v3 repairs a prior mode violation once b
     expect(existsSync(path)).toBe(true)
     const prompts = h.processes[0].messages.filter((m: any) => m.method === "session/prompt")
     expect(prompts).toHaveLength(2)
-    expect(prompts[1].params.sessionId === "session-1").toBe(kind === "restore")
+    expect(prompts[1].params.sessionId).not.toBe("session-1")
   }
-  expect(h.processes[0].messages.filter((m: any) => m.method === "session/set_mode")).toHaveLength(1)
+  expect(h.processes[0].messages.filter((m: any) => m.method === "session/set_mode")).toHaveLength(0)
 })

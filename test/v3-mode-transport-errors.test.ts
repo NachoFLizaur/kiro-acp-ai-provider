@@ -22,7 +22,7 @@ for (const error of [new KiroACPConnectionError("connection lost"), new KiroACPE
     const send = spyOn(h.client as any, "sendRequest").mockImplementation((method, ...args) => method === "session/set_mode" ? Promise.reject(error) : original.call(h.client, method, ...args))
     cleanup.push(() => send.mockRestore())
     await expect(h.client.loadSession("saved")).rejects.toBe(error)
-    expect(h.client.canRecoverSessionLoad(error, "saved")).toBe(false)
+    expect(h.client.canRecoverSessionLoad(error, "saved")).toBe(!(error instanceof KiroACPConnectionError))
   })
 }
 
@@ -46,5 +46,5 @@ test("an absent confirmation times out without becoming an explicit mismatch", a
   const error = await h.client.loadSession("saved").catch(error => error)
   expect(error).toBeInstanceOf(KiroACPError)
   expect(error).not.toBeInstanceOf(KiroSessionRestoreError)
-  expect(h.client.canRecoverSessionLoad(error, "saved")).toBe(false)
+  expect(h.client.canRecoverSessionLoad(error, "saved")).toBe(true)
 })

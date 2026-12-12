@@ -30,8 +30,8 @@ for (const scenario of ["foreign-session", "failed-mode", "restore-failure", "fo
   const { h, request, invoke } = await setup()
   request.options[0].kind = kind
   if (scenario === "foreign-session") request.sessionId = "foreign"
-  if (scenario === "failed-mode") (h.client as any).modeErrors.set(request.sessionId, new Error("mode"))
-  if (scenario === "restore-failure") (h.client as any).restoreFailures.set(request.sessionId, new Error("restore"))
+  if (scenario === "failed-mode") (h.client as any).invalidateSession(request.sessionId, new Error("mode"))
+  if (scenario === "restore-failure") (h.client as any).invalidateSession(request.sessionId, new Error("restore"))
   if (scenario === "foreign-tool") request._meta.kiro.toolId = "foreign"
   if (scenario === "mcp") request._meta.kiro.mcpTool = { identity: { serverName: "foreign" } }
   if (scenario === "legacy-mcp") request._meta.mcpToolIdentity = { serverName: "foreign" }

@@ -25,9 +25,9 @@ test("mode-repair and protocol diagnostics retain JSONL output and tolerate writ
     expect(await h.client.repairAgentMode(sessionId)).toBe(false)
     const records = readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line))
     expect(records.some(record => record.protocol === "invalid-notification")).toBe(true)
-    expect(records.some(record => record.repair === sessionId)).toBe(true)
+    expect(records.some(record => record.abandoned === sessionId)).toBe(true)
     process.env.KIRO_ACP_DEBUG_FILE = h.cwd
-    expect(await h.client.repairAgentMode(sessionId)).toBe(false)
+    expect(await h.client.repairAgentMode(sessionId)).toBe(true)
   } finally {
     if (previous === undefined) delete process.env.KIRO_ACP_DEBUG_FILE
     else process.env.KIRO_ACP_DEBUG_FILE = previous

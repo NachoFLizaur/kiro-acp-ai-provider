@@ -15,9 +15,10 @@ test("missing v3 profiles are restored without depending on a not-found notifica
     const session = await h.client.createSession()
     const path = join(h.cwd, ".kiro", "agents", `${h.client.getAgentName()}.json`)
     unlinkSync(path)
-    expect(await h.client.repairAgentMode(session.sessionId)).toBe(true)
+    expect(await h.client.repairAgentMode(session.sessionId)).toBe(false)
     expect(existsSync(path)).toBe(true)
-    expect(h.processes[0]!.messages.filter(m => m.method === "session/set_mode")).toHaveLength(1)
+    expect(h.processes[0]!.messages.filter(m => m.method === "session/set_mode")).toHaveLength(0)
+    expect(h.client.getResidentSession(session.sessionId)).toBeUndefined()
   } finally { await h.dispose() }
 })
 

@@ -33,7 +33,7 @@ for (const failure of ["bridgeErrors", "restoreFailures"]) test(`permissions fai
     const session = await h.client.createSessionWithToolsPath(h.client.createSessionToolsFilePath("permission"))
     const sessionId = session.sessionId
     const entry = Reflect.get(h.client, "sessionMcpEntries").get(sessionId)[0]
-    Reflect.get(h.client, failure).set(sessionId, failure === "bridgeErrors" ? new KiroBridgeError(sessionId) : new KiroSessionRestoreError(sessionId))
+    Reflect.get(h.client, "invalidateSession").call(h.client, sessionId, failure === "bridgeErrors" ? new KiroBridgeError(sessionId) : new KiroSessionRestoreError(sessionId))
     h.processes[0]!.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 100, method: "session/request_permission", params: {
       sessionId, toolCall: { toolCallId: "call" }, options: [{ optionId: "accept", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }],
       _meta: { kiro: { mcpTool: { identity: { serverName: entry.name } } } },

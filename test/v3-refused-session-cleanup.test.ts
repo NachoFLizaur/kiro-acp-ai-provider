@@ -38,7 +38,7 @@ for (const failure of ["reply", "after-create"]) test(`refused fresh sessions ar
     expect(messages.filter((m: any) => m.method === "session/close").map((m: any) => m.params.sessionId)).toEqual(["refused-1", "refused-2", "refused-3"])
     expect(messages.filter((m: any) => m.method === "session/prompt")).toHaveLength(0)
     expect(paths.every(path => !existsSync(path))).toBe(true)
-    for (const name of ["sessions", "ownedSessions", "sessionMcpEntries", "sessionBridgePaths", "modeErrors", "restoreFailures", "sessionToolsFiles"]) {
+    for (const name of ["sessions", "ownedSessions", "sessionMcpEntries", "sessionBridgePaths", "sessionSafety", "sessionToolsFiles"]) {
       expect(Reflect.get(h.client, name).size).toBe(0)
     }
   } finally { restore(); await h.dispose() }
