@@ -29,6 +29,7 @@ import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
 import { subClientsChanged } from "./subclient-lifecycle"
 import { hasLostProcess } from "./client-failure"
+import { clientEnvironment } from "./client-environment"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -410,7 +411,8 @@ function formatReasonSuffix(reason: string | undefined): string {
  * `data.reason === KIRO_NOT_LOGGED_IN_REASON` so in-process consumers can
  * recognize it without matching text.
  */
-function buildStreamError(err: unknown): Error {
+function buildStreamError(err: unknown, env?: Record<string, string>): Error {
+  if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) return err
   // -32603 is the GENERIC JSON-RPC "Internal error", NOT a token-expiry signal.
   // Only claim an auth problem when kiro-cli itself reports NOT logged in (per
   // the whoami --format json detection rule in kiro-auth); otherwise surface
@@ -425,7 +427,7 @@ function buildStreamError(err: unknown): Error {
      * installed, logged-out result permits logout wording and the marker;
      * authenticated, inconclusive or missing-CLI results keep the generic error.
      */
-    const auth = verifyAuth()
+    const auth = verifyAuth({ env })
     if (auth.installed && !auth.authenticated && !auth.inconclusive) {
       const originalData = typeof err.data === "object" && err.data !== null ? err.data : {}
       return new KiroACPError(
@@ -2406,7 +2408,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             })
           }
 
-          writePart({ type: "error", error: buildStreamError(err) })
+          writePart({ type: "error", error: buildStreamError(err, clientEnvironment(this.client)) })
 
           removeAbortListener()
 

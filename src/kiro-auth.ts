@@ -2,6 +2,7 @@ import { existsSync } from "node:fs"
 import { execFile, execFileSync } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { createHash } from "node:crypto"
 
 export interface AuthStatus {
   installed: boolean
@@ -26,6 +27,8 @@ export interface AuthStatus {
  * @since 3.3.0
  */
 export interface VerifyAuthOptions {
+  /** Environment overrides, memoized separately from the default account. @since 3.4.0 */
+  env?: Record<string, string>
   /**
    * Skip a warm memo and run a new probe. A probe already in flight is joined
    * rather than duplicated. The result replaces the memo shared with the sync
@@ -45,6 +48,18 @@ const WHOAMI_TIMEOUT_MS = 10000
 // TTL is short so a real login/logout is reflected almost immediately.
 const AUTH_CACHE_TTL_MS = 5000
 let authCache: { value: AuthStatus; expiresAt: number } | null = null
+interface EnvMemo { value?: AuthStatus; expiresAt: number; inflight?: Promise<AuthStatus> }
+const envMemos = new Map<string, EnvMemo>()
+const MAX_ENV_MEMOS = 32
+
+function envMemo(env: Record<string, string>): EnvMemo {
+  const key = createHash("sha256").update(JSON.stringify(Object.entries(env).sort(([a], [b]) => a.localeCompare(b)))).digest("hex")
+  const entry = envMemos.get(key) ?? { expiresAt: 0 }
+  envMemos.delete(key)
+  envMemos.set(key, entry)
+  if (envMemos.size > MAX_ENV_MEMOS) envMemos.delete(envMemos.keys().next().value!)
+  return entry
+}
 
 /**
  * Drop the memoized verifyAuth()/verifyAuthAsync() result so the next call
@@ -53,6 +68,7 @@ let authCache: { value: AuthStatus; expiresAt: number } | null = null
  */
 export function resetAuthCache(): void {
   authCache = null
+  envMemos.clear()
 }
 
 /**
@@ -181,8 +197,8 @@ function deriveWhoamiStep(outcome: ExecOutcome): { authenticated: boolean; incon
 }
 
 /** Token-file step: report the path only when the file exists. */
-function deriveTokenPath(): string | undefined {
-  const tokenPath = join(homedir(), ".aws", "sso", "cache", "kiro-auth-token.json")
+function deriveTokenPath(env?: Record<string, string>): string | undefined {
+  const tokenPath = join(env?.HOME ?? env?.USERPROFILE ?? homedir(), ".aws", "sso", "cache", "kiro-auth-token.json")
   return existsSync(tokenPath) ? tokenPath : undefined
 }
 
@@ -191,11 +207,12 @@ function deriveTokenPath(): string | undefined {
  * throw path execFileSync attaches captured stdout/stderr to the error, so
  * they are read from the error object and coerced into the outcome.
  */
-function execSyncOutcome(args: readonly string[], timeoutMs: number): ExecOutcome {
+function execSyncOutcome(args: readonly string[], timeoutMs: number, env?: Record<string, string>): ExecOutcome {
   try {
     const stdout = execFileSync("kiro-cli", args as string[], {
       stdio: ["pipe", "pipe", "pipe"],
       timeout: timeoutMs,
+      ...(env ? { env: { ...process.env, ...env } } : {}),
       shell: process.platform === "win32", // resolve kiro-cli.exe / PATHEXT on Windows
       windowsHide: true, // no empty console window when the host has none
     }).toString()
@@ -217,13 +234,14 @@ function execSyncOutcome(args: readonly string[], timeoutMs: number): ExecOutcom
  * surfaces as `signal: "SIGTERM"`, which isTimeoutError already classifies.
  * Never rejects.
  */
-function execAsyncOutcome(args: readonly string[], timeoutMs: number): Promise<ExecOutcome> {
+function execAsyncOutcome(args: readonly string[], timeoutMs: number, env?: Record<string, string>): Promise<ExecOutcome> {
   return new Promise((resolve) => {
     execFile(
       "kiro-cli",
       args as string[],
       {
         timeout: timeoutMs,
+        ...(env ? { env: { ...process.env, ...env } } : {}),
         shell: process.platform === "win32", // win32 PATHEXT resolution; must match the sync probe
         windowsHide: true, // no empty console window when the host has none (OpenCode 2 service)
       },
@@ -243,61 +261,57 @@ function execAsyncOutcome(args: readonly string[], timeoutMs: number): Promise<E
  * AuthStatus. Factored out of verifyAuth so the cache covers every return path.
  * Thin sync driver over the shared derive* decision helpers.
  */
-function probeAuth(): AuthStatus {
-  const versionStep = deriveVersionStep(execSyncOutcome(["--version"], VERSION_TIMEOUT_MS))
+function probeAuth(env?: Record<string, string>): AuthStatus {
+  const versionStep = deriveVersionStep(execSyncOutcome(["--version"], VERSION_TIMEOUT_MS, env))
   if (!versionStep.installed) return { installed: false, authenticated: false }
 
   const whoamiStep = deriveWhoamiStep(
-    execSyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS),
+    execSyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS, env),
   )
 
-  return assembleStatus(versionStep, whoamiStep)
+  return assembleStatus(versionStep, whoamiStep, env)
 }
 
 /**
  * Async twin of probeAuth: identical decisions via the same derive* helpers,
  * but the spawns go through the non-blocking execFile adapter. Never rejects.
  */
-async function probeAuthAsync(): Promise<AuthStatus> {
-  const versionStep = deriveVersionStep(await execAsyncOutcome(["--version"], VERSION_TIMEOUT_MS))
+async function probeAuthAsync(env?: Record<string, string>): Promise<AuthStatus> {
+  const versionStep = deriveVersionStep(await execAsyncOutcome(["--version"], VERSION_TIMEOUT_MS, env))
   if (!versionStep.installed) return { installed: false, authenticated: false }
 
   const whoamiStep = deriveWhoamiStep(
-    await execAsyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS),
+    await execAsyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS, env),
   )
 
-  return assembleStatus(versionStep, whoamiStep)
+  return assembleStatus(versionStep, whoamiStep, env)
 }
 
 /** Final AuthStatus for an installed kiro-cli; `inconclusive` is only ever present as `true`. */
 function assembleStatus(
   versionStep: { version?: string },
   whoamiStep: { authenticated: boolean; inconclusive?: true },
+  env?: Record<string, string>,
 ): AuthStatus {
   return {
     installed: true,
     authenticated: whoamiStep.authenticated,
     ...(whoamiStep.inconclusive ? { inconclusive: true as const } : {}),
     version: versionStep.version,
-    tokenPath: deriveTokenPath(),
+    tokenPath: deriveTokenPath(env),
   }
 }
 
-/**
- * Check whether kiro-cli is installed and the user is authenticated.
- *
- * Auth authority is `kiro-cli whoami --format json` alone. whoami abstracts the
- * per-OS credential store (Keychain / DPAPI / libsecret), so no OS credential
- * store is read directly. The on-disk SSO token file is not consulted for the
- * auth decision: kiro-cli auto-re-authenticates, so a stale file `expiresAt`
- * is meaningless and would misclassify a logged-in user as expired. The
- * returned `tokenPath` is reported only as an optional refresh source for
- * consumers.
- *
- * Memoized for a short TTL (see authCache) and kept synchronous so existing
- * callers are unaffected. Never throws.
- */
-export function verifyAuth(): AuthStatus {
+/** Probe whoami synchronously; env overrides use a bounded per-env 5s memo shared with async probes. Never throws. */
+export function verifyAuth(options?: Pick<VerifyAuthOptions, "env">): AuthStatus {
+  if (options?.env && Object.keys(options.env).length) {
+    const env = { ...options.env }
+    const entry = envMemo(env)
+    if (entry.value && Date.now() < entry.expiresAt) return entry.value
+    entry.value = probeAuth(env)
+    entry.expiresAt = Date.now() + AUTH_CACHE_TTL_MS
+    return entry.value
+  }
   if (authCache && Date.now() < authCache.expiresAt) {
     return authCache.value // fresh; reuse without re-spawning
   }
@@ -312,23 +326,20 @@ export function verifyAuth(): AuthStatus {
 // of stacking kiro-cli spawns.
 let inflightProbe: Promise<AuthStatus> | null = null
 
-/**
- * Async variant of verifyAuth(): identical probe, identical AuthStatus,
- * identical 5s memo (shared cache object with the sync path), but the two
- * kiro-cli spawns never block the event loop. Concurrent callers coalesce
- * onto one in-flight probe (see inflightProbe). Never rejects.
- *
- * `{ fresh: true }` skips a warm memo and runs a new probe (still joining a
- * probe already in flight); its result replaces the shared memo, so the sync
- * path reads it too. Without options the behavior is unchanged.
- *
- * Note: an in-flight probe always completes and re-memos its result, even if
- * the memo expires or is cleared while it is running.
- *
- * @since 3.1.0
- * @since 3.3.0 `options.fresh`
- */
+/** Async whoami probe; fresh bypasses the 5s memo, not an in-flight probe. Env overrides have separate bounded memos. @since 3.3.0 */
 export async function verifyAuthAsync(options?: VerifyAuthOptions): Promise<AuthStatus> {
+  if (options?.env && Object.keys(options.env).length) {
+    const env = { ...options.env }
+    const entry = envMemo(env)
+    if (!options.fresh && entry.value && Date.now() < entry.expiresAt) return entry.value
+    if (entry.inflight) return entry.inflight
+    entry.inflight = probeAuthAsync(env).then(value => {
+      entry.value = value
+      entry.expiresAt = Date.now() + AUTH_CACHE_TTL_MS
+      return value
+    }).finally(() => { entry.inflight = undefined })
+    return entry.inflight
+  }
   if (!options?.fresh && authCache && Date.now() < authCache.expiresAt) return authCache.value
   if (inflightProbe) return inflightProbe
   inflightProbe = (async () => {

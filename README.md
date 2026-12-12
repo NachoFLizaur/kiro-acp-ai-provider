@@ -196,6 +196,8 @@ const quota = await getQuota({ client: kiro.getClient() })
 
 `verifyAuthAsync({ fresh: true })` (since 3.3.0) skips a warm memo and runs a new probe, for callers that need to notice a logout that happened after the memo was filled. A probe already in flight is joined rather than duplicated, and the result replaces the shared memo, so a following default call on either path reads it. Without options the behavior is unchanged.
 
+Both probes accept `{ env: { HOME: "..." } }` overrides. Nonempty overrides use a bounded per-environment cache with the same five-second TTL; matching async probes coalesce, and sync probes share their cached result. Empty overrides use the default memo. Only `verifyAuthAsync` accepts `fresh`.
+
 `AuthStatus.inconclusive` (since 3.3.0, always `true` when present) tells you that `authenticated: false` is a default rather than evidence: kiro-cli is installed, but the `whoami` probe timed out or could not be spawned at all (an error such as `ENOENT` or `EACCES` with no exit status). It is absent whenever kiro-cli answered, including a non-zero exit that still printed output, and on every `installed: false` result. Consumers that act on a logout (for example by removing stored credentials) should ignore inconclusive results and probe again later. The `--version` step is unaffected: a timeout there still means `installed: true` and `whoami` decides, and any other failure still means `installed: false`.
 
 ## Models

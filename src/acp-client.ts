@@ -16,6 +16,7 @@ import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
 import { hasLostProcess, processFailed } from "./client-failure"
+import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 
 // ---------------------------------------------------------------------------
@@ -282,6 +283,7 @@ const NOT_LOGGED_IN_MESSAGE = "Not logged in. Run 'kiro-cli login' to authentica
  * `Error` (or just its message) where `data.reason` did not survive.
  */
 const NOT_LOGGED_IN_PHRASES: readonly string[] = [
+  "Authentication required. Not logged in.",
   "Not logged in. Run 'kiro-cli login'",
   "does not appear logged in",
 ]
@@ -418,6 +420,7 @@ export class ACPClient {
 
   constructor(options: ACPClientOptions) {
     this.options = options
+    observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
   }
 
@@ -1350,7 +1353,7 @@ export class ACPClient {
                * definitive installed, logged-out result permits the marker;
                * all other results fall through to the generic timeout with stderr.
                */
-              const auth = verifyAuth()
+              const auth = verifyAuth({ env: this.options.env })
               if (auth.installed && !auth.authenticated && !auth.inconclusive) {
                 reject(new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON }))
                 return
@@ -1425,7 +1428,10 @@ export class ACPClient {
       if (msg.error.code === -32603) {
         errorMessage += this.formatRecentStderr()
       }
-      pending.reject(new KiroACPError(errorMessage, msg.error.code, msg.error.data))
+      const loggedOut = msg.error.code === -32000 && /Authentication required|Not logged in/i.test(errorMessage) &&
+        ["initialize", "session/new", "session/prompt"].includes(pending.method)
+      const data = loggedOut ? { ...(typeof msg.error.data === "object" && msg.error.data !== null ? msg.error.data : {}), reason: KIRO_NOT_LOGGED_IN_REASON } : msg.error.data
+      pending.reject(new KiroACPError(errorMessage, msg.error.code, data))
     } else {
       pending.resolve(msg.result)
     }
