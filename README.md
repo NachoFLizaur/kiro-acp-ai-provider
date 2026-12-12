@@ -52,6 +52,8 @@ Your App → AI SDK → kiro-acp-ai-provider → kiro-cli (ACP) → AWS Models
 
 The provider translates AI SDK calls into ACP messages sent to a `kiro-cli` subprocess over JSON-RPC stdio. Tool calls are relayed through an MCP bridge back to your application via IPC. The bridge does **not** execute tools, your application does.
 
+The default engine is pinned with `kiro-cli acp --agent-engine v2`, independently of the client name. An older CLI is retried once without the flag only when it rejects that argument before initialization.
+
 ## Configuration
 
 ```typescript
@@ -139,6 +141,8 @@ providerMetadata.kiro.status = {
 
 `hint` is best-effort: it is read from kiro-cli's log file (`kiro-log/kiro-chat.log` under `$XDG_RUNTIME_DIR` on Linux when that path is absolute, otherwise in the OS temp directory), ANSI-stripped and truncated to about 160 characters, and is omitted when the log is missing or unreadable. It never blocks or fails the stream.
 
+Stall hints use bounded, shared in-flight log reads. Unix-like platforms require no-follow/nonblocking file-open support; Windows checks for a regular, non-symlink path before a read-only open. Both paths require a regular file descriptor, and different callers keep their own timestamp bounds.
+
 `reason` is derived by `stallReason` from the full ANSI-stripped, whitespace-collapsed kiro-cli ERROR log line before `hint` is truncated. It prefers the `kind:` value (`kind: ModelOverloadedError`), otherwise the first error-kind-like word (`ConverseStreamError`), and drops a trailing `Error`, giving `ModelOverloaded` and `ConverseStream`. It is omitted when no qualifying log line is available or no reason can be derived. `stallReason` is also exported for your own use, but calling `stallReason(hint)` on the displayed, truncated hint may return a different reason or `undefined`. The same captured reason is used in the closing line of the live notice; inside the notice text itself, only a reason captured during the current silence window is used, so a stale error from earlier in the turn cannot narrate a fresh stall.
 
 Separately from stalls, every `finish` part reports the provider's own wall-clock measurement of the turn:
@@ -165,10 +169,6 @@ kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's op
 ```
 
 ## Utilities
-
-The default engine is pinned with `kiro-cli acp --agent-engine v2`, independently of the client name. An older CLI is retried once without the flag only when it rejects that argument before initialization.
-
-Stall hints on both engines use bounded, shared in-flight log reads. Symlinks and non-regular logs yield no hint; platforms without no-follow/nonblocking file-open support also yield no hint. Different callers keep their own timestamp bounds.
 
 Standalone functions that don't require a running provider:
 

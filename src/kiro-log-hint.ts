@@ -1,4 +1,4 @@
-import { open } from "node:fs/promises"
+import { lstat, open } from "node:fs/promises"
 import { constants } from "node:fs"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
@@ -113,14 +113,20 @@ export async function readStallHintDetail(
   }
 }
 
-// Open no-follow/nonblocking, then require a regular descriptor before reading.
-// Unsupported flags or failed checks produce no hint, never an unsafe fallback.
+// Windows checks lstat before read-only open; all platforms check the descriptor before reading.
+// Unix requires no-follow/nonblocking flags; unsupported flags or failed checks yield no hint.
 async function readTail(
   path: string,
   maxBytes: number,
 ): Promise<{ text: string; truncatedHead: boolean } | undefined> {
-  if (!constants.O_NOFOLLOW || !constants.O_NONBLOCK) return undefined
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  let flags = constants.O_RDONLY
+  if (process.platform === "win32") {
+    if (!(await lstat(path)).isFile()) return undefined
+  } else {
+    if (!constants.O_NOFOLLOW || !constants.O_NONBLOCK) return undefined
+    flags |= constants.O_NOFOLLOW | constants.O_NONBLOCK
+  }
+  const handle = await open(path, flags)
   try {
     const info = await handle.stat()
     if (!info.isFile()) return undefined

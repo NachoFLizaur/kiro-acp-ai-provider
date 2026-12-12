@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs/promises"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { constants, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { readStallHintDetail } from "../src/kiro-log-hint"
@@ -15,14 +15,25 @@ function file() {
   return { path, directory }
 }
 
-test("v2 regular logs are readable and NOFOLLOW alone rejects a symlink", async () => {
+function withoutOpenFlags(platform: string) {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")!
+  Object.defineProperty(process, "platform", { value: platform })
+  cleanup.push(() => Object.defineProperty(process, "platform", original))
+  for (const key of ["O_NOFOLLOW", "O_NONBLOCK"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(constants, key)
+    Object.defineProperty(constants, key, { value: 0, configurable: true, writable: true })
+    cleanup.push(() => { if (descriptor) Object.defineProperty(constants, key, descriptor); else Reflect.deleteProperty(constants, key) })
+  }
+}
+
+test.skipIf(process.platform === "win32")("v2 regular logs are readable and NOFOLLOW alone rejects a symlink", async () => {
   const { path, directory } = file()
   expect((await readStallHintDetail(0, path))?.reason).toBe("ModelOverloaded")
   const link = join(directory, "linked.log"); symlinkSync(path, link)
   expect(await readStallHintDetail(0, link)).toBeUndefined()
 })
 
-test("NONBLOCK prevents a FIFO open from waiting for a writer", async () => {
+test.skipIf(process.platform === "win32")("NONBLOCK prevents a FIFO open from waiting for a writer", async () => {
   const { directory } = file(); const path = join(directory, "fifo")
   execFileSync("mkfifo", [path])
   const reading = readStallHintDetail(0, path)
@@ -32,6 +43,46 @@ test("NONBLOCK prevents a FIFO open from waiting for a writer", async () => {
   if (result === "blocked") writeFileSync(path, "")
   await reading
   expect(result).toBe("settled")
+})
+
+test("Windows reads regular logs read-only without Unix open flags", async () => {
+  const { path } = file()
+  withoutOpenFlags("win32")
+  const inspect = spyOn(fs, "lstat"), open = spyOn(fs, "open")
+  cleanup.push(() => { inspect.mockRestore(); open.mockRestore() })
+  expect((await readStallHintDetail(0, path))?.reason).toBe("ModelOverloaded")
+  expect(inspect).toHaveBeenCalledWith(path)
+  expect(open).toHaveBeenCalledWith(path, constants.O_RDONLY)
+})
+
+test.each(["symlink", "directory"])("Windows refuses a %s before opening it", async (kind) => {
+  withoutOpenFlags("win32")
+  const inspect = spyOn(fs, "lstat").mockResolvedValue({ isFile: () => false, isSymbolicLink: () => kind === "symlink" } as any)
+  const open = spyOn(fs, "open")
+  cleanup.push(() => { inspect.mockRestore(); open.mockRestore() })
+  expect(await readStallHintDetail(0, `/not-a-log-${kind}`)).toBeUndefined()
+  expect(inspect).toHaveBeenCalledTimes(1)
+  expect(open).not.toHaveBeenCalled()
+})
+
+test("Windows still refuses a non-regular descriptor after a regular lstat", async () => {
+  withoutOpenFlags("win32")
+  const inspect = spyOn(fs, "lstat").mockResolvedValue({ isFile: () => true } as any)
+  const read = spyOn({ read: async () => ({ bytesRead: 0 }) }, "read")
+  const close = spyOn({ close: async () => {} }, "close")
+  const open = spyOn(fs, "open").mockResolvedValue({ stat: async () => ({ isFile: () => false }), read, close } as any)
+  cleanup.push(() => { inspect.mockRestore(); open.mockRestore(); read.mockRestore(); close.mockRestore() })
+  expect(await readStallHintDetail(0, "/changed-log")).toBeUndefined()
+  expect(open).toHaveBeenCalledTimes(1)
+  expect(read).not.toHaveBeenCalled()
+  expect(close).toHaveBeenCalledTimes(1)
+})
+
+test("non-Windows platforms still refuse missing no-follow/nonblocking support", async () => {
+  withoutOpenFlags("linux")
+  const open = spyOn(fs, "open"); cleanup.push(() => open.mockRestore())
+  expect(await readStallHintDetail(0, "/unsupported-log")).toBeUndefined()
+  expect(open).not.toHaveBeenCalled()
 })
 
 test("fstat rejects a non-regular descriptor even when reads would return valid log text", async () => {
