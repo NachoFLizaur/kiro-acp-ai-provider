@@ -840,7 +840,7 @@ export class ACPClient {
       } else this.validateSessionMode(session)
       this.cacheSession(session)
       this.validateSessionMode(session)
-      if (effectivePath && mcpServers.length) this.sessionBridgePaths.set(session.sessionId, effectivePath)
+      if (this.engine.scopedTools && effectivePath && mcpServers.length) this.sessionBridgePaths.set(session.sessionId, effectivePath)
       return session
     } catch (error) {
       if (restoration && this.modeRestorations.get(sessionId) === restoration && !this.sessionError(sessionId)) {
@@ -1537,7 +1537,7 @@ export class ACPClient {
     try {
       await previousLock
       const session = await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath))
-      if (this.options.agent) this.sessionBridgePaths.set(session.sessionId, toolsFilePath)
+      if (this.engine.scopedTools && this.options.agent) this.sessionBridgePaths.set(session.sessionId, toolsFilePath)
       return session
     } finally {
       releaseLock!()
