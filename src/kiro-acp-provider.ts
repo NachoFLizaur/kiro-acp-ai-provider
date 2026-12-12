@@ -13,19 +13,19 @@ import { observeSubClients } from "./subclient-lifecycle"
 
 export interface KiroACPProviderSettings {
   cwd?: string
+  /** ACP engine, defaulting to v2. @since 3.4.0 */
+  engine?: "v2" | "v3"
   model?: string
   agent?: string
+  /** Ignored on v3; bridge calls still require one-time permission. @since 3.4.0 */
   trustAllTools?: boolean
   agentPrompt?: string
   onPermission?: (request: PermissionRequest) => PermissionDecision
   env?: Record<string, string>
   clientInfo?: { name: string; version: string; title?: string }
   sessionId?: string
-  /**
-   * Max context window in tokens, applied to every model from this provider.
-   * Used when no per-call `contextWindow` override and no matching
-   * `contextWindows[modelId]` entry is given. Falls back to 1_000_000.
-   */
+  /** Context window in tokens, after model overrides and contextWindows[modelId].
+   * V2 defaults to 1M; v3 input stays unknown without a configured or reported window. */
   contextWindow?: number
   /** Per-model context windows keyed by model id, e.g. relayed from a host's model catalog (models.dev). Used when no per-call `contextWindow` override is given. */
   contextWindows?: Record<string, number>
@@ -91,6 +91,7 @@ export interface KiroACPProvider {
 export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPProvider {
   const clientOptions: ACPClientOptions = {
     cwd: settings.cwd ?? process.cwd(),
+    engine: settings.engine,
     agent: settings.agent,
     trustAllTools: settings.trustAllTools,
     agentPrompt: settings.agentPrompt,
@@ -134,14 +135,12 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     const model = new KiroACPLanguageModel(modelId, {
       client,
       sessionId: settings.sessionId,
-      // Resolution order: explicit per-call override → per-model relay map
-      // (e.g. host catalog from models.dev) → provider-level setting → 1M
-      // flat fallback for unknown model ids.
+      // Context window: model override -> per-model relay -> provider setting.
+      // v2 defaults to 1M; v3 requires a configured or reported window.
       contextWindow:
         overrides?.contextWindow ??
         settings.contextWindows?.[modelId] ??
-        settings.contextWindow ??
-        1_000_000,
+        settings.contextWindow,
       // Explicit effort precedence: model override -> per-model setting -> provider.
       effort:
         overrides?.effort ??

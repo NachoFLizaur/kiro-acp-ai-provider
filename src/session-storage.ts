@@ -1,4 +1,4 @@
-import { writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync } from "node:fs"
+import { writeFileSync, readFileSync, mkdirSync, readdirSync, renameSync, unlinkSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
 import { join } from "node:path"
 import { homedir } from "node:os"
@@ -10,6 +10,8 @@ import { homedir } from "node:os"
 export interface PersistedSession {
   kiroSessionId: string
   lastUsed: number
+  cleared?: true
+  supersededSessionId?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -51,20 +53,43 @@ export function getSessionFilePath(cwd: string, affinityId?: string): string {
 // ---------------------------------------------------------------------------
 
 /** Persist a session ID to disk (best-effort, failures silently ignored). */
-export function persistSession(cwd: string, sessionId: string, affinityId?: string): void {
+export function persistSession(cwd: string, sessionId: string, affinityId?: string, cleared = false, supersededSessionId?: string): void {
   try {
     const filePath = getSessionFilePath(cwd, affinityId)
     const dir = join(filePath, "..")
     mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const previous = loadPersistedSession(cwd, affinityId)
+    const superseded = supersededSessionId ?? (previous?.kiroSessionId === sessionId ? previous.supersededSessionId : undefined)
     const data: PersistedSession = {
       kiroSessionId: sessionId,
       lastUsed: Date.now(),
+      ...(cleared ? { cleared: true } : {}),
+      ...(superseded ? { supersededSessionId: superseded } : {}),
     }
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
     renameSync(tmpPath, filePath)
   } catch {
     // Best-effort
+  }
+}
+
+/** Rebind matching saved sessions after clear and reset their prompt hashes, best-effort. */
+export function replacePersistedSessions(cwd: string, previous: string, replacement: string): void {
+  let names: string[]
+  try { names = readdirSync(getSessionDir(cwd)) } catch { return }
+  for (const name of names) {
+    if (!name.endsWith(".json") || name.endsWith(".prompt.json")) continue
+    try {
+      const filePath = join(getSessionDir(cwd), name)
+      const data = JSON.parse(readFileSync(filePath, "utf8")) as PersistedSession | null
+      if (data?.kiroSessionId !== previous) continue
+      const temporary = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+      writeFileSync(temporary, JSON.stringify({ kiroSessionId: replacement, lastUsed: Date.now(), cleared: true,
+        supersededSessionId: data.supersededSessionId ?? previous }), { mode: 0o600 })
+      renameSync(temporary, filePath)
+      persistPromptHashes(cwd, name.slice(0, -5), [])
+    } catch {}
   }
 }
 

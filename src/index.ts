@@ -5,6 +5,11 @@ export {
   KiroACPConnectionError,
   KIRO_NOT_LOGGED_IN_REASON,
   KIRO_TOOLS_REQUIRE_AGENT_REASON,
+  KIRO_MODE_REASON,
+  KIRO_SESSION_RESTORE_REASON,
+  KIRO_BRIDGE_REASON,
+  KIRO_SESSION_CLOSED_REASON,
+  KIRO_PROFILE_MIGRATION_REASON,
   isKiroNotLoggedInError,
   type ACPClientOptions,
   type ACPSession,
@@ -20,6 +25,7 @@ export {
   type CommandResult,
   type EffortOptionsResult,
   type SessionMetadata,
+  type SessionConfigOption,
   type PromptOptions,
 } from "./acp-client"
 

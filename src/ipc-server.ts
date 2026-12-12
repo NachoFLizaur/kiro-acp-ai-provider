@@ -24,6 +24,8 @@ export interface PendingToolCall {
   toolName: string
   args: Record<string, unknown>
   laneId?: string
+  /** Tools-file generation captured before IPC dispatch. @since 3.4.0 */
+  laneGeneration?: string
 }
 
 /** Content block for IPC transport — text or image. */
@@ -54,9 +56,16 @@ export interface ToolExecuteResponse {
 export interface IPCServerOptions {
   host?: string
   callMs?: number
+  /** Check call ownership at admission, success settlement and response write; false/throw cancels.
+   * Omit to preserve legacy admission. */
+  canDeliverResult?: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => boolean
 }
 
 export interface IPCServer {
+  /** @internal */
+  onLaneDisconnect?(listener: (laneId: string, generation?: string) => void): () => void
+  /** Cancel pending calls for a disconnected bridge lane. */
+  cancelLane?(laneId: string): void
   start(): Promise<number>
   stop(): Promise<void>
   getPort(): number | null
@@ -108,6 +117,8 @@ function respond(res: http.ServerResponse, statusCode: number, body: unknown): v
 // ---------------------------------------------------------------------------
 
 interface PendingCallEntry {
+  laneId?: string
+  laneGeneration?: string
   resolve: (result: ToolExecuteResponse) => void
   reject: (error: Error) => void
   toolName: string
@@ -119,10 +130,20 @@ const MAX_PENDING_CALLS = 1_000
 const MAX_RETIRED_CALL_IDS = 1_000
 
 class IPCServerImpl implements IPCServer {
+  private readonly disconnectListeners = new Set<(laneId: string, generation?: string) => void>()
+  onLaneDisconnect(listener: (laneId: string, generation?: string) => void): () => void {
+    this.disconnectListeners.add(listener)
+    return () => { this.disconnectListeners.delete(listener) }
+  }
+  cancelLane(laneId: string): void {
+    for (const [id, call] of this.pendingCalls) if (call.laneId === laneId) this.cancelToolCall(id)
+    this.laneRouter.cancel(laneId)
+  }
   private server: http.Server | null = null
   private port: number | null = null
   private readonly host: string
   private readonly callMs: number
+  private readonly canDeliverResult: IPCServerOptions["canDeliverResult"]
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
   private readonly retiredCallIds = new Set<string>()
@@ -132,6 +153,7 @@ class IPCServerImpl implements IPCServer {
   constructor(options: IPCServerOptions = {}) {
     this.host = options.host ?? "127.0.0.1"
     this.callMs = options.callMs ?? deriveToolTimeLimits().callMs
+    this.canDeliverResult = options.canDeliverResult
     this.secret = randomBytes(32).toString("hex")
   }
 
@@ -175,6 +197,7 @@ class IPCServerImpl implements IPCServer {
     this.pendingCalls.clear()
     this.retiredCallIds.clear()
     this.laneRouter.clear()
+    this.disconnectListeners.clear()
 
     if (this.server) {
       // Resolving pending calls resumes their handlers in the next microtask.
@@ -229,6 +252,10 @@ class IPCServerImpl implements IPCServer {
     const { callId, result, isError, content } = request
     const pending = this.pendingCalls.get(callId)
     if (!pending) return
+    if (!isError && !this.callAllowed(callId, pending)) {
+      this.cancelToolCall(callId)
+      return
+    }
 
     clearTimeout(pending.timer)
     this.pendingCalls.delete(callId)
@@ -239,6 +266,12 @@ class IPCServerImpl implements IPCServer {
       ...(isError ? { error: result } : { result }),
       ...(content ? { content } : {}),
     })
+  }
+
+  private callAllowed(callId: string, pending: Pick<PendingCallEntry, "laneId" | "laneGeneration">): boolean {
+    if (!this.canDeliverResult) return true
+    try { return this.canDeliverResult({ callId, laneId: pending.laneId, laneGeneration: pending.laneGeneration }) === true }
+    catch { return false }
   }
 
   // -------------------------------------------------------------------------
@@ -299,7 +332,7 @@ class IPCServerImpl implements IPCServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    let body: { callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string }
+    let body: { callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string; laneGeneration?: string }
     try {
       const raw = await readBody(req)
       body = JSON.parse(raw) as typeof body
@@ -322,6 +355,15 @@ class IPCServerImpl implements IPCServer {
     }
 
     const { callId, toolName, args = {} } = body
+    if ((typeof body.laneGeneration === "string" || this.disconnectListeners.size > 0) && this.hasRetiredCall(callId)) {
+      respond(res, 200, { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
+      return
+    }
+    if (!this.callAllowed(callId, body)) {
+      this.retireCall(callId)
+      respond(res, 200, { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
+      return
+    }
 
     // Reject if too many pending calls (Fix 5: prevent resource exhaustion)
     if (this.pendingCalls.size >= MAX_PENDING_CALLS) {
@@ -350,7 +392,8 @@ class IPCServerImpl implements IPCServer {
         })
       }, this.callMs)
 
-      entry = { resolve, reject, toolName, timer }
+      entry = { resolve, reject, toolName, timer, laneId: typeof body.laneId === "string" ? body.laneId : undefined,
+        laneGeneration: typeof body.laneGeneration === "string" ? body.laneGeneration : undefined }
       this.pendingCalls.set(callId, entry)
     })
 
@@ -361,16 +404,29 @@ class IPCServerImpl implements IPCServer {
       this.laneRouter.withdraw(callId)
       this.retireCall(callId)
       entry.resolve({ status: "error", code: "TOOL_CANCELLED", error: "Bridge request closed" })
+      // Marked cancellation removes the entry before close; only an unmarked pending disconnect signals death.
+      // The captured generation lets the owner reject an old turn's signal before failing a reusable lane.
+      if (entry.laneId) for (const listener of this.disconnectListeners) {
+        try { listener(entry.laneId, entry.laneGeneration) } catch {}
+      }
     }
     res.once("close", release)
 
-    const pendingCall: PendingToolCall = { callId, toolName, args, ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}) }
+    const pendingCall: PendingToolCall = { callId, toolName, args,
+      ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}),
+      ...(typeof body.laneGeneration === "string" ? { laneGeneration: body.laneGeneration } : {}),
+    }
     if (res.destroyed || req.socket.destroyed) release()
     else this.laneRouter.route(pendingCall)
 
     const result = await resultPromise
     res.off("close", release)
-    if (!res.destroyed && !req.socket.destroyed) respond(res, 200, result)
+    if (!res.destroyed && !req.socket.destroyed) {
+      if (result.status === "success" && !this.callAllowed(callId, entry)) {
+        this.retireCall(callId)
+        respond(res, 200, { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
+      } else respond(res, 200, result)
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -413,15 +469,7 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
-    clearTimeout(pending.timer)
-    this.pendingCalls.delete(body.callId)
-    this.laneRouter.withdraw(body.callId)
-
-    pending.resolve({
-      status: body.isError ? "error" : "success",
-      ...(body.isError ? { error: body.result } : { result: body.result }),
-      ...(body.content ? { content: body.content } : {}),
-    })
+    this.resolveToolResult(body)
 
     respond(res, 200, { status: "ok" })
   }
@@ -434,20 +482,21 @@ class IPCServerImpl implements IPCServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    let body: { callId?: string }
+    let body: { callId?: string; reason?: string }
     try {
       const raw = await readBody(req)
-      body = JSON.parse(raw) as { callId?: string }
+      body = JSON.parse(raw) as typeof body
     } catch {
       respond(res, 400, { error: "Invalid JSON in request body" })
       return
     }
 
-    if (!body.callId) {
+    if (typeof body?.callId !== "string" || body.callId.length === 0) {
       respond(res, 400, { error: "Missing required field: callId" })
       return
     }
 
+    if (body.reason === "mcp-cancelled") this.retireCall(body.callId)
     respond(res, 200, { status: "ok", cancelled: this.cancelToolCall(body.callId) })
   }
 

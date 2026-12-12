@@ -96,6 +96,7 @@ export async function readStallHint(
 export async function readStallHintDetail(
   sinceEpochMs: number,
   logPath: string = kiroChatLogPath(),
+  format: "text" | "jsonl" = "text",
 ): Promise<StallHintDetail | undefined> {
   try {
     const key = resolve(logPath)
@@ -107,21 +108,41 @@ export async function readStallHintDetail(
     }
     const tail = await reading
     if (tail === undefined) return undefined
-    return pickHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
+    return format === "jsonl" ? pickJsonHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
+      : pickHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
   } catch {
     return undefined
   }
 }
 
-// Windows checks lstat before read-only open; all platforms check the descriptor before reading.
+function pickJsonHintDetail(text: string, truncatedHead: boolean, sinceEpochMs: number): StallHintDetail | undefined {
+  const lines = text.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= (truncatedHead ? 1 : 0); i--) {
+    let entry: { timestamp?: unknown; level?: unknown; message?: unknown } | null
+    try { entry = JSON.parse(lines[i]!) } catch { continue }
+    if (!entry || typeof entry.level !== "string" || entry.level.toUpperCase() !== "ERROR" ||
+      typeof entry.timestamp !== "string" || typeof entry.message !== "string") continue
+    if (TIMESTAMP_PATTERN.exec(entry.timestamp)?.[0] !== entry.timestamp) continue
+    const timestamp = parseLeadingTimestamp(entry.timestamp)
+    if (timestamp === undefined || timestamp < sinceEpochMs) continue
+    const normalized = `${entry.timestamp} ERROR ${entry.message}`.replace(ANSI_PATTERN, "")
+      .replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim()
+    return { hint: truncate(normalized, STALL_HINT_MAX_CHARS), reason: stallReason(normalized) }
+  }
+}
+
+// Windows requires matching nonzero path/descriptor identities before reading; missing proof yields no hint.
 // Unix requires no-follow/nonblocking flags; unsupported flags or failed checks yield no hint.
 async function readTail(
   path: string,
   maxBytes: number,
 ): Promise<{ text: string; truncatedHead: boolean } | undefined> {
   let flags = constants.O_RDONLY
+  let before: { dev: number; ino: number } | undefined
   if (process.platform === "win32") {
-    if (!(await lstat(path)).isFile()) return undefined
+    const stat = await lstat(path)
+    if (!stat.isFile()) return undefined
+    before = stat
   } else {
     if (!constants.O_NOFOLLOW || !constants.O_NONBLOCK) return undefined
     flags |= constants.O_NOFOLLOW | constants.O_NONBLOCK
@@ -130,6 +151,7 @@ async function readTail(
   try {
     const info = await handle.stat()
     if (!info.isFile()) return undefined
+    if (before && (!before.dev || !before.ino || !info.dev || !info.ino || before.dev !== info.dev || before.ino !== info.ino)) return undefined
     const { size } = info
     if (size <= 0) return undefined
     const length = Math.min(size, maxBytes)
