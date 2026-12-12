@@ -13,7 +13,7 @@ import type {
   LanguageModelV3Prompt,
   SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
-import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
 import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, KIRO_SESSION_CLOSED_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
@@ -1058,7 +1058,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) clearPersistedSession(this.client.getCwd(), affinityId)
       await this.client.repairAgentMode()
       this.sessionToolsFiles.delete(sessionId)
-      if (oldPath && oldPath === toolsFilePath) {
+      if (toolsFilePath && (oldPath === toolsFilePath || !existsSync(toolsFilePath))) {
         toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
         toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation)
       }

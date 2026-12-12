@@ -995,7 +995,12 @@ export class ACPClient {
     state.confirmation = undefined
     state.error = error
     const path = this.sessionBridgePaths.get(sessionId)
-    if (path) this.ipcServer?.cancelLane?.(path)
+    if (path) {
+      this.ipcServer?.cancelLane?.(path)
+      this.sessionBridgePaths.delete(sessionId)
+      this.removeSessionToolsFile(path)
+      if (this.toolsFilePath === path) this.toolsFilePath = null
+    }
     if (this.promptTokens.has(sessionId)) {
       this.sendNotification("session/cancel", { sessionId })
       this.rejectSessionPrompts(sessionId, error)
