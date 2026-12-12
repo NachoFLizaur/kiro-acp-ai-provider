@@ -289,6 +289,8 @@ Windows log hints require matching nonzero file identities on both engines.
 
 Both engines reject late session replies after shutdown rather than registering them.
 
+Both engines unregister only a stream's own tool handler, so late cleanup cannot remove a newer stream's lane.
+
 Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
 
 ### Large v3 tool results
