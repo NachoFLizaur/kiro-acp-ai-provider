@@ -73,9 +73,13 @@ export class SteeringLedger {
       try {
         carry = !await client.steer(sessionId, message.text)
       } catch (error) {
-        if (error instanceof KiroACPError && error.code === -32601) this.unsupported.add(client)
+        if (error instanceof KiroACPError && error.code === -32601) {
+          this.unsupported.add(client)
+          if (entry.state === "steered") entry.state = "carried"
+        }
         this.logFailure("steer", sessionId, error)
         carry = true
+        continue
       }
       if (carry && entry.state === "steered") entry.state = "carried"
     }

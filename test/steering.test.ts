@@ -277,7 +277,22 @@ describe("mid-run steering", () => {
       expect(h.delivered).toEqual([{ callId: "call1", result: "result call1", isError: false }])
       await h.send([...round, user("first"), user("second"), answer, user("next")])
       expect(query(h)).toEqual([{ type: "text", text: "first\n\n---\n\nsecond\n\n---\n\nnext" }])
-      expect(h.client.clearSteers).not.toHaveBeenCalled()
+      expect(h.client.clearSteers).toHaveBeenCalledTimes(failure instanceof Error && !(failure instanceof KiroACPError) ? 1 : 0)
+    })
+  }
+
+  for (const duringClear of [false, true]) {
+    test(`does not replay a timed-out steer injected ${duringClear ? "during clear" : "after the error"}`, async () => {
+      const h = fixture(cwd)
+      h.client.steer.mockImplementation(async () => { throw new Error("steer request timed out") })
+      await h.open()
+      await h.send([...round, user("possibly queued")])
+      expect(h.ledger.entries("affinity:conversation")[0].state).toBe("steered")
+      if (duringClear) h.client.clearSteers.mockImplementation(async () => { inject(h, "possibly queued") })
+      else inject(h, "possibly queued")
+      await h.send([...round, user("possibly queued"), answer, user("next")])
+      expect(query(h)).toEqual([{ type: "text", text: "next" }])
+      expect(h.client.clearSteers).toHaveBeenCalledTimes(duringClear ? 1 : 0)
     })
   }
 
