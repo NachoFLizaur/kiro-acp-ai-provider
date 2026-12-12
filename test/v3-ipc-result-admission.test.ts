@@ -1,11 +1,11 @@
 import { expect, spyOn, test } from "bun:test"
-import { readFileSync, unlinkSync } from "node:fs"
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { createIPCServer } from "../src/ipc-server"
 import { v3Harness } from "./v3-fixtures"
 
-for (const endpoint of ["http", "public"]) for (const timing of ["before", "after-resolution"]) test(`IPC ${endpoint} results check owner admission ${timing}`, async () => {
+for (const signal of ["mode", "silent"]) for (const endpoint of ["http", "public"]) for (const timing of ["before", "after-resolution"]) test(`IPC ${endpoint} results check ${signal} owner admission ${timing}`, async () => {
   const h = v3Harness()
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
   let pending: Promise<Response> | undefined
@@ -33,8 +33,11 @@ for (const endpoint of ["http", "public"]) for (const timing of ["before", "afte
     const agent = join(h.cwd, ".kiro", "agents", `${h.client.getAgentName()}.json`)
     const sessionId = h.processes[0]!.messages.find(m => m.method === "session/prompt").params.sessionId
     const loseMode = () => {
-      unlinkSync(agent)
-      h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
+      if (signal === "silent") writeFileSync(agent, JSON.stringify({ ...JSON.parse(readFileSync(agent, "utf8")), prompt: "silently edited" }))
+      else {
+        unlinkSync(agent)
+        h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
+      }
     }
     if (timing === "before") loseMode()
     else {
@@ -44,7 +47,7 @@ for (const endpoint of ["http", "public"]) for (const timing of ["before", "afte
     const result = { callId: "guarded", result: "must not reach bridge" }
     if (endpoint === "http") {
       const response = await fetch(`http://127.0.0.1:${ipc.getPort()}/tool/result`, { method: "POST", headers: { authorization: `Bearer ${ipc.getSecret()}` }, body: JSON.stringify(result) })
-      expect(response.status).toBe(timing === "before" ? 404 : 200)
+      expect(response.status).toBe(timing === "before" && signal === "mode" ? 404 : 200)
     } else ipc.resolveToolResult(result)
     expect(await (await pending!).json()).toMatchObject({ status: "error", code: "TOOL_CANCELLED" })
     expect(ipc.hasRetiredCall("guarded")).toBe(true)

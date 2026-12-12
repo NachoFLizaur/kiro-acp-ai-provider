@@ -1112,11 +1112,11 @@ export class ACPClient {
     if (!this.sessionUsable(sessionId, "prompt")) throw this.sessionError(sessionId) ?? new KiroModeError()
   }
 
-  /** @internal Check confirmation and closed profile semantics before prompt/approval; repairs refuse that action.
+  /** @internal Check confirmation and closed profile semantics before each action; repairs refuse that action.
    * Tool use requires an agent; v2 bypasses this check. */
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!this.engine.scopedTools) return true
-    if (this.options.agent && action !== "tool") { try { this.prepareAgentProfile() } catch { return false } }
+    if (this.options.agent) { try { this.prepareAgentProfile() } catch { return false } }
     const state = this.sessionSafety.get(sessionId)
     return !!(this.running && this.sessions.has(sessionId) && state?.confirmation && state.revision === this.profileRevision && !state.pending && !state.error && !state.closing &&
       (action === "prompt" || this.options.agent))
@@ -1796,7 +1796,7 @@ export class ACPClient {
     this.agentConfigPath = write(this.options.cwd, this.options.agent!, config, this.instanceId)
   }
 
-  /* Check closed profile semantics at reads and prompt/approval; changes invalidate sessions before rewriting.
+  /* Check closed profile semantics at reads and every action; changes invalidate sessions before rewriting.
      Upgrade metadata and exact migration rules are allowed; v2, agentless and stopped clients bypass. */
   private prepareAgentProfile(): Promise<void> | undefined {
     if (!this.engine.scopedTools || !this.options.agent || !this.running) return
