@@ -95,7 +95,7 @@ When the provider receives an `x-parent-session-id` header (indicating a subagen
 
 ### Cancelling a turn
 
-Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open turn for that id.
+Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open or held turn for that id.
 
 This cancels held tool calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. With the same session affinity, the next request starts a new prompt on the same Kiro session.
 
@@ -161,7 +161,7 @@ kiro.getClient()                             // Get underlying ACPClient
 kiro.getSessionId()                          // Get session ID for persistence
 await kiro.injectContext(summary)            // Rehydrate session context
 kiro.getTotalCredits()                       // Total credits consumed
-kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's open turn
+kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's open or held turn
 ```
 
 ## Utilities

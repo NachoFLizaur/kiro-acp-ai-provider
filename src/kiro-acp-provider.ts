@@ -69,9 +69,7 @@ export interface KiroACPProvider {
   getSessionId(): string | null
   injectContext(summary: string): Promise<void>
   getTotalCredits(): number
-  /** Cancel the OpenCode session from x-opencode-session-id, not the Kiro id from getSessionId().
-   * Returns true when cancellation is issued locally.
-   */
+  /** Cancel open or held turns by x-opencode-session-id; return true if any local cancel was issued. */
   cancelTurn(options: CancelTurnOptions): boolean
 }
 
