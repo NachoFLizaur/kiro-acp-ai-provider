@@ -382,6 +382,25 @@ describe("mid-run steering", () => {
     })
   }
 
+  for (const newTask of [false, true]) {
+    test(`resumes mid-turn replay after steering with ${newTask ? "a new task" : "no fresh query"}`, async () => {
+      const h = fixture(cwd)
+      await h.open()
+      await h.send([...round, user("continue")])
+      inject(h, "continue")
+      h.client.loadSession.mockImplementation(async () => { throw new Error("session unavailable") })
+      const history = [...round, user("continue"), answer,
+        ...(newTask ? [user("new task")] : []), calls("other"), results("other")]
+      await h.send(history)
+      const text = query(h)[0].text!
+      expect(text).toContain("User: continue")
+      if (newTask) expect(text).toContain("User: new task")
+      expect(text).toContain("result other")
+      expect(text).toEndWith("Resume the conversation above: continue the task from where it left off. Do not start it over.")
+      expect(text).not.toContain("Resume and act on the following message.")
+    })
+  }
+
   test("delivers identical input at the same index again after a revert", async () => {
     const h = fixture(cwd)
     await h.open()

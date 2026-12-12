@@ -607,8 +607,9 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
   const historyParts: string[] = []
   const queryIndexes = query ?? userQueryIndexes(prompt)
   // Keep a mid-turn task before its replies instead of resending it as a new query.
-  const midTurn = query === undefined && queryIndexes.length > 0 && prompt
-    .slice(queryIndexes[0] + 1)
+  const promptQueryIndexes = userQueryIndexes(prompt)
+  const midTurn = promptQueryIndexes.length > 0 && prompt
+    .slice(promptQueryIndexes[0] + 1)
     .some((m) => m.role === "assistant" || m.role === "tool")
   const queryOnly = new Set(midTurn ? [] : queryIndexes)
   const queryMessages: string[] = []
