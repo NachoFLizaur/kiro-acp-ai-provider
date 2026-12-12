@@ -415,6 +415,7 @@ export class ACPClient {
    * after deletion, so a second stop() has nothing left to remove.
    */
   private agentConfigPath: string | null = null
+  private agentConfigHash: string | undefined
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
@@ -746,6 +747,7 @@ export class ACPClient {
 
     if (this.agentConfigPath && this.options.agent) {
       this.agentConfigPath = null
+      this.agentConfigHash = undefined
       // removeAgentConfig is best-effort and derives the same path that
       // writeAgentConfig produced for this name and instance.
       removeAgentConfig(this.options.cwd, this.options.agent, this.instanceId, this.engine.id === "v3")
@@ -849,9 +851,12 @@ export class ACPClient {
   /** @internal */
   async repairAgentMode(sessionId?: string): Promise<boolean> {
     if (this.engine.id !== "v3" || !this.options.agent) return true
-    // Kiro may omit its not-found notification after a profile disappears.
-    const missing = this.agentConfigPath !== null && !existsSync(this.agentConfigPath)
-    if (!missing && (!sessionId || !this.modeErrors.has(sessionId))) return true
+    let changed = false
+    if (this.agentConfigPath) {
+      try { changed = createHash("sha256").update(readFileSync(this.agentConfigPath)).digest("hex") !== this.agentConfigHash }
+      catch { changed = true }
+    }
+    if (!changed && (!sessionId || !this.modeErrors.has(sessionId))) return true
     this.setupAgentConfig()
     const target = sessionId
     if (!target || !this.sessions.has(target)) return true
@@ -1694,6 +1699,7 @@ export class ACPClient {
     })
     const write = this.engine.id === "v3" ? writeV3AgentConfig : writeAgentConfig
     this.agentConfigPath = write(this.options.cwd, this.options.agent!, config, this.instanceId)
+    this.agentConfigHash = createHash("sha256").update(readFileSync(this.agentConfigPath)).digest("hex")
   }
 
   /**
