@@ -855,7 +855,11 @@ export class ACPClient {
     this.loadingSessions.add(sessionId)
     this.configUpdates.delete(sessionId)
     const safety = this.engine.scopedTools ? { pending: {} } : undefined
-    if (safety) this.sessionSafety.set(sessionId, safety)
+    if (safety) {
+      this.sessionSafety.set(sessionId, safety)
+      this.sessionMcpEntries.set(sessionId, mcpServers)
+      if (effectivePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, effectivePath)
+    }
     try {
       const result = await this.sendRequest("session/load",
         this.engine.loadParams(sessionId, this.options.cwd, mcpServers, this.getAgentName()))
@@ -869,7 +873,6 @@ export class ACPClient {
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
       this.cacheSession(session)
       this.validateSessionMode(session)
-      if (this.engine.scopedTools && effectivePath && mcpServers.length) this.sessionBridgePaths.set(session.sessionId, effectivePath)
       return session
     } catch (error) {
       const failure = this.sessionSafety.get(sessionId)?.error ?? error
