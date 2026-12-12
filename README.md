@@ -88,7 +88,7 @@ const kiro = createKiroAcp({
 })
 ```
 
-Calls to the session's own recorded bridge are approved with an offered `allow_once` option before any `onPermission` handler is called, or cancelled if that option isn't offered; custom handlers do not see these requests. Other permission requests go to `onPermission` when provided. Without `onPermission`, those requests select `reject_once` when an `agent` is set or the engine is v3; agentless v2 clients select `allow_once` instead. A missing option cancels the request. `trustAllTools` does not change this permission handling.
+Calls to the session's own recorded bridge are approved with an offered `allow_once` option before any `onPermission` handler is called, or cancelled if that option isn't offered; custom handlers do not see these requests. Other permission requests go to `onPermission` when provided. On v3, handlers may reject or cancel those requests, but cannot authorize tools outside the session's own bridge. Without `onPermission`, those requests select `reject_once` when an `agent` is set or the engine is v3; agentless v2 clients select `allow_once` instead. A missing option cancels the request. `trustAllTools` does not change this permission handling.
 
 ### Engine
 
@@ -106,11 +106,11 @@ const models = await listModels({ cwd: process.cwd(), engine: "v3" })
 
 On v3:
 
-- The generated agent is selected as a session mode. New sessions must confirm it. A saved session is switched back to the current agent and checked before prompting; a missing current agent fails the request.
+- The generated agent is selected as a session mode. New sessions must confirm it. Missing or edited profiles are rewritten, and saved or resident sessions must confirm the current agent before prompting. Failed confirmation blocks prompting.
 - Model and effort settings use session config options. `listModels()` reads the model catalogue and advertised effort levels from one session without switching models.
-- Session loading is strict. A confirmed missing session or explicit mode mismatch starts a new session with conversation replay; timeouts and connection errors propagate unchanged. A foreign mode is never used for a prompt.
+- Unusable saved sessions, held sessions and explicit restore mismatches can start a new session with conversation replay. Mode-confirmation and connection failures propagate unchanged. A foreign mode is never used for a prompt.
 - A second prompt on a busy session is rejected locally, without cancelling the running turn. Steering and cancellation keep their existing requests.
-- `trustAllTools` is ignored. Every bridge call goes through the permission check, and only an offered `allow_once` can approve the session's own bridge. Persistent approvals are not selected.
+- `trustAllTools` is ignored. Every bridge call goes through the permission check. Approval requires an offered `accept` or `allow_once` ID with a compatible one-time kind; rejection uses `reject` or `reject_once`. Unknown IDs are cancelled, even if labelled one-time. Persistent approvals are not selected.
 - Compaction uses the session compaction method. Reset and `clear` open a new session and close the old one. `executeCommand(sessionId, "clear")` returns the replacement ID in `result.data.sessionId`; use it for later commands.
 
 ## Session Management
@@ -277,6 +277,14 @@ failures remain fail-soft and do not change the turn result.
 Tools work through the standard AI SDK contract. The provider includes an MCP bridge that reads tool definitions from a JSON file and relays calls to your application via IPC. Pass custom tools through the AI SDK as usual; the provider handles the MCP bridge plumbing.
 
 Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
+
+### Large v3 tool results
+
+The v3 bridge adds a session-local `read_tool_result_*` tool. Text results longer than **20,000 characters** are returned in pages of at most 20,000 characters, plus a navigation footer containing the result ID and the next 1-based page number. The model calls the named reader with `{ "id": "...", "page": 2 }` to continue; non-text content remains alongside the first page. v2 keeps its existing tool-result behavior.
+
+Storage is bounded to 500,000 characters per result, 8 results and 2,000,000 characters in total per bridge. Excess result text is discarded with a truncation notice; the oldest stored results are evicted when a cache limit is reached. These character limits count JavaScript UTF-16 units, with page boundaries preserving surrogate pairs.
+
+Result IDs expire 5 minutes after storage, when the turn's generation changes, or on capacity eviction. Expired entries are removed on access, and unknown or expired IDs return an error. Pages cannot be carried into the next generation.
 
 ## Image Support
 
