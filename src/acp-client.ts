@@ -909,7 +909,6 @@ export class ACPClient {
     return this.running
   }
 
-
   getStderr(): string {
     return this.stderrBuffer
   }

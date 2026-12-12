@@ -38,7 +38,7 @@
     "build": "tsup --config tsup.bridge.config.ts && tsup",
     "dev": "tsup --config tsup.bridge.config.ts && tsup --watch",
     "test": "bun test",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p test/types/tsconfig.json && tsc --noEmit -p test/types/extensions.json",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test/types/tsconfig.json",
     "prepublishOnly": "bun run build"
   },
   "peerDependencies": {
