@@ -9,6 +9,7 @@ import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/p
 import { ACPClient } from "../src/acp-client"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { loadPersistedSession } from "../src/session-storage"
+import { isolateSessionStorage } from "./session-test-storage"
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -17,6 +18,7 @@ async function collect(stream: ReadableStream<LanguageModelV3StreamPart>) { for 
 for (const knownChild of [true, false]) test(`v2 parent wake retains its session with child key ${knownChild}`, async () => {
   const cwd = mkdtempSync(join(tmpdir(), "child-session-"))
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }))
+  cleanups.push(isolateSessionStorage(cwd))
   const bridge = join(cwd, "node_modules", "kiro-acp-ai-provider", "dist")
   mkdirSync(bridge, { recursive: true })
   writeFileSync(join(bridge, "mcp-bridge.mjs"), "")

@@ -6,9 +6,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { ACPClient, type ACPClientOptions } from "../src/acp-client"
+import { isolateSessionStorage } from "./session-test-storage"
 
 export function failureFixture(options: Partial<ACPClientOptions> = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "client-recovery-"))
+  const restoreStorage = isolateSessionStorage(cwd)
   const bridge = join(cwd, "node_modules/kiro-acp-ai-provider/dist")
   mkdirSync(bridge, { recursive: true }); writeFileSync(join(bridge, "mcp-bridge.mjs"), "")
   const client = new ACPClient({ cwd, agent: "code", ...options })
@@ -30,5 +32,5 @@ export function failureFixture(options: Partial<ACPClientOptions> = {}) {
     })
     processes.push(p); return p
   })
-  return { cwd, client, processes, handle(fn: typeof handler) { handler = fn }, async dispose() { await client.stop(); spawn.mockRestore(); rmSync(cwd, { recursive: true, force: true }) } }
+  return { cwd, client, processes, handle(fn: typeof handler) { handler = fn }, async dispose() { await client.stop(); spawn.mockRestore(); restoreStorage(); rmSync(cwd, { recursive: true, force: true }) } }
 }
