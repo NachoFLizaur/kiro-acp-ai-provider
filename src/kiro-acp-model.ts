@@ -1140,6 +1140,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const session = toolsFilePath
       ? await this.client.createSessionWithToolsPath(toolsFilePath)
       : await this.client.createSession()
+    if (engineFor(this.client).scopedTools) toolsFilePath = this.client.getSessionToolsFilePath(session.sessionId) ?? toolsFilePath
     try {
       checkCancellation()
       await this.ensureSessionMode(session)

@@ -1,4 +1,5 @@
-import { afterEach, expect, mock, spyOn, test } from "bun:test"
+import { afterEach, expect, mock, spyOn } from "bun:test"
+import { virtualTest as test } from "./v3-virtual-time"
 import { existsSync, mkdirSync, readFileSync, writeFileSync, utimesSync } from "node:fs"
 import { join } from "node:path"
 import { ACPClient, type PermissionRequest } from "../src/acp-client"
@@ -35,9 +36,10 @@ test("v3 writes the restricted mode before spawning and sends its unique id", as
 
 test.each(["vibe", undefined])("v3 rejects fallback or missing modes (%s)", async (mode) => {
   const h = harness()
+  let attempts = 0
   h.handle((m, p) => {
     if (m.method !== "session/new") return
-    p.reply(m.id, { sessionId: "session", modes: mode ? { currentModeId: mode } : undefined })
+    p.reply(m.id, { sessionId: `session-${++attempts}`, modes: mode ? { currentModeId: mode } : undefined })
     return true
   })
   await h.client.start()
@@ -48,10 +50,12 @@ test.each(["vibe", undefined])("v3 rejects fallback or missing modes (%s)", asyn
 
 test.each(["session/new", "session/load"])("not_found before %s registration is retained", async (method) => {
   const h = harness()
+  let attempts = 0
   h.handle((m, p) => {
     if (m.method !== method) return
-    p.notify("_kiro/customAgent/not_found", { sessionId: "session", requestedAgent: h.client.getAgentName(), fallbackAgent: "vibe" })
-    p.reply(m.id, { sessionId: "session", modes: { currentModeId: h.client.getAgentName() } })
+    const sessionId = method === "session/new" ? `session-${++attempts}` : "session"
+    p.notify("_kiro/customAgent/not_found", { sessionId, requestedAgent: h.client.getAgentName(), fallbackAgent: "vibe" })
+    p.reply(m.id, { sessionId, modes: { currentModeId: h.client.getAgentName() } })
     return true
   })
   await h.client.start()

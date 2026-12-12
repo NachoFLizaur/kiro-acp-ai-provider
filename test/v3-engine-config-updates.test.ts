@@ -153,10 +153,12 @@ test("v3 config notifications received before a setter reply keep the newer view
 
 for (const validReply of [true, false]) test(`v3 mode notifications preserve initial validation with valid reply ${validReply}`, async () => {
   const h = harness()
+  let attempts = 0
   h.handle((m, p) => {
     if (m.method !== "session/new") return
-    notify(h, "session", { sessionUpdate: "current_mode_update", currentModeId: validReply ? "vibe" : h.client.getAgentName() })
-    p.reply(m.id, { sessionId: "session", modes: { currentModeId: validReply ? h.client.getAgentName() : "vibe" }, configOptions: withoutEffort() })
+    const sessionId = `session-${++attempts}`
+    notify(h, sessionId, { sessionUpdate: "current_mode_update", currentModeId: validReply ? "vibe" : h.client.getAgentName() })
+    p.reply(m.id, { sessionId, modes: { currentModeId: validReply ? h.client.getAgentName() : "vibe" }, configOptions: withoutEffort() })
     return true
   })
   await h.client.start()

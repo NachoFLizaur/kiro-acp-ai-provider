@@ -785,10 +785,11 @@ export class ACPClient {
     return this.sendNewSession()
   }
 
-  private async sendNewSession(mcpServers: AcpStdioMcpServer[] = [], toolsFilePath?: string): Promise<ACPSession> {
+  private async sendNewSession(mcpServers: AcpStdioMcpServer[] = [], toolsFilePath?: string, retry = this.engine.scopedTools && !!this.options.agent): Promise<ACPSession> {
     const reload = this.prepareAgentProfile()
     if (reload) await reload
     const creation = Symbol()
+    const tools = retry && toolsFilePath && existsSync(toolsFilePath) ? readFileSync(toolsFilePath) : undefined
     let registering: string | undefined
     this.newSessionCreations.add(creation)
     try {
@@ -826,6 +827,12 @@ export class ACPClient {
       return session
     } catch (error) {
       if (registering !== undefined && this.newSessionRegistrations.get(registering) === creation) await this.closeSession(registering)
+      if (retry && registering !== undefined && (error instanceof KiroModeError || error instanceof KiroBridgeError)) {
+        const path = toolsFilePath ? this.createSessionToolsFilePath(randomBytes(4).toString("hex")) : undefined
+        if (path && tools) writeFileSync(path, tools, { mode: 0o600 })
+        await this.waitForProfileReload()
+        return this.sendNewSession(path ? this.mcpEntriesForToolsFile(path) : mcpServers, path, false)
+      }
       throw error
     } finally {
       if (registering !== undefined) {

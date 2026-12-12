@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test"
+import { expect } from "bun:test"
+import { virtualTest as test } from "./v3-virtual-time"
 import { existsSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
@@ -32,13 +33,13 @@ for (const failFirstCreation of [false, true]) test(`a missing saved agent repla
       { role: "user" as const, content: [{ type: "text" as const, text: "What did I say?" }] },
     ] }
     for (let turn = 0; turn < 3; turn++) {
-      if (failFirstCreation && turn === 0) await expect(model.doStream(options)).rejects.toBeInstanceOf(Error)
-      else for await (const _part of (await model.doStream(options)).stream) {}
+      for await (const part of (await model.doStream(options)).stream) expect(part.type).not.toBe("error")
     }
     const messages = h.processes[0]!.messages
     expect(messages.filter(m => m.method === "session/load")).toHaveLength(1)
     const prompts = messages.filter(m => m.method === "session/prompt")
-    expect(prompts).toHaveLength(failFirstCreation ? 2 : 3)
+    expect(prompts).toHaveLength(3)
+    expect(creations).toBe(failFirstCreation ? 2 : 1)
     expect(prompts.every(m => m.params.sessionId !== "saved")).toBe(true)
     expect(prompts[0].params.prompt[0].text).toContain("User: Remember zebra42")
   } finally { await h.dispose() }

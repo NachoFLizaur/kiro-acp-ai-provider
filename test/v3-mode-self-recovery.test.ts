@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect } from "bun:test"
+import { virtualTest as test } from "./v3-virtual-time"
 import { existsSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
@@ -11,7 +12,7 @@ test.each(["restore", "fork", "fail"])("v3 abandons a prior mode violation befor
   let fresh = 0
   h.handle((m, p) => {
     if (m.method === "session/set_mode") { p.reply(m.id, { modes: { currentModeId: kind === "restore" ? h.client.getAgentName() : "vibe" } }); return true }
-    if (m.method === "session/new" && ++fresh > 1 && kind === "fail") { p.reply(m.id, { sessionId: "bad", modes: { currentModeId: "vibe" } }); return true }
+    if (m.method === "session/new" && ++fresh > 1 && kind === "fail") { p.reply(m.id, { sessionId: `bad-${fresh}`, modes: { currentModeId: "vibe" } }); return true }
   })
   const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
   const options = { headers: { "x-session-affinity": "repair" }, prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "hello" }] }] }

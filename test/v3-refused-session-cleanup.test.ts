@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from "bun:test"
+import { expect, spyOn } from "bun:test"
+import { virtualTest as test } from "./v3-virtual-time"
 import { existsSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
@@ -35,7 +36,8 @@ for (const failure of ["reply", "after-create"]) test(`refused fresh sessions ar
       prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "hello" }] }] }
     for (let i = 0; i < 3; i++) await expect(model.doStream(options)).rejects.toBeInstanceOf(KiroModeError)
     const messages = h.processes[0].messages
-    expect(messages.filter((m: any) => m.method === "session/close").map((m: any) => m.params.sessionId)).toEqual(["refused-1", "refused-2", "refused-3"])
+    expect(messages.filter((m: any) => m.method === "session/close").map((m: any) => m.params.sessionId)).toEqual(
+      Array.from({ length: failure === "reply" ? 6 : 3 }, (_, index) => `refused-${index + 1}`))
     expect(messages.filter((m: any) => m.method === "session/prompt")).toHaveLength(0)
     expect(paths.every(path => !existsSync(path))).toBe(true)
     for (const name of ["sessions", "ownedSessions", "sessionMcpEntries", "sessionBridgePaths", "sessionSafety", "sessionToolsFiles"]) {
