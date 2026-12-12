@@ -372,7 +372,7 @@ export class ACPClient {
   private readonly restoreFailures = new Map<string, KiroSessionRestoreError>()
   private readonly modeConfirmationFailures = new WeakSet<object>()
   private readonly bridgeErrors = new Map<string, KiroBridgeError>()
-  private readonly modeRestorations = new Map<string, { modeId?: unknown; previousError?: KiroModeError; failed?: boolean }>()
+  private readonly modeRestorations = new Map<string, { modeId?: unknown; previousError?: KiroModeError; previousRestore?: KiroSessionRestoreError; failed?: boolean }>()
   private readonly loadedSessions = new Set<string>()
   private readonly closingSessions = new Set<string>()
   private readonly sessions = new Map<string, ACPSession>()
@@ -883,26 +883,43 @@ export class ACPClient {
     this.setupAgentConfig()
     const target = sessionId
     if (!target || !this.sessions.has(target)) return true
-    const previous = this.modeErrors.get(target) ?? new KiroModeError()
-    this.modeErrors.set(target, previous)
-    const restoration = { previousError: previous }
-    this.modeRestorations.set(target, restoration)
-    const cached = this.sessions.get(target)
-    const session: ACPSession = { sessionId: target, modes: { currentModeId: "", availableModes: [] }, models: cached?.models ?? { currentModelId: "", availableModels: [] }, configOptions: cached?.configOptions }
     try {
-      await this.restoreSessionMode(session)
-      if (this.modeRestorations.get(target)?.modeId !== this.getAgentName()) throw new KiroModeError()
-      this.modeRestorations.delete(target)
-      this.modeErrors.delete(target)
-      this.validateSessionMode(session)
-      this.cacheSession(session)
+      await this.confirmSessionMode(target, this.getAgentName()!)
       return true
     } catch (error) {
       if (!(error instanceof KiroModeError || error instanceof KiroSessionRestoreError)) throw error
       appendDebugRecord({ repair: target, error: error.message })
-      if (this.modeRestorations.get(target) === restoration) this.modeErrors.set(target, previous)
       return false
-    } finally { if (this.modeRestorations.get(target) === restoration) this.modeRestorations.delete(target) }
+    }
+  }
+
+  private async confirmSessionMode(sessionId: string, modeId: string): Promise<void> {
+    this.assertSessionIdle(sessionId)
+    const cached = this.sessions.get(sessionId)
+    if (!cached || this.closingSessions.has(sessionId)) throw new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON })
+    const previous = this.modeErrors.get(sessionId) ?? new KiroModeError()
+    const restoration = { previousError: previous, previousRestore: this.restoreFailures.get(sessionId) }
+    this.modeErrors.set(sessionId, previous)
+    this.modeRestorations.set(sessionId, restoration)
+    const session: ACPSession = { ...cached, modes: { ...cached.modes, currentModeId: "" } }
+    try {
+      await this.restoreSessionMode(session, modeId)
+      if (!this.running) throw new KiroACPConnectionError("Client is not running")
+      const state = this.modeRestorations.get(sessionId)
+      if (state !== restoration || state.failed || state.modeId !== modeId || this.sessions.get(sessionId) !== cached || this.closingSessions.has(sessionId)) throw new KiroModeError()
+      const error = this.bridgeErrors.get(sessionId) ?? (this.restoreFailures.get(sessionId) !== restoration.previousRestore ? this.restoreFailures.get(sessionId) : undefined)
+      if (error) throw error
+      if (!this.validateSessionTools(sessionId)) throw new KiroModeError()
+      this.modeRestorations.delete(sessionId)
+      this.modeErrors.delete(sessionId)
+      if (this.restoreFailures.get(sessionId) === restoration.previousRestore) this.restoreFailures.delete(sessionId)
+      this.validateSessionMode(session)
+      this.cacheSession(session)
+    } catch (error) {
+      const current = this.sessions.get(sessionId)
+      if (current === cached || current === session) this.modeErrors.set(sessionId, previous)
+      throw error
+    } finally { if (this.modeRestorations.get(sessionId) === restoration) this.modeRestorations.delete(sessionId) }
   }
 
   /** @internal */
@@ -936,15 +953,16 @@ export class ACPClient {
     return this.engine.isHeldElsewhere(error)
   }
 
-  private async restoreSessionMode(session: ACPSession): Promise<void> {
+  private async restoreSessionMode(session: ACPSession, modeId = this.getAgentName()!): Promise<void> {
     const sessionId = session.sessionId
-    const agent = this.getAgentName()!
+    const agent = modeId
     const state = this.modeRestorations.get(sessionId)!
     /* Re-read restoration identity and mode/restore/bridge errors after every wait.
        A missing or replaced v3 restoration refuses confirmation instead of reviving a retired session. */
     const assertRestoration = () => {
       if (!state || this.modeRestorations.get(sessionId) !== state) throw new KiroModeError()
-      const error = this.restoreFailures.get(sessionId) ?? this.bridgeErrors.get(sessionId) ?? this.modeErrors.get(sessionId)
+      const restoreError = this.restoreFailures.get(sessionId)
+      const error = this.bridgeErrors.get(sessionId) ?? (restoreError !== state.previousRestore ? restoreError : undefined) ?? this.modeErrors.get(sessionId)
       if (state.failed || (error && error !== state.previousError)) throw error ?? new KiroModeError()
     }
     assertRestoration()
@@ -1367,7 +1385,11 @@ export class ACPClient {
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
-    if (this.engine.id === "v3" && this.options.agent && modeId !== this.getAgentName()) throw new KiroModeError()
+    if (this.engine.id === "v3") {
+      if (this.options.agent && modeId !== this.getAgentName()) throw new KiroModeError()
+      await this.confirmSessionMode(sessionId, modeId)
+      return
+    }
     await this.sendRequest("session/set_mode", { sessionId, modeId })
   }
 
