@@ -923,7 +923,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const configured = this.config.contextWindow !== undefined
     const window = configured ? this.config.contextWindow : metadata?.contextWindow
     const usage = estimateUsage(chars, metadata?.contextUsagePercentage, window)
-    usage.raw = { outputEstimated: true, contextWindow: window, contextWindowEstimated: !configured }
+    usage.raw = { outputEstimated: true, contextWindow: window, contextWindowEstimated: !configured && window !== undefined }
     return usage
   }
 

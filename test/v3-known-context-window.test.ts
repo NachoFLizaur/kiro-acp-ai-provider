@@ -21,6 +21,17 @@ for (const contextWindow of [undefined, 200000]) test(`v3 does not invent a firs
     expect(usage.inputTokens.total).toBe(contextWindow ? 9900 : undefined)
     expect(usage.outputTokens.total).toBe(100)
     expect(usage.raw.contextWindow).toBe(contextWindow)
+    expect(usage.raw.contextWindowEstimated).toBe(false)
+  } finally { await h.dispose() }
+})
+
+test("a CLI-derived window is marked estimated only when it exists", async () => {
+  const h = v3Harness()
+  try {
+    const model = new KiroACPLanguageModel("claude-haiku-5.5", { client: h.client })
+    const usage = Reflect.get(model, "turnUsage").call(model, 4, { contextWindow: 200000 })
+    expect(usage.raw.contextWindow).toBe(200000)
+    expect(usage.raw.contextWindowEstimated).toBe(true)
   } finally { await h.dispose() }
 })
 
