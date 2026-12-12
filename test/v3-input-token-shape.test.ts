@@ -22,7 +22,7 @@ async function finishUsage(engine: "v2" | "v3", percentage?: number, contextWind
   return usage
 }
 
-for (const [percentage, window, total] of [[12.3456, 100000, 12345], [12.3456, undefined, 24690], [0, 100000, 0], [undefined, 100000, undefined]] as const) test(`v3 exposes noCache for percentage ${String(percentage)} and window ${String(window)}`, async () => {
+for (const [percentage, window, total] of [[12.3456, 100000, 12345], [12.3456, undefined, undefined], [0, 100000, 0], [undefined, 100000, undefined]] as const) test(`v3 exposes noCache for percentage ${String(percentage)} and window ${String(window)}`, async () => {
   const usage = await finishUsage("v3", percentage, window)
   expect(usage.inputTokens).toEqual({ total, noCache: total, cacheRead: undefined, cacheWrite: undefined })
   expect(usage.inputTokens.noCache ?? 0).toBe(total ?? 0)

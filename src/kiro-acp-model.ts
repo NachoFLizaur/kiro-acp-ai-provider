@@ -176,7 +176,7 @@ export interface KiroACPStallSettings {
 export interface KiroACPModelConfig {
   client: ACPClient
   sessionId?: string
-  /** Max context window in tokens. Default: 1_000_000. */
+  /** Context window in tokens; v2 defaults to 1M, while v3 leaves input unknown without a known window. */
   contextWindow?: number
   /** Explicit configured effort. Per-call `providerOptions.kiro.reasoningEffort` overrides it. */
   effort?: KiroEffort
@@ -288,11 +288,11 @@ function emptyUsage(): LanguageModelV3Usage {
 function estimateUsage(
   outputCharCount: number,
   contextPercentage: number | undefined,
-  contextWindow: number,
+  contextWindow: number | undefined,
 ): LanguageModelV3Usage {
   const output = Math.round(outputCharCount / 4)
 
-  const total = contextPercentage != null
+  const total = contextPercentage != null && contextWindow !== undefined
     ? Math.round((contextPercentage / 100) * contextWindow)
     : undefined
 
@@ -900,7 +900,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private turnUsage(chars: number, metadata: SessionMetadata | undefined): LanguageModelV3Usage {
     if (!engineFor(this.client).scopedTools) return estimateUsage(chars, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000)
     const configured = this.config.contextWindow !== undefined
-    const window = (configured ? this.config.contextWindow : metadata?.contextWindow) ?? 1_000_000
+    const window = configured ? this.config.contextWindow : metadata?.contextWindow
     const usage = estimateUsage(chars, metadata?.contextUsagePercentage, window)
     usage.raw = { outputEstimated: true, contextWindow: window, contextWindowEstimated: !configured }
     return usage

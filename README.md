@@ -64,7 +64,7 @@ const kiro = createKiroAcp({
   agent: "my-agent",              // Custom agent name; required for host tools
   trustAllTools: true,            // v2 only; ignored on v3
   agentPrompt: "You are a ...",   // Custom system prompt
-  contextWindow: 200_000,         // Max context window in tokens (default: 1_000_000)
+  contextWindow: 200_000,         // Max context window in tokens (v2 default: 1_000_000)
   contextWindows: {               // Per-model context windows keyed by model ID;
     "claude-sonnet-4.6": 200_000, // takes precedence over contextWindow for that model
   },
@@ -108,6 +108,7 @@ On v3:
 
 - The generated agent is selected as a session mode. New sessions must confirm it. Missing or edited profiles are rewritten, and saved or resident sessions must confirm the current agent before prompting. Failed confirmation blocks prompting.
 - Model and effort settings use session config options. `listModels()` reads the model catalogue and advertised effort levels from one session without switching models.
+- Input tokens stay unknown until `contextWindow`/`contextWindows` supplies a window or a runtime breakdown reports a full-capacity total. Rounded category percentages are not used to guess it. Context usage includes the response, so estimated output is subtracted from the input estimate. Output remains estimated, and the cache split is unknown.
 - Unusable saved sessions, held sessions and explicit restore mismatches can start a new session with conversation replay. Mode-confirmation and connection failures propagate unchanged. A foreign mode is never used for a prompt.
 - A second prompt on a busy session is rejected locally, without cancelling the running turn. Steering and cancellation keep their existing requests.
 - `trustAllTools` is ignored. Every bridge call goes through the permission check. Approval requires an offered `accept` or `allow_once` ID with a compatible one-time kind; rejection uses `reject` or `reject_once`. Unknown IDs are cancelled, even if labelled one-time. Persistent approvals are not selected.

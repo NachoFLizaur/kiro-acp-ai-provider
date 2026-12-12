@@ -14,6 +14,6 @@ for (const contextWindow of [undefined, 100000]) test(`v3 input subtracts estima
   const model = new KiroACPLanguageModel("model", { client: h.client, contextWindow, stall: { afterMs: 0 } })
   let usage: any
   for await (const part of (await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })).stream) if (part.type === "finish") usage = part.usage
-  expect(usage.inputTokens.total).toBe(Math.round(0.123456 * (contextWindow ?? 200000)) - 1)
+  expect(usage.inputTokens.total).toBe(contextWindow === undefined ? undefined : Math.round(0.123456 * contextWindow) - 1)
   expect(usage.raw.outputEstimated).toBe(true)
 })

@@ -250,10 +250,9 @@ export const v3Engine: KiroEngine = {
     if (kiro.kind === "context_usage") {
       const usage = (record(kiro.contextUsage) ? kiro.contextUsage.usagePercentage : undefined) ?? kiro.usagePercentage
       const breakdown = kiro.breakdown
-      const entries = record(breakdown) || Array.isArray(breakdown) ? Object.values(breakdown).filter(record) as Array<{ tokens?: number; percent?: number }> : []
-      const best = entries.filter((item) => item && typeof item.tokens === "number" && item.tokens > 0 && typeof item.percent === "number" && item.percent > 0).sort((a, b) => b.percent! - a.percent!)[0]
-      const inferred = best ? Math.round(best.tokens! * 100 / best.percent!) : undefined
-      const contextWindow = inferred && Number.isSafeInteger(inferred) ? inferred : undefined
+      const total = record(breakdown) && record(breakdown.total) ? breakdown.total : undefined
+      const contextWindow = total?.percent === 100 && typeof total.tokens === "number" &&
+        Number.isSafeInteger(total.tokens) && total.tokens > 0 ? total.tokens : undefined
       if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0) return { kind: "context", sessionId, percentage: usage, contextWindow }
     }
   },

@@ -27,7 +27,8 @@ export interface KiroACPProviderSettings {
   /**
    * Max context window in tokens, applied to every model from this provider.
    * Used when no per-call `contextWindow` override and no matching
-   * `contextWindows[modelId]` entry is given. Falls back to 1_000_000.
+   * `contextWindows[modelId]` entry is given. V2 defaults to 1M; v3 leaves
+   * input tokens unknown until a window is configured or reported.
    */
   contextWindow?: number
   /** Per-model context windows keyed by model id, e.g. relayed from a host's model catalog (models.dev). Used when no per-call `contextWindow` override is given. */
@@ -139,8 +140,8 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       client,
       sessionId: settings.sessionId,
       // Resolution order: explicit per-call override → per-model relay map
-      // (e.g. host catalog from models.dev) → provider-level setting → 1M
-      // flat fallback for unknown model ids.
+      // (e.g. host catalog from models.dev) -> provider-level setting.
+      // v2 retains its 1M fallback; v3 requires a known window.
       contextWindow:
         overrides?.contextWindow ??
         settings.contextWindows?.[modelId] ??
