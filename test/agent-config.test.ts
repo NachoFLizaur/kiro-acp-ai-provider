@@ -72,7 +72,7 @@ describe("getMcpServerName", () => {
       expect(config.mcpServers).toEqual({
         [expectedName]: {
           command: "node",
-          args: ["/path/to/bridge.js", "--tools", toolsFilePath],
+          args: ["/path/to/bridge.js", "--tools", toolsFilePath, "--timeout-ms", "2730000"],
           cwd: "/project",
         },
       })
@@ -88,6 +88,16 @@ describe("agent config meta-prompt", () => {
     toolsFilePath: "/path/to/tools.json",
     cwd: "/project",
   }
+
+  test("derives the public agent config bridge timeout from minutes", () => {
+    const config = generateAgentConfig({ ...baseOptions, mcpTimeout: 2 })
+    expect(config.mcpServers).toEqual({
+      "kiro-acp-tools": {
+        command: "node", cwd: "/project",
+        args: ["/path/to/bridge.js", "--tools", "/path/to/tools.json", "--timeout-ms", "150000"],
+      },
+    })
+  })
 
   for (const [name, generate] of [
     ["generateAgentConfig", (prompt?: string) => generateAgentConfig({ ...baseOptions, prompt })],

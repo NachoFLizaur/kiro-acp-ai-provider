@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync, renameSync, unlinkSync, readdirSync, statSync } from "node:fs"
 import { randomBytes } from "node:crypto"
 import { join, dirname, basename } from "node:path"
+import { deriveToolTimeLimits } from "./tool-time-limit"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -13,6 +14,7 @@ export interface AgentConfigOptions {
   cwd: string
   prompt?: string
   model?: string
+  mcpTimeout?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +87,7 @@ export function mcpServerEntry(options: {
   return {
     command: "node",
     args: [options.mcpBridgePath, "--tools", options.toolsFilePath,
-      ...(options.timeoutMs !== undefined ? ["--timeout-ms", String(options.timeoutMs)] : [])],
+      "--timeout-ms", String(options.timeoutMs ?? deriveToolTimeLimits().bridgeMs)],
     cwd: options.cwd,
   }
 }
@@ -112,6 +114,7 @@ export function generateAgentConfig(options: AgentConfigOptions): Record<string,
         mcpBridgePath: options.mcpBridgePath,
         toolsFilePath: options.toolsFilePath,
         cwd: options.cwd,
+        timeoutMs: deriveToolTimeLimits(options.mcpTimeout).bridgeMs,
       }),
     },
     prompt:

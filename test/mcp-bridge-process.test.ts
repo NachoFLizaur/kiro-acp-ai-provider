@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
+import { parseBridgeOptions } from "../src/mcp-bridge-options"
 
 let child: ChildProcessWithoutNullStreams | undefined
 let server: Server | undefined
@@ -89,10 +90,7 @@ test("uses the bridge timeout supplied on the command line", async () => {
 })
 
 for (const args of [[], ...["0", "-1", "0.1", "2147483648", "Infinity", "NaN"].map(value => ["--timeout-ms", value])]) {
-  test(`keeps the fallback timeout for ${args.at(-1) ?? "missing argv"}`, async () => {
-    const client = await bridge(args, res => {
-      setTimeout(() => res.end(JSON.stringify({ status: "success", result: "done" })), 50)
-    })
-    expect((await client.call(1)).result).toEqual({ content: [{ type: "text", text: "done" }] })
+  test(`keeps the fallback timeout for ${args.at(-1) ?? "missing argv"}`, () => {
+    expect(parseBridgeOptions(["--tools", "tools.json", ...args]).timeoutMs).toBe(2_730_000)
   })
 }

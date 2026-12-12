@@ -15,6 +15,8 @@ import * as http from "node:http"
 import { randomBytes } from "node:crypto"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { ToolExecuteResponse } from "./ipc-server"
+import { deriveToolTimeLimits } from "./tool-time-limit"
+import { parseBridgeOptions } from "./mcp-bridge-options"
 
 // Per-process unique prefix to avoid callId collisions across bridge processes
 const BRIDGE_ID = randomBytes(4).toString("hex")
@@ -63,42 +65,6 @@ interface MCPContentBlock {
 interface MCPToolResult {
   content: MCPContentBlock[]
   isError?: boolean
-}
-
-// ---------------------------------------------------------------------------
-// CLI argument parsing
-// ---------------------------------------------------------------------------
-
-const DEFAULT_HTTP_TIMEOUT_MS = 310_000
-
-function parseArgs(): { toolsPath: string; cwd: string; timeoutMs: number } {
-  const args = process.argv.slice(2)
-  let toolsPath = ""
-  let cwd = process.cwd()
-  let timeoutMs = DEFAULT_HTTP_TIMEOUT_MS
-
-  for (let i = 0; i < args.length; i++) {
-    switch (args[i]) {
-      case "--tools":
-        toolsPath = args[++i] ?? ""
-        break
-      case "--cwd":
-        cwd = args[++i] ?? process.cwd()
-        break
-      case "--timeout-ms": {
-        const value = Number(args[++i])
-        if (Number.isInteger(value) && value > 0 && value <= 2_147_483_647) timeoutMs = value
-        break
-      }
-    }
-  }
-
-  if (!toolsPath) {
-    log("error", "Missing required --tools argument")
-    process.exit(1)
-  }
-
-  return { toolsPath, cwd, timeoutMs }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +178,7 @@ class MCPBridgeServer {
   private readonly inFlight = new Map<number | string, AbortController>()
 
   constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
-    private readonly timeoutMs = DEFAULT_HTTP_TIMEOUT_MS) {
+    private readonly timeoutMs = deriveToolTimeLimits().bridgeMs) {
     this.tools = tools
     this.cwd = cwd
     this.toolsPath = toolsPath
@@ -562,7 +528,11 @@ function watchToolsFile(toolsPath: string, server: MCPBridgeServer): void {
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  const { toolsPath, cwd, timeoutMs } = parseArgs()
+  const { toolsPath, cwd, timeoutMs } = parseBridgeOptions(process.argv.slice(2))
+  if (!toolsPath) {
+    log("error", "Missing required --tools argument")
+    process.exit(1)
+  }
 
   log("info", `Starting MCP bridge server (cwd: ${cwd})`)
   log("info", `Tools file: ${toolsPath}`)

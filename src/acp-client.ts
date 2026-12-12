@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
 import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
 import { createIPCServer, type IPCServer } from "./ipc-server"
-import { deriveToolTimeLimits } from "./tool-time-limit"
+import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
@@ -330,7 +330,7 @@ export interface AcpStdioMcpServer {
 
 export class ACPClient {
   private readonly options: ACPClientOptions
-  private readonly limits: ReturnType<typeof deriveToolTimeLimits>
+  private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
   private readline: ReadlineInterface | null = null
   private nextId = 0
@@ -404,7 +404,7 @@ export class ACPClient {
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
   }
 
-  get toolTimeLimits(): Readonly<ReturnType<typeof deriveToolTimeLimits>> {
+  get toolTimeLimits(): Readonly<ToolTimeLimits> {
     return this.limits
   }
 
