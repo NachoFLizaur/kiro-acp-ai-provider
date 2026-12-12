@@ -121,6 +121,12 @@ const MAX_SUPERSEDED_CONFIGURED_SESSIONS = 64
 const supersededConfiguredSessions = new WeakMap<ACPClient, Set<string>>()
 const promptSetupLocks = new WeakMap<ACPClient, Promise<void>>()
 
+interface ToolDeliveryContext {
+  assertCurrent(callId: string): void
+  cancel(callId: string): void
+}
+const streamDeliveryContexts = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, () => ToolDeliveryContext>()
+
 interface TurnCarry {
   events: CarriedEvent[]
   chars: number
@@ -1985,29 +1991,36 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const textId = `txt-${streamSegment}`
     const reasoningId = `reasoning-${streamSegment}`
 
-    const blockedToolCalls = new Set<string>()
+    const blockedToolCalls = new WeakMap<ToolDeliveryContext, Set<string>>()
     const deliveryIPC = engineFor(this.client).scopedTools ? this.client.getIPCServer() : null
+    let currentDelivery: ToolDeliveryContext = {
+      assertCurrent: callId => {
+        this.client.assertSessionAction(sessionId, sessionGeneration)
+        const currentLane = this.sessionToolsFiles.get(sessionId)
+        if (promptAbort.signal.aborted || this.discardedTurns.has(promptAbort) || this.promptAborts.get(sessionId) !== promptAbort ||
+          currentLane?.filePath !== laneId || currentLane?.generation !== laneGeneration) throw new Error("Tool turn is no longer active")
+        if (!deliveryIPC?.hasPendingCall(callId)) throw new Error("Tool call is no longer pending")
+      },
+      cancel: callId => { deliveryIPC?.retireCall(callId); deliveryIPC?.cancelToolCall(callId) },
+    }
     let deliveryError: unknown
-    const { readable, writable } = new TransformStream<LanguageModelV3StreamPart, LanguageModelV3StreamPart>({
-      transform: (part, controller) => {
+    const { readable, writable } = new TransformStream<{ part: LanguageModelV3StreamPart; delivery: ToolDeliveryContext }, LanguageModelV3StreamPart>({
+      transform: ({ part, delivery }, controller) => {
         if (engineFor(this.client).scopedTools) {
           const callId = part.type === "tool-call" ? part.toolCallId
             : part.type === "tool-input-start" || part.type === "tool-input-delta" || part.type === "tool-input-end" ? part.id : undefined
           if (callId !== undefined) {
-            if (blockedToolCalls.has(callId)) return
-            /* Transform runs after readable backpressure, immediately before executable events are exposed.
-               Replaced sessions or turns cancel the call; v2 keeps its existing delivery path. */
+            if (blockedToolCalls.get(delivery)?.has(callId)) return
+            /* Forwarded events retain their real session/turn/IPC owner through readable backpressure.
+               Recheck that owner immediately before exposure; v2 keeps its existing delivery path. */
             try {
-              this.client.assertSessionAction(sessionId, sessionGeneration)
-              const currentLane = this.sessionToolsFiles.get(sessionId)
-              if (promptAbort.signal.aborted || this.discardedTurns.has(promptAbort) || this.promptAborts.get(sessionId) !== promptAbort ||
-                currentLane?.filePath !== laneId || currentLane?.generation !== laneGeneration) throw new Error("Tool turn is no longer active")
-              if (!deliveryIPC?.hasPendingCall(callId)) throw new Error("Tool call is no longer pending")
+              delivery.assertCurrent(callId)
             } catch (error) {
               deliveryError ??= error
-              blockedToolCalls.add(callId)
-              deliveryIPC?.retireCall(callId)
-              deliveryIPC?.cancelToolCall(callId)
+              const blocked = blockedToolCalls.get(delivery) ?? new Set<string>()
+              blocked.add(callId)
+              blockedToolCalls.set(delivery, blocked)
+              delivery.cancel(callId)
               return
             }
           }
@@ -2020,12 +2033,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       },
     })
     const writer = writable.getWriter()
+    streamDeliveryContexts.set(readable, () => currentDelivery)
+    void writer.closed.finally(() => { streamDeliveryContexts.delete(readable) }).catch(() => {})
 
     // Chain writes sequentially to respect backpressure and preserve ordering
     let writeChain = Promise.resolve()
-    const writePart = (part: LanguageModelV3StreamPart) => {
+    const writePart = (part: LanguageModelV3StreamPart, delivery = currentDelivery) => {
       if (streamClosed) return
-      writeChain = writeChain.then(() => writer.write(part)).catch(() => { streamClosed = true })
+      writeChain = writeChain.then(() => writer.write({ part, delivery })).catch(() => { streamClosed = true })
     }
 
     // `stream-start` is emitted exactly once per stream, by whichever block
@@ -2660,11 +2675,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             try {
               const replacement = await params.recoverPrompt(err)
               if (replacement) {
+                const replacementDelivery = streamDeliveryContexts.get(replacement)
                 if (promptAbort.signal.aborted) this.config.turns?.release(promptAbort)
                 finishStallTracking(() => undefined)
                 removeAbortListener()
                 for await (const part of replacement) {
                   if (streamClosed) break
+                  if (replacementDelivery) currentDelivery = replacementDelivery()
                   if (part.type === "stream-start" && streamStarted) continue
                   if (part.type === "stream-start") streamStarted = true
                   writePart(part)
