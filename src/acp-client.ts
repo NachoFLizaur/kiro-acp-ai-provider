@@ -504,10 +504,12 @@ export class ACPClient {
     // rejecting pending requests — the process can write a valid response
     // to stdout and then exit.
     this.process.on("exit", (code, signal) => {
-      if (this.running) processFailed(this, true)
+      const unexpected = this.running
+      if (unexpected) processFailed(this, true)
       this.running = false
 
       const rejectPending = () => {
+        if (unexpected) processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
         for (const [id, pending] of this.pending) {
           const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
           pending.reject(
@@ -528,7 +530,7 @@ export class ACPClient {
     })
 
     this.process.on("error", (err) => {
-      processFailed(this, true)
+      processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
       this.running = false
       for (const [id, pending] of this.pending) {
         const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""

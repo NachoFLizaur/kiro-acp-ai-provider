@@ -28,7 +28,7 @@ import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
 import { subClientsChanged } from "./subclient-lifecycle"
-import { hasLostProcess } from "./client-failure"
+import { consumeLostPrompt, hasLostProcess } from "./client-failure"
 import { clientEnvironment } from "./client-environment"
 
 // ---------------------------------------------------------------------------
@@ -675,9 +675,8 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
         if (part.type === "text") {
           parts.push(part.text)
         }
+        // Include calls only when carrying an unmatched result as replay data.
         if (includeCalls && part.type === "tool-call") parts.push(`Earlier tool call: ${part.toolName} ${JSON.stringify(part.input)}`)
-        // Skip tool-call parts — including tool names primes the model
-        // to reference tools that may not be available in the new session.
       }
       if (parts.length > 0) {
         historyParts.push(`Assistant: ${parts.join("\n")}`)
@@ -2497,7 +2496,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     reset = false,
   ): Promise<LanguageModelV3StreamResult> {
-    const recoveringCrash = hasLostProcess(this.client)
+    const restartingProcess = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
     let beside = false
     if (!reset && affinityId) {
@@ -2511,6 +2510,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const sessionAffinity = affinityFromOptions(options)
     const { session, created } = await this.acquireSession(options.tools, sessionAffinity)
+    const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) || (created && restartingProcess)
     if (beside) this.sideSessions.add(session.sessionId)
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
