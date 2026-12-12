@@ -25,7 +25,7 @@ for (const requested of ["only-model", "different-model"]) test(`a bounded bare 
   }
 })
 
-test("models without effort metadata do not incur an effort wait", async () => {
+test("models without effort metadata get a bounded wait and report unavailable effort", async () => {
   const h = v3Harness()
   cleanups.push(() => h.dispose())
   await h.client.start()
@@ -35,6 +35,6 @@ test("models without effort metadata do not incur an effort wait", async () => {
   ] } })
   const timer = spyOn(globalThis, "setTimeout")
   cleanups.push(() => timer.mockRestore())
-  expect(await h.client.setEffort(sessionId, "high")).toEqual({ success: true, message: "" })
-  expect(timer.mock.calls.filter(call => call[1] === 2000)).toHaveLength(0)
+  expect(await h.client.setEffort(sessionId, "high")).toEqual({ success: false, message: "Effort options did not become available within 2000ms" })
+  expect(timer.mock.calls.filter(call => call[1] === 2000)).toHaveLength(1)
 })

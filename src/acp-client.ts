@@ -1305,7 +1305,7 @@ export class ACPClient {
       const effort = session?.configOptions?.find((option) => option.id === "effortLevel")
       if (effort) {
         if (effort.currentValue !== level) await this.setConfigOption(sessionId, "effortLevel", level)
-      } else if (session && this.engine.config.supportsEffort(session) === true) {
+      } else if (session && this.engine.config.supportsEffort(session) !== false) {
         return { success: false, message: `Effort options did not become available within ${V3_CONFIG_WAIT_MS}ms` }
       }
       return { success: true, message: "" }
@@ -1318,7 +1318,7 @@ export class ACPClient {
       const session = this.sessions.get(sessionId)
       return !session || !this.sessionUsable(sessionId, "prompt") ||
         session.configOptions?.some((option) => option.id === "effortLevel") === true ||
-        this.engine.config!.supportsEffort(session) !== true
+        this.engine.config!.supportsEffort(session) === false
     }
     await this.waitForSession(sessionId, ready)
   }
