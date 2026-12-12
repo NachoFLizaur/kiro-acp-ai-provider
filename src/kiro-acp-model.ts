@@ -105,6 +105,7 @@ type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; 
 
 const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
+const MAX_RETIRED_CALL_IDS = 1_000
 
 interface TurnCarry {
   events: CarriedEvent[]
@@ -816,6 +817,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * The next doStream() (with tool results) uses this to resume.
    */
   private pendingTurns = new Map<string, PendingTurnState>()
+  private readonly retiredCallIds = new Set<string>()
 
   /**
    * Isolated ACP clients for subagent sessions (separate kiro-cli processes).
@@ -1446,18 +1448,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         trailingStart = index
       }
       const trailingResults = this.extractToolResults(options.prompt.slice(trailingStart))
-      if (trailingResults.length > 0 && trailingResults.every(result => this.client.getIPCServer()?.hasExpiredCall(result.toolCallId))) {
-        return {
-          stream: new ReadableStream<LanguageModelV3StreamPart>({
-            start(controller) {
-              controller.enqueue({ type: "stream-start", warnings: [] })
-              controller.enqueue({ type: "finish", finishReason: mapStopReason("end_turn"), usage: emptyUsage() })
-              controller.close()
-            },
-          }),
-          request: { body: "[late tool result]" },
-          response: { headers: {} },
-        }
+      if (trailingResults.length > 0 && trailingResults.every(result => this.client.getIPCServer()?.hasRetiredCall(result.toolCallId))) {
+        return this.finishLateToolResult()
       }
     }
 
@@ -1516,8 +1508,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     affinityId: string,
   ): Promise<LanguageModelV3StreamResult> {
-    let entry = this.subClients.get(affinityId)
+    let trailingStart = options.prompt.length
+    while (trailingStart > 0) {
+      const index = trailingStart - 1
+      if (options.prompt[index].role !== "tool" && !isToolMediaMessage(options.prompt, index)) break
+      trailingStart = index
+    }
+    const results = this.extractToolResults(options.prompt.slice(trailingStart))
+    if (results.length > 0 && results.every(result => this.retiredCallIds.has(result.toolCallId))) {
+      return this.finishLateToolResult()
+    }
 
+    let entry = this.subClients.get(affinityId)
     if (!entry) {
       const client = this.client.clone()
       const model = new KiroACPLanguageModel(this.modelId, {
@@ -1584,6 +1586,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         return
       }
       this.subClients.delete(affinityId)
+      this.rememberRetiredCalls(entry.client)
       entry.model.pendingTurns.clear()
       void entry.client.stop()
     }
@@ -1599,6 +1602,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.subClients.clear()
     for (const entry of entries) {
       if (entry.timer) clearTimeout(entry.timer)
+      this.rememberRetiredCalls(entry.client)
       entry.model.pendingTurns.clear()
       await entry.client.stop()
     }
@@ -1607,6 +1611,29 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
   // Pending turn lookup
   // -------------------------------------------------------------------------
+
+  private rememberRetiredCalls(client: ACPClient): void {
+    for (const id of client.getIPCServer()?.getRetiredCallIds() ?? []) {
+      this.retiredCallIds.add(id)
+      if (this.retiredCallIds.size > MAX_RETIRED_CALL_IDS) {
+        this.retiredCallIds.delete(this.retiredCallIds.values().next().value!)
+      }
+    }
+  }
+
+  private finishLateToolResult(): LanguageModelV3StreamResult {
+    return {
+      stream: new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] })
+          controller.enqueue({ type: "finish", finishReason: mapStopReason("end_turn"), usage: emptyUsage() })
+          controller.close()
+        },
+      }),
+      request: { body: "[late tool result]" },
+      response: { headers: {} },
+    }
+  }
 
   /** Find the pending turn whose tool call IDs match the given tool results. */
   private findPendingTurnForResults(
@@ -2093,7 +2120,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             const turn = this.pendingTurns.get(sessionId)
             if (turn?.carry === carry) {
               const ipc = this.client.getIPCServer()
-              if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasExpiredCall(id))) {
+              if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id))) {
                 turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
                 laneRouter?.unregister(sessionId)
                 const settled = [...this.pendingTurns.values()].filter(value => value.settled)
@@ -2438,7 +2465,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Earlier rounds' results remain in the prompt.
     const toolResults = this.extractToolResults(options.prompt, turn.pendingToolCalls)
       .filter((r) => turn.pendingToolCalls.has(r.toolCallId))
-      .filter((r) => !this.client.getIPCServer()?.hasExpiredCall(r.toolCallId))
+      .filter((r) => !this.client.getIPCServer()?.hasRetiredCall(r.toolCallId))
 
     // Check if any tool results contain images
     const hasImages = toolResults.some(r => r.content?.some(b => b.type === "image"))

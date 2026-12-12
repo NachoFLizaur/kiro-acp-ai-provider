@@ -52,7 +52,9 @@ function createMockIPCServer(overrides: Partial<IPCServer> = {}): IPCServer {
     getPort: mock(() => null),
     getPendingCount: mock(() => 0),
     hasPendingCall: mock(() => true),
-    hasExpiredCall: mock(() => false),
+    hasRetiredCall: mock(() => false),
+    retireCall: mock(() => {}),
+    getRetiredCallIds: mock(() => []),
     getLaneRouter: mock(() => new LaneRouter()),
     resolveToolResult: mock(() => {}),
     ...overrides,
@@ -7404,7 +7406,10 @@ describe("isolated subagent client idle cleanup", () => {
     let update!: PromptOptions["onUpdate"]
     let lane!: LaneRouter
     let settle!: (value: { stopReason: string }) => void
-    const ipc = createMockIPCServer({ hasExpiredCall: mock(id => id === "tc-long") })
+    const ipc = createMockIPCServer({
+      hasRetiredCall: mock(id => id === "tc-long"),
+      getRetiredCallIds: mock(() => ["tc-long"]),
+    })
     let metadata = { sessionId: "sess-1", contextUsagePercentage: 10, turnDurationMs: 25 }
     let prompts = 0
     const result = fixture((opts, router) => {
@@ -7508,7 +7513,7 @@ describe("isolated subagent client idle cleanup", () => {
 
   test("ignores an expired image result while the ACP turn is still running", async () => {
     let settle!: (value: { stopReason: string }) => void
-    const ipc = createMockIPCServer({ hasExpiredCall: mock(() => true) })
+    const ipc = createMockIPCServer({ hasRetiredCall: mock(() => true) })
     const { model, child } = fixture((_opts, router) => {
       router.route({ callId: "tc-long", toolName: "bash", args: {} })
       return new Promise(resolve => { settle = resolve })
@@ -7543,10 +7548,45 @@ describe("isolated subagent client idle cleanup", () => {
   })
 
   for (const media of ["text", "image", "attached image"]) {
+    test(`finishes locally for a late ${media} result after the isolated client stops`, async () => {
+      const { model, child, main } = await expiredFixture()
+      jest.advanceTimersByTime(PENDING_IDLE_MS)
+      expect(child.stop).toHaveBeenCalledTimes(1)
+      const options = resultOptions()
+      if (media === "image") {
+        options.prompt[options.prompt.length - 1] = { role: "tool", content: [{
+          type: "tool-result", toolCallId: "tc-long", toolName: "bash",
+          output: { type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }] },
+        }] }
+      } else if (media === "attached image") {
+        options.prompt.push({ role: "user", content: [
+          { type: "text", text: "Attached media from tool result:" },
+          { type: "file", data: "aW1n", mediaType: "image/png" },
+        ] })
+      }
+      const parts = await collectStream((await model.doStream(options)).stream)
+      expect(main.clone).toHaveBeenCalledTimes(1)
+      expect(child.prompt).toHaveBeenCalledTimes(1)
+      expect(parts.map(part => part.type)).toEqual(["stream-start", "finish"])
+    })
+  }
+
+  test("bounds retired ids retained after isolated clients stop", async () => {
+    const { model, ipc } = await expiredFixture()
+    const ids = Array.from({ length: 1_100 }, (_, i) => `retired-${i}`)
+    ipc.getRetiredCallIds = mock(() => ids)
+    jest.advanceTimersByTime(PENDING_IDLE_MS)
+    const remembered = Reflect.get(model, "retiredCallIds") as Set<string>
+    expect(remembered.size).toBe(1_000)
+    expect(remembered.has("retired-0")).toBe(false)
+    expect(remembered.has("retired-1099")).toBe(true)
+  })
+
+  for (const media of ["text", "image", "attached image"]) {
     test(`finishes locally for a late ${media} result after its retained turn was evicted`, async () => {
       let settle!: (value: { stopReason: string }) => void
       let sessions = 0
-      const ipc = createMockIPCServer({ hasExpiredCall: mock(id => id.startsWith("expired-")) })
+      const ipc = createMockIPCServer({ hasRetiredCall: mock(id => id.startsWith("expired-")) })
       const { model, child } = fixture((_opts, router) => {
         if (sessions > 65) return Promise.resolve({ stopReason: "end_turn" })
         router.route({ callId: `expired-${sessions}`, toolName: "bash", args: {} })
@@ -7595,7 +7635,7 @@ describe("isolated subagent client idle cleanup", () => {
   }
 
   test("starts fresh when a genuine user follows expired tool history", async () => {
-    const ipc = createMockIPCServer({ hasExpiredCall: mock(() => true) })
+    const ipc = createMockIPCServer({ hasRetiredCall: mock(() => true) })
     const { model, child } = fixture(async opts => {
       opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "new reply" } })
       return { stopReason: "end_turn" }
@@ -7608,7 +7648,7 @@ describe("isolated subagent client idle cleanup", () => {
   })
 
   test("starts fresh when trailing results include a non-expired call", async () => {
-    const ipc = createMockIPCServer({ hasExpiredCall: mock(id => id === "expired-1") })
+    const ipc = createMockIPCServer({ hasRetiredCall: mock(id => id === "expired-1") })
     const { model, child } = fixture(async () => ({ stopReason: "end_turn" }), { getIPCServer: mock(() => ipc) })
     const options = resultOptions()
     options.prompt.push({ role: "tool", content: [{
@@ -7665,7 +7705,7 @@ describe("isolated subagent client idle cleanup", () => {
       const active = new Set(["tc-long", "tc-retry"])
       const ipc = createMockIPCServer({
         hasPendingCall: mock(id => active.has(id)),
-        hasExpiredCall: mock(id => retired === "expired" && !active.has(id)),
+        hasRetiredCall: mock(id => retired === "expired" && !active.has(id)),
       })
       let router!: LaneRouter
       let settle!: (value: { stopReason: string }) => void

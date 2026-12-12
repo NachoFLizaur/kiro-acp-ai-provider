@@ -62,7 +62,9 @@ export interface IPCServer {
   getSecret(): string
   getPendingCount(): number
   hasPendingCall(callId: string): boolean
-  hasExpiredCall(callId: string): boolean
+  hasRetiredCall(callId: string): boolean
+  retireCall(callId: string): void
+  getRetiredCallIds(): readonly string[]
   getLaneRouter(): LaneRouter
   resolveToolResult(request: ToolResultRequest): void
 }
@@ -112,6 +114,7 @@ interface PendingCallEntry {
 
 const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
 const MAX_PENDING_CALLS = 1_000
+const MAX_RETIRED_CALL_IDS = 1_000
 
 class IPCServerImpl implements IPCServer {
   private server: http.Server | null = null
@@ -120,7 +123,7 @@ class IPCServerImpl implements IPCServer {
   private readonly callMs: number
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
-  private readonly expiredCalls = new Set<string>()
+  private readonly retiredCallIds = new Set<string>()
   private readonly laneRouter = new LaneRouter()
   private readonly secret: string
 
@@ -168,7 +171,7 @@ class IPCServerImpl implements IPCServer {
       })
     }
     this.pendingCalls.clear()
-    this.expiredCalls.clear()
+    this.retiredCallIds.clear()
     this.laneRouter.clear()
 
     if (this.server) {
@@ -201,8 +204,19 @@ class IPCServerImpl implements IPCServer {
     return this.pendingCalls.has(callId)
   }
 
-  hasExpiredCall(callId: string): boolean {
-    return this.expiredCalls.has(callId)
+  hasRetiredCall(callId: string): boolean {
+    return this.retiredCallIds.has(callId)
+  }
+
+  retireCall(callId: string): void {
+    this.retiredCallIds.add(callId)
+    if (this.retiredCallIds.size > MAX_RETIRED_CALL_IDS) {
+      this.retiredCallIds.delete(this.retiredCallIds.values().next().value!)
+    }
+  }
+
+  getRetiredCallIds(): readonly string[] {
+    return [...this.retiredCallIds]
   }
 
   getLaneRouter(): LaneRouter {
@@ -323,10 +337,7 @@ class IPCServerImpl implements IPCServer {
         if (this.pendingCalls.get(callId) !== entry) return
         this.pendingCalls.delete(callId)
         this.laneRouter.withdraw(callId)
-        this.expiredCalls.add(callId)
-        if (this.expiredCalls.size > MAX_PENDING_CALLS) {
-          this.expiredCalls.delete(this.expiredCalls.values().next().value!)
-        }
+        this.retireCall(callId)
         resolve({
           status: "error",
           error: `Tool "${toolName}" did not finish within the ${this.callMs % 60_000 === 0 ? `${this.callMs / 60_000}-minute` : `${Math.round(this.callMs / 1_000)}-second`} tool time limit (mcpTimeout)`,
@@ -343,6 +354,7 @@ class IPCServerImpl implements IPCServer {
       clearTimeout(entry.timer)
       this.pendingCalls.delete(callId)
       this.laneRouter.withdraw(callId)
+      this.retireCall(callId)
       entry.resolve({ status: "error", code: "TOOL_CANCELLED", error: "Bridge request closed" })
     }
     res.once("close", release)
@@ -435,6 +447,7 @@ class IPCServerImpl implements IPCServer {
       clearTimeout(pending.timer)
       this.pendingCalls.delete(body.callId)
       this.laneRouter.withdraw(body.callId)
+      this.retireCall(body.callId)
       pending.resolve({
         status: "error",
         error: "Tool execution was cancelled",
