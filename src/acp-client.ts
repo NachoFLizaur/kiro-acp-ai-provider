@@ -409,6 +409,7 @@ export class ACPClient {
   private agentConfigPath: string | null = null
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
+  private readonly sessionBridgePaths = new Map<string, string>()
 
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
@@ -680,6 +681,7 @@ export class ACPClient {
     this.availableTools = []
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
+    this.sessionBridgePaths.clear()
     this.startedToolless = false
 
     const ipcServer = this.ipcServer
@@ -745,7 +747,20 @@ export class ACPClient {
   // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
     this.assertSessionMode(sessionId)
-    const mcpServers: AcpStdioMcpServer[] = toolsFilePath
+    if (this.engine.id === "v3" && this.promptTokens.has(sessionId)) {
+      throw new KiroACPError("Prompt already in progress", -32603)
+    }
+    const previousPath = this.engine.id === "v3" ? this.sessionBridgePaths.get(sessionId) : undefined
+    const effectivePath = previousPath ?? toolsFilePath
+    if (previousPath && toolsFilePath && toolsFilePath !== previousPath) {
+      const content = readFileSync(toolsFilePath, "utf8")
+      const temporary = `${previousPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+      writeFileSync(temporary, content, { mode: 0o600 })
+      renameSync(temporary, previousPath)
+    }
+    const mcpServers: AcpStdioMcpServer[] = previousPath
+      ? (this.sessionMcpEntries.get(sessionId) ?? [])
+      : toolsFilePath
       ? this.mcpEntriesForToolsFile(toolsFilePath)
       : (this.sessionMcpEntries.get(sessionId) ?? [])
     this.loadingSessions.add(sessionId)
@@ -772,6 +787,7 @@ export class ACPClient {
         this.assertSessionMode(sessionId)
       } else this.validateSessionMode(session)
       this.cacheSession(session)
+      if (effectivePath && mcpServers.length) this.sessionBridgePaths.set(session.sessionId, effectivePath)
       return session
     } catch (error) {
       const modeError = this.modeErrors.get(sessionId)
@@ -812,6 +828,20 @@ export class ACPClient {
       this.modeErrors.set(target, previous)
       return false
     } finally { this.modeRestorations.delete(target) }
+  }
+
+  /** @internal */
+  getResidentSession(sessionId: string): ACPSession | undefined {
+    if (this.engine.id !== "v3" || !this.running || this.promptTokens.has(sessionId)) return undefined
+    const session = this.sessions.get(sessionId)
+    if (!session || this.sessionError(sessionId)) return undefined
+    this.validateSessionMode(session)
+    return session
+  }
+
+  /** @internal */
+  canRecoverSessionPrompt(error: unknown): boolean {
+    return this.engine.isHeldElsewhere(error)
   }
 
   private async restoreSessionMode(session: ACPSession): Promise<void> {
@@ -914,6 +944,9 @@ export class ACPClient {
   }
 
   private forgetSession(sessionId: string): void {
+    const path = this.sessionBridgePaths.get(sessionId)
+    if (path) this.removeSessionToolsFile(path)
+    this.sessionBridgePaths.delete(sessionId)
     this.rejectSessionPrompts(sessionId, new KiroModeError())
     this.promptCallbacks.delete(sessionId)
     this.promptTokens.delete(sessionId)
@@ -1023,6 +1056,9 @@ export class ACPClient {
     const { sessionId, prompt, onUpdate, signal } = options
     if (this.engine.scopedTools && !this.sessions.has(sessionId)) throw new KiroModeError()
     this.assertSessionMode(sessionId)
+    if (this.engine.id === "v3" && this.promptTokens.has(sessionId)) {
+      throw new KiroACPError("Prompt already in progress", -32603)
+    }
     if (this.engine.id === "v3") {
       const previous = this.metadata.get(sessionId)
       this.metadata.set(sessionId, { sessionId, contextUsagePercentage: previous?.contextUsagePercentage })
@@ -1295,6 +1331,12 @@ export class ACPClient {
     return this.toolsFilePath
   }
 
+  /** @internal */
+  getSessionToolsFilePath(sessionId: string): string | undefined {
+    if (this.engine.id !== "v3" || !this.running || this.promptTokens.has(sessionId)) return undefined
+    return this.sessionBridgePaths.get(sessionId)
+  }
+
   /**
    * Get or create the tools file path for this client instance.
    * Path: `{tmpdir}/kiro-acp/tools-{cwdHash}-{instanceId}.json`
@@ -1333,6 +1375,11 @@ export class ACPClient {
     }
   }
 
+  /** @internal */
+  trackToolsFile(filePath: string): void {
+    this.sessionToolsFiles.add(filePath)
+  }
+
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
     const previousLock = this.sessionCreationLock
     let releaseLock: () => void
@@ -1342,7 +1389,9 @@ export class ACPClient {
 
     try {
       await previousLock
-      return await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath))
+      const session = await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath))
+      if (this.options.agent) this.sessionBridgePaths.set(session.sessionId, toolsFilePath)
+      return session
     } finally {
       releaseLock!()
     }

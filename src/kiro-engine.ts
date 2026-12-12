@@ -5,6 +5,7 @@ import { KiroACPError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON } from "./a
 export interface KiroEngine {
   readonly id: "v2" | "v3"
   readonly scopedTools: boolean
+  readonly toolDebounceMs: number
   launchArgs(options: ACPClientOptions, agentName?: string, pinEngine?: boolean): string[]
   checkInitialize(result: unknown): string | undefined
   logDir(result: unknown): string | undefined
@@ -12,6 +13,7 @@ export interface KiroEngine {
   newSessionParams(cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
   loadParams(sessionId: string, cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
   isMissingSession(error: unknown, sessionId: string): boolean
+  isHeldElsewhere(error: unknown): boolean
   checkSessionMode(session: ACPSession, agentName?: string): void
   permissionServerName(request: PermissionRequest): unknown
   config?: {
@@ -54,6 +56,7 @@ export class KiroSessionRestoreError extends KiroACPError {
 export const v2Engine: KiroEngine = {
   id: "v2",
   scopedTools: false,
+  toolDebounceMs: 100,
   launchArgs(options, agentName, pinEngine = true) {
     const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
     if (agentName) args.push("--agent", agentName)
@@ -70,6 +73,7 @@ export const v2Engine: KiroEngine = {
   newSessionParams(cwd, mcpServers) { return { cwd, mcpServers } },
   loadParams(sessionId, cwd, mcpServers) { return { sessionId, cwd, mcpServers } },
   isMissingSession() { return true },
+  isHeldElsewhere() { return false },
   checkSessionMode() {},
   permissionServerName(request) { return request?._meta?.mcpToolIdentity?.serverName },
 }
@@ -78,6 +82,7 @@ export const v3Engine: KiroEngine = {
   ...v2Engine,
   id: "v3",
   scopedTools: true,
+  toolDebounceMs: 1500,
   launchArgs() { return ["acp", "--agent-engine", "v3"] },
   checkInitialize(result) {
     const capabilities = (result as V3InitializeResult | null)?.agentCapabilities
@@ -106,6 +111,11 @@ export const v3Engine: KiroEngine = {
     if (typeof error !== "object" || error === null) return false
     const response = error as { code?: unknown; message?: unknown }
     return response.code === -32000 && response.message === `Session '${sessionId}' not found`
+  },
+  isHeldElsewhere(error) {
+    if (typeof error !== "object" || error === null) return false
+    const response = error as { code?: unknown; data?: { errorType?: unknown } }
+    return response.code === -32000 && response.data?.errorType === "SessionHeldElsewhereError"
   },
   checkSessionMode(session, agentName) {
     if (agentName && session.modes?.currentModeId !== agentName) throw new KiroModeError()

@@ -135,6 +135,7 @@ test("v3 keeps per-turn credits separate across two turns, replay and repeated s
   })
   const model = new KiroACPLanguageModel("claude-haiku-5.5", { client: h.client, stall: { afterMs: 0 } })
   for (let i = 0; i < 3; i++) {
+    if (i > 0) await h.client.loadSession(sessionId)
     const result = await model.doStream({ headers: { "x-session-affinity": "credits" }, prompt: [{ role: "user", content: [{ type: "text", text: `turn ${i}` }] }] })
     const parts = await collect(result.stream)
     const finish = parts.find((p) => p.type === "finish")

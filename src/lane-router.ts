@@ -25,6 +25,7 @@ export interface PendingCorrelation {
 interface Lane {
   sessionId: string
   laneId?: string
+  generation?: string
   handler: (call: PendingToolCall) => void
   pendingCorrelations: Map<string, PendingCorrelation>
 }
@@ -76,10 +77,12 @@ export class LaneRouter {
   // Lane lifecycle
   // -------------------------------------------------------------------------
 
-  register(sessionId: string, handler: (call: PendingToolCall) => void, laneId?: string): void {
+  // Missing or stale snapshots cannot enter a registered generation.
+  register(sessionId: string, handler: (call: PendingToolCall) => void, laneId?: string, generation?: string): void {
     this.lanes.set(sessionId, {
       sessionId,
       laneId,
+      generation,
       handler,
       pendingCorrelations: new Map(),
     })
@@ -91,17 +94,18 @@ export class LaneRouter {
     this.lanes.delete(sessionId)
   }
 
-  cancel(laneId: string): void {
-    this.cancelledLanes.add(laneId)
+  cancel(laneId: string, generation = [...this.lanes.values()].find(lane => lane.laneId === laneId)?.generation): void {
+    this.cancelledLanes.add(generation === undefined ? laneId : `${laneId}\0${generation}`)
     if (this.cancelledLanes.size > MAX_CANCELLED_LANES) {
       this.cancelledLanes.delete(this.cancelledLanes.values().next().value!)
     }
     for (const [sessionId, lane] of this.lanes) {
-      if (lane.laneId === laneId) this.lanes.delete(sessionId)
+      if (lane.laneId === laneId && (generation === undefined || lane.generation === generation)) this.lanes.delete(sessionId)
     }
     for (let i = this.bufferedCalls.length - 1; i >= 0; i--) {
       const buffered = this.bufferedCalls[i]
       if (buffered.call.laneId !== laneId) continue
+      if (generation !== undefined && buffered.call.laneGeneration !== undefined && buffered.call.laneGeneration !== generation) continue
       clearTimeout(buffered.timer)
       this.bufferedCalls.splice(i, 1)
       this.cancelCall(buffered.call)
@@ -158,7 +162,7 @@ export class LaneRouter {
 
   route(call: PendingToolCall): void {
     if (call.laneId !== undefined) {
-      if (this.cancelledLanes.has(call.laneId)) this.cancelCall(call)
+      if (this.isCancelled(call)) this.cancelCall(call)
       else {
         const lane = this.findAttributedLane(call)
         if (lane) lane.handler(call)
@@ -266,6 +270,12 @@ export class LaneRouter {
       const buffered = this.bufferedCalls[i]
 
       if (buffered.call.laneId !== undefined) {
+        if (this.isCancelled(buffered.call)) {
+          clearTimeout(buffered.timer)
+          this.bufferedCalls.splice(i, 1)
+          this.cancelCall(buffered.call)
+          continue
+        }
         const lane = this.findAttributedLane(buffered.call)
         if (!lane) { i++; continue }
         clearTimeout(buffered.timer)
@@ -300,7 +310,7 @@ export class LaneRouter {
     // Read the bridge's fixed tools-file key before fallback; missing lanes fail closed.
     if (call.laneId !== undefined) {
       const lane = this.findAttributedLane(call)
-      if (lane && !this.cancelledLanes.has(call.laneId)) lane.handler(call)
+      if (lane && !this.isCancelled(call)) lane.handler(call)
       else this.cancelCall(call)
       return
     }
@@ -316,6 +326,14 @@ export class LaneRouter {
 
   private findAttributedLane(call: PendingToolCall): Lane | undefined {
     return [...this.lanes.values()].find((lane) => lane.laneId === call.laneId)
+  }
+
+  private isCancelled(call: PendingToolCall): boolean {
+    const laneId = call.laneId!
+    if (this.cancelledLanes.has(laneId)) return true
+    const current = this.findAttributedLane(call)?.generation
+    if (current !== undefined && call.laneGeneration !== current) return true
+    return call.laneGeneration !== undefined && this.cancelledLanes.has(`${laneId}\0${call.laneGeneration}`)
   }
 
   getLaneCount(): number {

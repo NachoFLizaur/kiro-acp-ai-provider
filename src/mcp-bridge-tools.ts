@@ -20,5 +20,9 @@ export interface MCPToolsFile {
   cwd?: string
   ipcPort?: number
   ipcSecret?: string
+  /** Reload definitions before calls on persistent bridges. @since 3.4.0 */
+  refreshOnCall?: boolean
+  /** Snapshot the turn before asynchronous IPC; cancelled generations cannot route.
+   * Omitted on legacy bridges. @since 3.4.0 */
+  laneGeneration?: string
 }
-
