@@ -35,6 +35,7 @@ interface Lane {
 
 const CORRELATION_BUFFER_TIMEOUT_MS = 2_000
 const CORRELATION_TTL_MS = 5 * 60 * 1_000 // 5 minutes
+const MAX_CANCELLED_LANES = 1_000
 
 // ---------------------------------------------------------------------------
 // Deep equality helpers
@@ -92,6 +93,9 @@ export class LaneRouter {
 
   cancel(laneId: string): void {
     this.cancelledLanes.add(laneId)
+    if (this.cancelledLanes.size > MAX_CANCELLED_LANES) {
+      this.cancelledLanes.delete(this.cancelledLanes.values().next().value!)
+    }
     for (const [sessionId, lane] of this.lanes) {
       if (lane.laneId === laneId) this.lanes.delete(sessionId)
     }
