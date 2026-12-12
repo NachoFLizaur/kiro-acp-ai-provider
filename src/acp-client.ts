@@ -1818,7 +1818,8 @@ export class ACPClient {
     if (MCP_BRIDGE_SOURCE) {
       const dataDir = getXdgDataHome()
       const bridgeDir = join(dataDir, "kiro-acp-ai-provider")
-      const bridgePath = join(bridgeDir, "mcp-bridge.mjs")
+      const digest = createHash("sha256").update(MCP_BRIDGE_SOURCE).digest("hex")
+      const bridgePath = join(bridgeDir, `mcp-bridge-${digest}.mjs`)
 
       if (existsSync(bridgePath)) {
         try {
