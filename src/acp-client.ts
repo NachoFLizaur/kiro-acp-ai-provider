@@ -378,6 +378,7 @@ export class ACPClient {
   private readonly sessions = new Map<string, ACPSession>()
   private newSessionNotifications: JsonRpcNotification[] = []
   private newSessionNotificationOverflow = false
+  private readonly newSessionCreations = new Set<symbol>()
   private readonly configUpdates = new Map<string, SessionConfigOption[]>()
   private readonly configListeners = new Map<string, Set<() => void>>()
   private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
@@ -715,6 +716,7 @@ export class ACPClient {
     this.loadingSessions.clear()
     this.newSessionNotifications = []
     this.newSessionNotificationOverflow = false
+    this.newSessionCreations.clear()
     this.promptCallbacks.clear()
     this.promptTokens.clear()
     this.toolsReadyListeners.clear()
@@ -774,9 +776,12 @@ export class ACPClient {
   }
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
+    const creation = Symbol()
+    this.newSessionCreations.add(creation)
     try {
       const result = await this.sendRequest("session/new",
         this.engine.newSessionParams(this.options.cwd, mcpServers, this.getAgentName()))
+      if (!this.newSessionCreations.has(creation)) throw new KiroACPConnectionError("Client stopped before session registration")
       const session = result as ACPSession
       if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
         throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
@@ -796,7 +801,8 @@ export class ACPClient {
       if (this.engine.scopedTools) this.ownedSessions.add(session.sessionId)
       return session
     } finally {
-      if (![...this.pending.values()].some(request => request.method === "session/new")) {
+      this.newSessionCreations.delete(creation)
+      if (this.newSessionCreations.size === 0) {
         this.newSessionNotifications = []
         this.newSessionNotificationOverflow = false
       }
@@ -2142,9 +2148,9 @@ export class ACPClient {
     const params = (msg.params ?? {}) as Record<string, unknown>
     if (this.engine.scopedTools && typeof params.sessionId === "string" &&
       !this.sessions.has(params.sessionId) && !this.loadingSessions.has(params.sessionId)) {
-      // Before a new-session reply, retain at most 128 updates; overflow refuses the new session.
-      // Outside that request window, unknown and retired IDs cannot create session state.
-      if ([...this.pending.values()].some(request => request.method === "session/new")) {
+      // Retain at most 128 updates through response processing and registration; overflow refuses creation.
+      // Outside a creation transaction, unknown and retired IDs cannot create session state.
+      if (this.newSessionCreations.size > 0) {
         if (this.newSessionNotifications.length < 128) this.newSessionNotifications.push(msg)
         else this.newSessionNotificationOverflow = true
       }
