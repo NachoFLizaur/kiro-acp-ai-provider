@@ -103,9 +103,13 @@ function isImageMediaType(mediaType: string): boolean {
 
 type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; call: PendingToolCall }
 
+const MAX_CARRIED_CHARS = 262_144
+const MAX_SETTLED_TURNS = 64
+
 interface TurnCarry {
   events: CarriedEvent[]
   chars: number
+  truncated?: boolean
 }
 
 interface PendingTurnState {
@@ -1678,14 +1682,31 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let streamClosed = false
     const carry: TurnCarry = { events: [], chars: 0 }
     const carryEvent = (event: CarriedEvent): void => {
-      if (carry.events.length >= 256) return
+      if (carry.truncated) return
       try {
+        if (event.type === "update") {
+          const text = (event.update.content as { text: string }).text
+          const kept = text.slice(0, MAX_CARRIED_CHARS - carry.chars)
+          carry.truncated = kept.length < text.length
+          if (!kept) return
+          const previous = carry.events.at(-1)
+          if (previous?.type === "update" && previous.update.sessionUpdate === event.update.sessionUpdate) {
+            (previous.update.content as { text: string }).text += kept
+          } else {
+            carry.events.push({ type: "update", update: { ...event.update, content: { text: kept } } })
+          }
+          carry.chars += kept.length
+          return
+        }
         const chars = JSON.stringify(event).length
-        if (carry.chars + chars > 262_144) return
+        if (carry.chars + chars > MAX_CARRIED_CHARS) {
+          carry.truncated = true
+          return
+        }
         carry.events.push(event)
         carry.chars += chars
       } catch {
-        return
+        carry.truncated = true
       }
     }
     const textId = `txt-${streamSegment}`
@@ -2007,7 +2028,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (streamClosed) {
         if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
           const text = (update.content as { text?: unknown } | undefined)?.text
-          if (typeof text === "string" && text.length <= 262_144) {
+          if (typeof text === "string") {
             carryEvent({ type: "update", update: { sessionUpdate: update.sessionUpdate, content: { text } } })
           }
         }
@@ -2060,6 +2081,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           onUpdate(event.update)
         }
       }
+      if (initialCarry?.truncated) {
+        onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "\nKiro: output after the tool call was truncated.\n" } })
+      }
     }
 
     const attachPromise = (promptPromise: Promise<{ stopReason: string }>): void => {
@@ -2073,7 +2097,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
                 turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
                 laneRouter?.unregister(sessionId)
                 const settled = [...this.pendingTurns.values()].filter(value => value.settled)
-                for (const oldest of settled.slice(0, Math.max(0, settled.length - 64))) {
+                for (const oldest of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_TURNS))) {
                   this.pendingTurns.delete(oldest.sessionId)
                 }
               } else {

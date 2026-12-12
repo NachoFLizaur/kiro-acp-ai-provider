@@ -7715,27 +7715,45 @@ describe("isolated subagent client idle cleanup", () => {
     expect(sessionId).not.toBe("another-session")
   })
 
-  test("bounds carried output by event count and characters", async () => {
+  test("merges carried chunks without dropping a reply after many thought chunks", async () => {
     let update!: PromptOptions["onUpdate"]
+    let settle!: (value: { stopReason: string }) => void
     const { model } = fixture((opts, router) => {
       update = opts.onUpdate
       router.route({ callId: "tc-long", toolName: "bash", args: {} })
-      return new Promise(() => {})
+      return new Promise(resolve => { settle = resolve })
     })
     await drainToolCalls(model)
-    for (let i = 0; i < 300; i++) update({ sessionUpdate: "agent_message_chunk", content: { text: "x" } })
+    for (let i = 0; i < 300; i++) update({ sessionUpdate: "agent_thought_chunk", content: { text: "x" } })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "reply" } })
     const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
     const turn = [...entry.model.pendingTurns.values()][0] as any
-    expect(turn.carry.events).toHaveLength(256)
-    expect(turn.carry.chars).toBeLessThanOrEqual(262_144)
-    update({ sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(300_000) } })
-    expect(turn.carry.events).toHaveLength(256)
-    turn.carry.events.length = 0
-    turn.carry.chars = 0
-    for (let i = 0; i < 10; i++) update({ sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(100_000) } })
     expect(turn.carry.events).toHaveLength(2)
-    expect(turn.carry.chars).toBeLessThanOrEqual(262_144)
+    expect(turn.carry.chars).toBe(305)
+    const parts = collectStream((await model.doStream(resultOptions())).stream)
+    settle({ stopReason: "end_turn" })
+    expect((await parts).filter(p => p.type === "reasoning-delta" || p.type === "text-delta").map(p => p.delta))
+      .toEqual(["x".repeat(300), "reply"])
   })
+
+  for (const chunkSize of [100_000, 300_000]) {
+    test(`keeps a contiguous carried prefix and reports truncation for ${chunkSize}-character chunks`, async () => {
+      let update!: PromptOptions["onUpdate"]
+      let settle!: (value: { stopReason: string }) => void
+      const { model } = fixture((opts, router) => {
+        update = opts.onUpdate
+        router.route({ callId: "tc-long", toolName: "bash", args: {} })
+        return new Promise(resolve => { settle = resolve })
+      })
+      await drainToolCalls(model)
+      for (let i = 0; i < 3; i++) update({ sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(chunkSize) } })
+      update({ sessionUpdate: "agent_message_chunk", content: { text: "must not skip ahead" } })
+      const parts = collectStream((await model.doStream(resultOptions())).stream)
+      settle({ stopReason: "end_turn" })
+      expect((await parts).filter(p => p.type === "text-delta").map(p => p.delta).join(""))
+        .toBe("x".repeat(262_144) + "\nKiro: output after the tool call was truncated.\n")
+    })
+  }
 
   test("uses the isolated client's configured hold limit", async () => {
     const holdMs = 2 * IDLE_MS + 1_000
