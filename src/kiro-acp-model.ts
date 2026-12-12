@@ -15,7 +15,7 @@ import type {
 } from "@ai-sdk/provider"
 import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
-import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
+import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
@@ -412,15 +412,10 @@ function formatReasonSuffix(reason: string | undefined): string {
 // Stream error construction
 // ---------------------------------------------------------------------------
 
-/**
- * Build the error emitted on the stream when a turn fails. Every failure is
- * surfaced as a plain Error carrying the best available message, except the
- * whoami-corroborated -32603 case, which is a `KiroACPError` marked with
- * `data.reason === KIRO_NOT_LOGGED_IN_REASON` so in-process consumers can
- * recognize it without matching text.
- */
 function buildStreamError(err: unknown, env?: Record<string, string>): Error {
-  if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) return err
+  if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) {
+    return new KiroACPError(NOT_LOGGED_IN_MESSAGE, err.code, err.data)
+  }
   // -32603 is the GENERIC JSON-RPC "Internal error", NOT a token-expiry signal.
   // Only claim an auth problem when kiro-cli itself reports NOT logged in (per
   // the whoami --format json detection rule in kiro-auth); otherwise surface

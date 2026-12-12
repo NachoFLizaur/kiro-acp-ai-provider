@@ -28,11 +28,11 @@ test("client timeout auth checks use provider env, not the default account", asy
   expect(probe.mock.calls.at(-1)?.[2]?.env?.HOME).toBe("isolated")
 })
 
-async function streamError(marked: boolean) {
+async function streamError(marked: boolean, code = -32603) {
   const h = failureFixture({ env: { HOME: "isolated" } }); cleanup.push(() => h.dispose())
   h.handle((m, p) => {
     if (m.method !== "session/prompt") return
-    p.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32603, message: "native failure", ...(marked ? { data: { reason: KIRO_NOT_LOGGED_IN_REASON, native: "kept" } } : {}) } }) + "\n"); return true
+    p.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code, message: "native failure", ...(marked ? { data: { reason: KIRO_NOT_LOGGED_IN_REASON, native: "kept" } } : {}) } }) + "\n"); return true
   })
   const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
   const errors: unknown[] = []
@@ -46,11 +46,11 @@ test("generic stream errors probe the provider environment", async () => {
   expect(probe.mock.calls.at(-1)?.[2]?.env?.HOME).toBe("isolated")
 })
 
-test("already-marked logout stream errors retain their class/data without probing", async () => {
+test.each([-32603, -32000])("already-marked logout stream errors retain data and show login guidance without probing: %s", async (code) => {
   const probe = syncProbe()
-  const error = await streamError(true)
+  const error = await streamError(true, code)
   expect(error).toBeInstanceOf(KiroACPError)
-  expect(error).toMatchObject({ code: -32603, data: { reason: KIRO_NOT_LOGGED_IN_REASON, native: "kept" } })
+  expect(error).toMatchObject({ message: "Not logged in. Run 'kiro-cli login' to authenticate.", code, data: { reason: KIRO_NOT_LOGGED_IN_REASON, native: "kept" } })
   expect(probe).not.toHaveBeenCalled()
 })
 

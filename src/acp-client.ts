@@ -272,11 +272,8 @@ export const KIRO_NOT_LOGGED_IN_REASON = "not-logged-in" as const
 /** Error reason for host tools supplied without a configured agent. */
 export const KIRO_TOOLS_REQUIRE_AGENT_REASON = "tools-require-agent" as const
 
-/**
- * Message written on the initialize / session-new timeout path when whoami
- * reports logged out (kiro-cli hangs silently when not authenticated).
- */
-const NOT_LOGGED_IN_MESSAGE = "Not logged in. Run 'kiro-cli login' to authenticate."
+/** Login guidance for a confirmed logged-out response or auth probe. */
+export const NOT_LOGGED_IN_MESSAGE = "Not logged in. Run 'kiro-cli login' to authenticate."
 
 /**
  * Phrases owned by this package that identify a not-logged-in error by its
@@ -1442,7 +1439,7 @@ export class ACPClient {
       if (msg.error.code === -32603) {
         errorMessage += this.formatRecentStderr()
       }
-      const loggedOut = msg.error.code === -32000 && /Authentication required|Not logged in/i.test(errorMessage) &&
+      const loggedOut = msg.error.code === -32000 && containsNotLoggedInPhrase(errorMessage) &&
         ["initialize", "session/new", "session/prompt"].includes(pending.method)
       const data = loggedOut ? { ...(typeof msg.error.data === "object" && msg.error.data !== null ? msg.error.data : {}), reason: KIRO_NOT_LOGGED_IN_REASON } : msg.error.data
       pending.reject(new KiroACPError(errorMessage, msg.error.code, data))

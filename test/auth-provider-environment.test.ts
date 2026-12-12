@@ -12,6 +12,26 @@ test.each(["initialize", "session/new", "session/prompt"])("authentication-requi
   expect(error.data?.reason).toBe(KIRO_NOT_LOGGED_IN_REASON)
   expect(isKiroNotLoggedInError({ message: error.message })).toBe(true)
 })
+test.each([
+  ["Authentication required for the remote tool", false],
+  ["Not logged in to the package registry", false],
+  ["Authentication required. Not logged in.", true],
+  ["Not logged in. Run 'kiro-cli login' to authenticate.", true],
+  ["Kiro does not appear logged in", true],
+])("prompt logout tagging uses only recognized phrases: %s", async (message, loggedOut) => {
+  const h = failureFixture(); cleanup.push(() => h.dispose())
+  h.handle((m, p) => {
+    if (m.method !== "session/prompt") return
+    p.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message, data: { native: "kept" } } }) + "\n")
+    return true
+  })
+  await h.client.start()
+  const error = await h.client.prompt({ sessionId: "s", prompt: [], onUpdate() {} }).catch(error => error)
+  expect(error.message).toBe(message)
+  expect(error.data.native).toBe("kept")
+  expect(error.data.reason).toBe(loggedOut ? KIRO_NOT_LOGGED_IN_REASON : undefined)
+  expect(isKiroNotLoggedInError(error)).toBe(loggedOut)
+})
 test("auth probes use their supplied environment without sharing the default memo", () => {
   const spy = spyOn(cp, "execFileSync").mockImplementation((_file, args, options: any) => {
     if (args?.includes("--version")) return "kiro-cli 3.10.2" as any
