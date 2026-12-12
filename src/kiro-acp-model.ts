@@ -1977,7 +1977,38 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const textId = `txt-${streamSegment}`
     const reasoningId = `reasoning-${streamSegment}`
 
-    const { readable, writable } = new TransformStream<LanguageModelV3StreamPart>()
+    const blockedToolCalls = new Set<string>()
+    let deliveryError: unknown
+    const { readable, writable } = new TransformStream<LanguageModelV3StreamPart, LanguageModelV3StreamPart>({
+      transform: (part, controller) => {
+        if (engineFor(this.client).scopedTools) {
+          const callId = part.type === "tool-call" ? part.toolCallId
+            : part.type === "tool-input-start" || part.type === "tool-input-delta" || part.type === "tool-input-end" ? part.id : undefined
+          if (callId !== undefined) {
+            if (blockedToolCalls.has(callId)) return
+            /* Transform runs after readable backpressure, immediately before executable events are exposed.
+               Replaced sessions or turns cancel the call; v2 keeps its existing delivery path. */
+            try {
+              this.client.assertSessionAction(sessionId, sessionGeneration)
+              const currentLane = this.sessionToolsFiles.get(sessionId)
+              if (promptAbort.signal.aborted || this.discardedTurns.has(promptAbort) || this.promptAborts.get(sessionId) !== promptAbort ||
+                currentLane?.filePath !== laneId || currentLane?.generation !== laneGeneration) throw new Error("Tool turn is no longer active")
+            } catch (error) {
+              deliveryError ??= error
+              blockedToolCalls.add(callId)
+              this.client.getIPCServer()?.retireCall(callId)
+              this.client.getIPCServer()?.cancelToolCall(callId)
+              return
+            }
+          }
+          if (part.type === "finish" && deliveryError !== undefined) {
+            controller.enqueue({ type: "error", error: deliveryError })
+            part = { ...part, finishReason: { unified: "error", raw: "session-unsafe" } }
+          }
+        }
+        controller.enqueue(part)
+      },
+    })
     const writer = writable.getWriter()
 
     // Chain writes sequentially to respect backpressure and preserve ordering
