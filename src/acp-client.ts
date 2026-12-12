@@ -4,8 +4,8 @@ import type { ChildProcess } from "node:child_process"
 import { createInterface, type Interface as ReadlineInterface } from "node:readline"
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
-import { dirname, join, isAbsolute } from "node:path"
-import { existsSync, lstatSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { dirname, join, isAbsolute, resolve } from "node:path"
+import { existsSync, lstatSync, mkdirSync, chmodSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
 import { getMcpServerName, mcpServerEntry, writeAgentConfig, writeV3AgentConfig, removeAgentConfig } from "./agent-config"
@@ -1878,7 +1878,32 @@ export class ACPClient {
     return undefined
   }
 
+  private assertTrustedExtractionAncestors(dataDir: string): void {
+    if (process.platform === "win32") return
+    /* Check lexical and resolved ancestors before and after creation; only current/root owners are trusted.
+       Writable POSIX ancestors require the sticky bit; missing ownership or permission proof refuses extraction. */
+    const pending = [dirname(resolve(dataDir))], checked = new Set<string>()
+    const uid = process.getuid?.()
+    try {
+      while (pending.length) {
+        const path = pending.pop()!
+        if (checked.has(path)) continue
+        checked.add(path)
+        if (lstatSync(path, { throwIfNoEntry: false })) {
+          const info = statSync(path), real = realpathSync(path)
+          if (!info.isDirectory() || (info.uid !== uid && info.uid !== 0) || ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0)) {
+            throw new KiroACPConnectionError("Unsafe MCP bridge extraction directory")
+          }
+          if (real !== path) pending.push(real)
+        }
+        const parent = dirname(path)
+        if (parent !== path) pending.push(parent)
+      }
+    } catch { throw new KiroACPConnectionError("Unsafe MCP bridge extraction directory") }
+  }
+
   private trustedExtractionDirectory(dataDir: string): string {
+    this.assertTrustedExtractionAncestors(dataDir)
     const bridgeDir = join(dataDir, "kiro-acp-ai-provider")
     /* Recheck root and leaf before writes or cached reuse; unsafe ownership, permissions or links refuse extraction.
        Windows retains directory/link checks but has no meaningful POSIX uid or mode oracle. */
@@ -1890,6 +1915,7 @@ export class ACPClient {
         throw new KiroACPConnectionError("Unsafe MCP bridge extraction directory")
       }
     }
+    this.assertTrustedExtractionAncestors(dataDir)
     return bridgeDir
   }
 

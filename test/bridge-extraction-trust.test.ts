@@ -59,3 +59,21 @@ test("Windows extraction skips POSIX mode checks without changing directory chec
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+for (const sticky of [false, true]) test.skipIf(process.platform === "win32")(`extraction ancestor writability requires the sticky bit: ${sticky}`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "bridge-ancestor-"))
+  const previous = process.env.XDG_DATA_HOME
+  const ancestor = join(root, "ancestor")
+  mkdirSync(ancestor, { mode: 0o700 })
+  chmodSync(ancestor, sticky ? 0o1777 : 0o777)
+  process.env.XDG_DATA_HOME = join(ancestor, "data")
+  try {
+    const client = await embeddedClient(root)
+    const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
+    if (sticky) expect(resolve).not.toThrow()
+    else expect(resolve).toThrow("Unsafe MCP bridge extraction directory")
+  } finally {
+    if (previous === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  }
+})
