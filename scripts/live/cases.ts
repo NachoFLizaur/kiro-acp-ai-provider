@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
+import { readStallHintDetail } from "../../src/kiro-log-hint"
 import { check, skip, user, type Harness, type Step } from "./harness"
 
 export interface Case { name: string; prompts: number; description: string; run(harness: Harness): Promise<string> }
@@ -50,7 +51,7 @@ export const cases: Case[] = [
     await h.getBaseline()
     return "alpha and beta delivered together in one host tool step"
   } },
-  { name: "large-result", prompts: 1, description: "Read a marker beyond 30000 characters of tool output", async run(h) {
+  { name: "large-result", prompts: 1, description: "Read a marker beyond 20000 characters of tool output", async run(h) {
     const conversation = h.conversation("Call large once. Its archive contains END_MARKER near the end. If a result is paged, use the bridge reader named in its note to read later pages (load its schema if deferred). Reply only with the exact END_MARKER value. Do not use file or shell tools.")
     const first = await h.step(conversation)
     check(first.calls.length === 1 && first.calls[0].toolName === "large", "Expected one large archive tool call")
@@ -175,6 +176,65 @@ export const cases: Case[] = [
     check(models.length > 0 && models.every(model => typeof model.modelId === "string" && Array.isArray(model.runtimeEfforts)), "Model list or effort arrays are missing")
     check(models.some(model => model.runtimeEfforts.length > 0), "No model advertises effort choices")
     return `${models.length} models; runtime effort choices present`
+  } },
+  { name: "compact", prompts: 1, description: "Populate and compact a session (compaction may also cost credits)", async run(h) {
+    const conversation = h.conversation("Remember the word PELICAN. Reply only READY. Do not call tools.")
+    await h.turn(conversation)
+    const client = conversation.provider.getClient(), sessionId = h.promptedSession(conversation)
+    const result = await client.executeCommand(sessionId, "compact")
+    check(result.success, "Compaction operation failed")
+    check(h.wire.some(frame => frame.client === client && frame.method === (h.options.engine === "v3" ? "_kiro/session/compact" : "_kiro.dev/commands/execute")), "Compaction used an unexpected method")
+    return "Populated session compacted successfully"
+  } },
+  { name: "clear", prompts: 2, description: "Clear a conversation and verify the next prompt's session and history", async run(h) {
+    const marker = `BEFORE-CLEAR-${randomUUID()}`
+    const conversation = h.conversation(`Remember ${marker}. Reply only READY. Do not call tools.`)
+    await h.turn(conversation)
+    const client = conversation.provider.getClient(), previous = h.promptedSession(conversation)
+    const result = await client.executeCommand(previous, "clear")
+    check(result.success, "Clear operation failed")
+    const expected = h.options.engine === "v3" ? result.data?.sessionId : previous
+    check(typeof expected === "string", "Clear returned no replacement session ID")
+    conversation.prompt.push(user("Reply only CLEAR_OK. Do not call tools."))
+    const before = h.wire.length
+    await h.turn(conversation)
+    const prompt = h.wire.slice(before).find(frame => frame.client === client && frame.method === "session/prompt")
+    check(prompt?.params.sessionId === expected, "Next prompt did not use the cleared session")
+    check(!JSON.stringify(prompt.params.prompt).includes(marker), "Cleared history was replayed")
+    return "Next prompt used the cleared conversation without replaying old history"
+  } },
+  { name: "context-usage", prompts: 1, description: "Observe real context_usage and compare finish metadata", async run(h) {
+    const conversation = h.conversation("Reply only CONTEXT_OK. Do not call tools.")
+    const result = await h.turn(conversation)
+    const client = conversation.provider.getClient(), sessionId = h.promptedSession(conversation)
+    if (h.options.engine === "v2") {
+      check(typeof result.finish?.providerMetadata?.kiro?.contextUsagePercentage === "number", "No context usage in finish metadata")
+    } else {
+      const update = h.updates.filter(frame => frame.client === client && frame.sessionId === sessionId && frame.update?._meta?.kiro?.kind === "context_usage").at(-1)?.update._meta.kiro
+      const percentage = update?.contextUsage?.usagePercentage ?? update?.usagePercentage
+      check(typeof percentage === "number" && Number.isFinite(percentage), "No finite context_usage notification")
+      check(result.finish?.providerMetadata?.kiro?.contextUsagePercentage === percentage, "Finish metadata differs from the last context_usage")
+    }
+    return "Real context usage reached finish metadata"
+  } },
+  { name: "stall-hint", prompts: 1, description: "Force a stall notice with max effort; hint needs a real ERROR line", async run(h) {
+    const conversation = h.conversation("Work out a careful proof that there are infinitely many primes. Check the proof before answering. Do not call tools.")
+    const client = conversation.provider.getClient()
+    conversation.model = new h.sdk.KiroACPLanguageModel(h.options.model, { client, effort: "max", stall: { afterMs: 50, live: "reasoning" } })
+    const started = Date.now()
+    let notice = false, hinted = false
+    const result = await h.step(conversation, part => {
+      if (part.type === "reasoning-delta" && part.delta.includes("Kiro: no output")) notice = true
+      if ((part.type === "text-end" || part.type === "reasoning-end") && typeof (part.providerMetadata?.kiro?.status as any)?.hint === "string") hinted = true
+    })
+    check(result.errors.length === 0, "Forced stall request failed")
+    check(notice, "Low stall threshold did not produce a notice")
+    const log = client.getStallLog()
+    check(log?.format === (h.options.engine === "v3" ? "jsonl" : "text"), "Unexpected engine stall-log format")
+    const hint = await readStallHintDetail(started, log.path, log.format)
+    if (!hint) skip("Stall notice observed; hint inconclusive because no qualifying ERROR line exists. No log was modified.")
+    check(hinted, "A real ERROR line was available but no hint reached stream metadata")
+    return "Forced stall notice and real ERROR hint observed without modifying Kiro's log"
   } },
   { name: "credits", prompts: 1, description: "Check per-turn credits on the finish part", async run(h) {
     if (!h.finished) await h.getBaseline()

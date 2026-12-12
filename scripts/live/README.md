@@ -16,15 +16,15 @@ The default model is `claude-haiku-5.5`, with effort `low`. Override with `--mod
 and `--effort`. Configuration checks fail if that model does not expose the
 requested effort; choose a supported model and value rather than ignoring it.
 
-A full run uses **up to 10 ACP prompts**, sharing the host-tool/parallel
+A full run uses **up to 15 ACP prompts**, sharing the host-tool/parallel
 baseline with restart and credits checks. Tool-result continuations do not spend
-another prompt. `--max-prompts` defaults to 12 and counts at the wire send boundary,
+another prompt. `--max-prompts` defaults to 18 and counts at the wire send boundary,
 including automatic recovery. Each case can send at most two prompts. Failed
 checks are not retried; later checks can fail when the budget is exhausted. These
 are paid model requests, not a cost estimate in credits.
 
-Both engines need up to 10 prompts for the normal full run; the default cap leaves
-two extra. Per-case cost is the same for v2 and v3:
+Both engines need up to 15 prompts for the normal full run; the default cap leaves
+three extra. Per-case cost is the same for v2 and v3:
 
 | Case | Normal full run | Maximum when selected alone |
 | --- | ---: | ---: |
@@ -39,6 +39,15 @@ two extra. Per-case cost is the same for v2 and v3:
 | crash-next | 1–2 | 2 |
 | agent-deleted | 0–1 | 1 |
 | credits | 0 (earlier finish) | 1 |
+| compact | 1, plus any compaction charge | 1 |
+| clear | 2 | 2 |
+| context-usage | 1 | 1 |
+| stall-hint | 1 | 1 |
+
+`stall-hint` uses effort `max` and a 50 ms silence threshold to exercise the notice.
+The hint check is inconclusive unless Kiro writes a qualifying ERROR during the
+turn. It never injects an error into Kiro's log. `compact` exercises the native
+operation; its backend summarization can cost credits beyond the ACP prompt count.
 
 `crash-next` offers no tools while asking for a long streamed answer, then kills
 the client after its first text delta. The next prompt offers tools on that same

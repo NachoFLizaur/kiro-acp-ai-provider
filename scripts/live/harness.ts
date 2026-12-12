@@ -35,6 +35,7 @@ export class Harness {
   readonly root = process.env.KIRO_LIVE_ROOT!
   readonly cwd = join(this.root, "project")
   readonly wire: Wire[] = []
+  readonly updates: Array<{ client: ACPClient; sessionId: string; update: any }> = []
   readonly clients = new Set<ACPClient>()
   readonly providers = new Set<KiroACPProvider>()
   readonly violations: string[] = []
@@ -90,6 +91,10 @@ export class Harness {
           pending.set(message.id, message.params)
         }
         const update = message.params?.update
+        if (message.method === "session/update" && update) {
+          h.updates.push({ client: this, sessionId: message.params.sessionId, update })
+          if (h.updates.length > 10000) h.updates.shift()
+        }
         if (message.method === "session/update" && update?.sessionUpdate === "tool_call") h.observeTool(this, message.params.sessionId, update)
       } catch { /* Non-JSON input is left to the SDK. */ }
       return original.call(this, line)

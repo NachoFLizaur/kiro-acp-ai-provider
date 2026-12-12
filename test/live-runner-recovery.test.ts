@@ -28,8 +28,8 @@ test.each(["legacy", "macos", "xdg"])("login snapshots include regular platform 
 })
 
 test("the default prompt cap covers both full engine runs with margin", () => {
-  expect(parse(["--engine", "v2"]).maxPrompts).toBe(12)
-  expect(parse(["--engine", "v3"]).maxPrompts).toBe(12)
+  expect(parse(["--engine", "v2"]).maxPrompts).toBe(18)
+  expect(parse(["--engine", "v3"]).maxPrompts).toBe(18)
 })
 
 test("restart uses the observed prompted session even after provider.getSessionId clears", async () => {

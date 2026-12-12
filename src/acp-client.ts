@@ -1399,9 +1399,13 @@ export class ACPClient {
       sessionId,
       command: { command, args },
     })
+    if (history?.kind === "compact" && typeof result === "object" && result !== null && !Array.isArray(result)) {
+      const reply = result as Partial<CommandResult>
+      return { ...reply, success: reply.success !== false, message: typeof reply.message === "string" ? reply.message : "" }
+    }
     const commandResult = result as CommandResult
     if (!commandResult || typeof commandResult !== "object" || typeof commandResult.success !== "boolean") {
-      throw new KiroACPError("Invalid response from commands/execute: missing success field", -1)
+      throw new KiroACPError(`Invalid response from ${history?.method ?? "_kiro.dev/commands/execute"}: missing success field`, -1)
     }
     return history ? { ...commandResult, message: commandResult.message ?? "" } : commandResult
   }

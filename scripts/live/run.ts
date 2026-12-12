@@ -6,7 +6,7 @@ import { cases } from "./cases"
 import { runChecks, type Options, type Report } from "./harness"
 
 export function parse(args: string[]): Options {
-  const options: Options = { engine: "v3", model: "claude-haiku-5.5", effort: "low", maxPrompts: 12, timeout: 60000, only: [], dryRun: false,
+  const options: Options = { engine: "v3", model: "claude-haiku-5.5", effort: "low", maxPrompts: 18, timeout: 60000, only: [], dryRun: false,
     report: `live-report-${Date.now()}.json` }
   for (let i = 0; i < args.length; i++) {
     const flag = args[i]
@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     console.log(`Dry run: ${options.engine}; model=${options.model}; effort=${options.effort}; max-prompts=${options.maxPrompts}; timeout=${options.timeout / 1000}s`)
     console.log("case | maximum prompts | check")
     for (const item of selected) console.log(`${item.name} | ${item.prompts} | ${item.description}`)
-    console.log("Full run: up to 10 prompts with shared baselines. No SDK import, build, credentials, or Kiro invocation in dry run.")
+    console.log("Full run: up to 15 prompts with shared baselines. No SDK import, build, credentials, or Kiro invocation in dry run.")
     return
   }
   if (process.env.KIRO_LIVE_WORKER === "1") {
