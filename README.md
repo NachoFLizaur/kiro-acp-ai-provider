@@ -168,6 +168,8 @@ kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's op
 
 The default engine is pinned with `kiro-cli acp --agent-engine v2`, independently of the client name. An older CLI is retried once without the flag only when it rejects that argument before initialization.
 
+Stall hints on both engines use bounded, shared in-flight log reads. Symlinks and non-regular logs yield no hint; platforms without no-follow/nonblocking file-open support also yield no hint. Different callers keep their own timestamp bounds.
+
 Standalone functions that don't require a running provider:
 
 ```typescript

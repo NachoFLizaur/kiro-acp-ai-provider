@@ -1,6 +1,7 @@
 import { open } from "node:fs/promises"
+import { constants } from "node:fs"
 import { tmpdir } from "node:os"
-import { isAbsolute, join } from "node:path"
+import { isAbsolute, join, resolve } from "node:path"
 
 // ---------------------------------------------------------------------------
 // kiro-cli chat log hint reader
@@ -32,6 +33,9 @@ export const STALL_HINT_MAX_CHARS = 160
 const LOG_TAIL_BYTES = 64 * 1024
 
 const TRUNCATION_MARKER = "..."
+type LogTail = { text: string; truncatedHead: boolean }
+const inFlight = new Map<string, Promise<LogTail | undefined>>()
+const MAX_READS = 16
 
 /**
  * ANSI escape sequences: CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL|ST`) and
@@ -94,7 +98,14 @@ export async function readStallHintDetail(
   logPath: string = kiroChatLogPath(),
 ): Promise<StallHintDetail | undefined> {
   try {
-    const tail = await readTail(logPath, LOG_TAIL_BYTES)
+    const key = resolve(logPath)
+    let reading = inFlight.get(key)
+    if (!reading) {
+      if (inFlight.size >= MAX_READS) return undefined
+      reading = readTail(key, LOG_TAIL_BYTES).catch(() => undefined).finally(() => { inFlight.delete(key) })
+      inFlight.set(key, reading)
+    }
+    const tail = await reading
     if (tail === undefined) return undefined
     return pickHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
   } catch {
@@ -102,18 +113,18 @@ export async function readStallHintDetail(
   }
 }
 
-/**
- * Read at most `maxBytes` from the end of `path`. `truncatedHead` is true when
- * the read did not start at byte 0, in which case the first line of `text` is
- * most likely a fragment.
- */
+// Open no-follow/nonblocking, then require a regular descriptor before reading.
+// Unsupported flags or failed checks produce no hint, never an unsafe fallback.
 async function readTail(
   path: string,
   maxBytes: number,
 ): Promise<{ text: string; truncatedHead: boolean } | undefined> {
-  const handle = await open(path, "r")
+  if (!constants.O_NOFOLLOW || !constants.O_NONBLOCK) return undefined
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
-    const { size } = await handle.stat()
+    const info = await handle.stat()
+    if (!info.isFile()) return undefined
+    const { size } = info
     if (size <= 0) return undefined
     const length = Math.min(size, maxBytes)
     const position = size - length
