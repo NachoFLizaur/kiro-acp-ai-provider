@@ -1101,15 +1101,17 @@ export class ACPClient {
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!this.engine.scopedTools) return true
     const state = this.sessionSafety.get(sessionId)
-    if (this.options.agent && !this.agentFileIntact()) this.failSessionMode(sessionId)
+    if (this.options.agent) this.agentFileIntact()
     return !!(this.running && this.sessions.has(sessionId) && state?.confirmation && !state.pending && !state.error && !state.closing &&
       (action === "prompt" || this.options.agent))
   }
 
   private agentFileIntact(): boolean {
-    if (!this.agentConfigPath) return false
-    try { return createHash("sha256").update(readFileSync(this.agentConfigPath)).digest("hex") === this.agentConfigHash }
-    catch { return false }
+    let intact = false
+    try { intact = !!this.agentConfigPath && createHash("sha256").update(readFileSync(this.agentConfigPath)).digest("hex") === this.agentConfigHash }
+    catch {}
+    if (!intact) for (const sessionId of this.sessionSafety.keys()) this.failSessionMode(sessionId)
+    return intact
   }
 
   /** @internal Capture registered session identity before an action can wait. */
