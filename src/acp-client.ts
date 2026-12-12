@@ -1401,6 +1401,7 @@ export class ACPClient {
     })
     if (history?.kind === "compact" && typeof result === "object" && result !== null && !Array.isArray(result)) {
       const reply = result as Partial<CommandResult>
+      if (reply.success !== undefined && typeof reply.success !== "boolean") throw new KiroACPError(`Invalid response from ${history.method}: invalid success field`, -1)
       return { ...reply, success: reply.success !== false, message: typeof reply.message === "string" ? reply.message : "" }
     }
     const commandResult = result as CommandResult

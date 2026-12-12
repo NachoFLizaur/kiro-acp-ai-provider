@@ -27,3 +27,13 @@ test("history, context and stall live cases have explicit prompt costs", () => {
     expect(cases.find(item => item.name === name)?.prompts).toBe(prompts)
   }
 })
+
+test("compact refuses malformed explicit success flags", async () => {
+  const h = v3Harness()
+  h.handle((m, p) => { if (m.method !== "_kiro/session/compact") return; p.reply(m.id, { success: "false" }); return true })
+  try {
+    await h.client.start()
+    const { sessionId } = await h.client.createSession()
+    await expect(h.client.executeCommand(sessionId, "compact")).rejects.toThrow("_kiro/session/compact")
+  } finally { await h.dispose() }
+})
