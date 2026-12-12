@@ -17,6 +17,7 @@ import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } f
 import { createHash, randomBytes } from "node:crypto"
 import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
+import { KiroModeError } from "./kiro-engine"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
@@ -413,6 +414,7 @@ function formatReasonSuffix(reason: string | undefined): string {
 // ---------------------------------------------------------------------------
 
 function buildStreamError(err: unknown, env?: Record<string, string>): Error {
+  if (err instanceof KiroModeError) return err
   if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) {
     return new KiroACPError(NOT_LOGGED_IN_MESSAGE, err.code, err.data)
   }
@@ -989,6 +991,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           persistSession(this.client.getCwd(), sessionId, affinityId)
           return { session: loaded, created: false }
         } catch (err) {
+          if (err instanceof KiroModeError) throw err
           // Fall through to persisted session or create new
         }
       }
@@ -1008,6 +1011,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             return { session, created: false }
           }
         } catch (err: unknown) {
+          if (err instanceof KiroModeError) throw err
           // Fall through to create new session
         }
       }
@@ -1051,6 +1055,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * set the mode after creation/loading.
    */
   private async ensureSessionMode(session: ACPSession): Promise<void> {
+    if (this.client.getEngine?.() === "v3") {
+      this.client.assertSessionMode(session.sessionId)
+      return
+    }
     const agentName = this.client.getAgentName()
     if (!agentName) return
 

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, renameSync, unlinkSync, readdirSync, statSync } from "node:fs"
+import { mkdirSync, writeFileSync, renameSync, unlinkSync, readdirSync, statSync, lstatSync } from "node:fs"
 import { randomBytes } from "node:crypto"
 import { join, dirname, basename } from "node:path"
 import { deriveToolTimeLimits } from "./tool-time-limit"
@@ -168,36 +168,46 @@ export function writeAgentConfig(
   return filePath
 }
 
-/**
- * Delete the agent config written for `name` / `instanceId`, if present.
- *
- * Best-effort: a missing file, a permission error, or any other filesystem
- * failure is swallowed so callers can run this from teardown paths without
- * guarding. Uses the same path template as writeAgentConfig.
- */
-export function removeAgentConfig(dir: string, name: string, instanceId?: string): void {
-  try {
-    unlinkSync(agentConfigPath(dir, name, instanceId))
-  } catch {
-    // Already gone or not removable; nothing more to do.
+function assertAgentDirectories(dir: string): void {
+  let path = dir
+  for (const part of [".kiro", "agents"]) {
+    path = join(path, part)
+    const info = lstatSync(path, { throwIfNoEntry: false })
+    if (info && !info.isDirectory()) throw new Error("Agent configuration requires real directories")
   }
 }
 
-/**
- * Remove abandoned agent configs from `agentsDir`.
- *
- * Safety invariant: a file is deleted only when BOTH hold -
- * 1. its name matches `opencode-*.json` (the default agent name plus an
- *    instance suffix; custom agent names are never swept), and
- * 2. its modification time is more than 7 days old.
- *
- * The age gate is what protects other live clients: every running client
- * wrote its config during the current process lifetime, far under 7 days, so
- * only files left behind by crashed or killed processes qualify. The file at
- * `keepPath` (the one just written) is always skipped as an extra guard.
- *
- * Does not recurse, does not follow other patterns, never throws.
- */
+/** @internal Checks directories before and after mkdir; v3 refuses unsafe paths before profile writes. */
+export function writeV3AgentConfig(dir: string, name: string, config: Record<string, unknown>, instanceId?: string): string {
+  assertAgentDirectories(dir)
+  mkdirSync(join(dir, ".kiro", "agents"), { recursive: true, mode: 0o700 })
+  assertAgentDirectories(dir)
+  return writeAgentConfig(dir, name, config, instanceId)
+}
+
+/** Best-effort removal of this instance's profile and, when requested, regular numbered backups; never throws. */
+export function removeAgentConfig(dir: string, name: string, instanceId?: string, includeBackup = false): void {
+  if (includeBackup) { try { assertAgentDirectories(dir) } catch { return } }
+  const path = agentConfigPath(dir, name, instanceId)
+  const candidates = [path]
+  if (includeBackup) {
+    try {
+      const prefix = `${basename(path)}.bak`
+      for (const entry of readdirSync(dirname(path))) {
+        if (entry === prefix || (entry.startsWith(`${prefix}.`) && /^\d+$/.test(entry.slice(prefix.length + 1)))) candidates.push(join(dirname(path), entry))
+      }
+    } catch {}
+  }
+  for (const candidate of candidates) {
+    try {
+      if (candidate !== path && !lstatSync(candidate).isFile()) continue
+      unlinkSync(candidate)
+    } catch {
+      // Already gone or not removable.
+    }
+  }
+}
+
 function sweepStaleAgentConfigs(agentsDir: string, keepPath: string): void {
   let entries: string[]
   try {

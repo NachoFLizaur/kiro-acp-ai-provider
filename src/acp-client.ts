@@ -8,8 +8,8 @@ import { dirname, join, isAbsolute } from "node:path"
 import { existsSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
-import { getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
-import { v2Engine, v3Engine, type KiroEngine } from "./kiro-engine"
+import { getMcpServerName, mcpServerEntry, writeAgentConfig, writeV3AgentConfig, removeAgentConfig } from "./agent-config"
+import { v2Engine, v3Engine, KiroModeError, type KiroEngine } from "./kiro-engine"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
@@ -19,6 +19,8 @@ import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
 import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
+import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
+export { KiroACPError, KiroACPConnectionError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON } from "./acp-errors"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -245,23 +247,6 @@ function parseEffortOptions(result: unknown): EffortOptionsResult | undefined {
 // Errors
 // ---------------------------------------------------------------------------
 
-export class KiroACPError extends Error {
-  readonly name = "KiroACPError" as const
-  constructor(
-    message: string,
-    readonly code?: number,
-    readonly data?: unknown,
-  ) {
-    super(message)
-  }
-}
-
-export class KiroACPConnectionError extends Error {
-  readonly name = "KiroACPConnectionError" as const
-  constructor(message: string) {
-    super(message)
-  }
-}
 
 /**
  * Value of `KiroACPError.data.reason` on errors that mean "kiro-cli is not
@@ -359,6 +344,7 @@ export class ACPClient {
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
+  private readonly modeErrors = new Map<string, KiroModeError>()
   private readonly instructionDelivery = new InstructionDeliveryLedger()
   private readonly promptCallbacks = new Map<string, (update: SessionUpdate) => void>()
   private readonly promptTokens = new Map<string, symbol>()
@@ -442,9 +428,18 @@ export class ACPClient {
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
     if (hasLostProcess(this)) await this.ipcServer?.stop()
+    if (this.engine.id === "v3" && this.ipcServer) {
+      const toolless = this.startedToolless
+      await this.releaseResources()
+      this.startedToolless = toolless
+    }
     try {
       return await this.startProcess(toolsFilePath, true)
     } catch (error) {
+      if (this.engine.id === "v3") {
+        await this.stop()
+        throw error
+      }
       if (this.engine.id !== "v2" || !(error instanceof KiroACPConnectionError) ||
         !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize")) throw error
       // Read rejection stderr only after close; a missing close refuses retry after one second.
@@ -646,6 +641,7 @@ export class ACPClient {
     this.pending.clear()
     forgetLostPrompts(this)
     this.metadata.clear()
+    this.modeErrors.clear()
     this.promptCallbacks.clear()
     this.promptTokens.clear()
     this.toolsReadyListeners.clear()
@@ -689,7 +685,7 @@ export class ACPClient {
       this.agentConfigPath = null
       // removeAgentConfig is best-effort and derives the same path that
       // writeAgentConfig produced for this name and instance.
-      removeAgentConfig(this.options.cwd, this.options.agent, this.instanceId)
+      removeAgentConfig(this.options.cwd, this.options.agent, this.instanceId, this.engine.id === "v3")
     }
   }
 
@@ -709,6 +705,7 @@ export class ACPClient {
       throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
     }
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
+    this.validateSessionMode(session)
     return session
   }
 
@@ -728,7 +725,24 @@ export class ACPClient {
     }
     if (!session.sessionId) session.sessionId = sessionId
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
+    this.validateSessionMode(session)
     return session
+  }
+
+  private validateSessionMode(session: ACPSession): void {
+    this.assertSessionMode(session.sessionId)
+    try {
+      this.engine.checkSessionMode(session, this.getAgentName())
+    } catch (error) {
+      if (error instanceof KiroModeError) this.modeErrors.set(session.sessionId, error)
+      throw error
+    }
+  }
+
+  /** @internal */
+  assertSessionMode(sessionId: string): void {
+    const error = this.modeErrors.get(sessionId)
+    if (error) throw error
   }
 
   // -------------------------------------------------------------------------
@@ -778,6 +792,7 @@ export class ACPClient {
 
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
+    this.assertSessionMode(sessionId)
 
     const token = Symbol()
     this.promptTokens.set(sessionId, token)
@@ -1191,7 +1206,8 @@ export class ACPClient {
       name: this.uniqueAgentName,
       prompt: this.options.agentPrompt,
     })
-    this.agentConfigPath = writeAgentConfig(this.options.cwd, this.options.agent!, config, this.instanceId)
+    const write = this.engine.id === "v3" ? writeV3AgentConfig : writeAgentConfig
+    this.agentConfigPath = write(this.options.cwd, this.options.agent!, config, this.instanceId)
   }
 
   /**
@@ -1469,9 +1485,13 @@ export class ACPClient {
   }
 
   private handlePermissionRequest(id: number, request: PermissionRequest): void {
+    if (request?.sessionId && this.modeErrors.has(request.sessionId)) {
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "reject_once"))
+      return
+    }
     // Match CLI identity to the recorded session binding before handler dispatch.
     // Only an offered allow_once approves that bridge; a missing option cancels.
-    const serverName = request?._meta?.mcpToolIdentity?.serverName
+    const serverName = this.engine.permissionServerName(request)
     if (
       typeof request?.sessionId === "string" &&
       typeof serverName === "string" &&
@@ -1483,7 +1503,14 @@ export class ACPClient {
 
     if (this.options.onPermission) {
       const decision = this.options.onPermission(request)
-      this.sendResponse(id, decision)
+      if (this.engine.id === "v3" && decision.outcome.outcome === "selected") {
+        const optionId = decision.outcome.optionId
+        const offered = request.options?.find((option) => (option.optionId ?? option.id) === optionId)
+        const kind = offered?.kind ?? offered?.optionId ?? offered?.id
+        this.sendResponse(id, kind === "allow_once" || kind === "reject_once" ? decision : { outcome: { outcome: "cancelled" } })
+      } else {
+        this.sendResponse(id, decision)
+      }
     } else {
       const desiredKind = this.options.agent || this.engine.id === "v3" ? "reject_once" : "allow_once"
       this.sendResponse(id, ACPClient.selectPermissionDecision(request, desiredKind))
@@ -1516,6 +1543,21 @@ export class ACPClient {
     const params = (msg.params ?? {}) as Record<string, unknown>
 
     switch (msg.method) {
+      case "_kiro/customAgent/not_found": {
+        if (this.engine.id !== "v3" || !this.options.agent || typeof params.sessionId !== "string") break
+        const error = new KiroModeError()
+        this.modeErrors.set(params.sessionId, error)
+        if (this.sessionMcpEntries.has(params.sessionId)) {
+          this.sendNotification("session/cancel", { sessionId: params.sessionId })
+          for (const [id, pending] of this.pending) {
+            if (pending.method !== "session/prompt" || pending.sessionId !== params.sessionId) continue
+            this.pending.delete(id)
+            clearTimeout(pending.timer ?? undefined)
+            pending.reject(error)
+          }
+        }
+        break
+      }
       case "session/update":
         this.handleSessionUpdate(params)
         break
@@ -1575,6 +1617,7 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
+    if (sessionId && this.modeErrors.has(sessionId)) return
 
     const injected = steeringInjectedContent(update)
     if (sessionId && injected !== undefined) {

@@ -4,5 +4,5 @@
     "noEmit": true,
     "rootDir": "../.."
   },
-  "files": ["permission-request.typecheck.ts", "steering-config.typecheck.ts", "cancel-turn.typecheck.ts", "auth-env.typecheck.ts", "initialize.typecheck.ts"]
+  "files": ["permission-request.typecheck.ts", "steering-config.typecheck.ts", "cancel-turn.typecheck.ts", "auth-env.typecheck.ts", "initialize.typecheck.ts", "policy-reasons.typecheck.ts"]
 }
