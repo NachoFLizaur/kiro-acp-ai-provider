@@ -989,9 +989,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.sessionAffinities.delete(previous)
     if (affinities) this.sessionAffinities.set(replacement, affinities)
     for (const affinity of affinities ?? []) {
-      this.supersedeConfiguredSession(previous, affinity)
-      const superseded = loadPersistedSession(this.client.getCwd(), affinity)?.supersededSessionId ?? previous
-      persistSession(this.client.getCwd(), replacement, affinity, true, superseded)
       this.config.affinityPrompts?.set(affinity, [])
       this.config.affinityStore?.save(affinity, [])
       this.steeringLedger.reset(`affinity:${affinity}`)

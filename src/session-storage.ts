@@ -1,4 +1,4 @@
-import { writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync } from "node:fs"
+import { writeFileSync, readFileSync, mkdirSync, readdirSync, renameSync, unlinkSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
 import { join } from "node:path"
 import { homedir } from "node:os"
@@ -71,6 +71,25 @@ export function persistSession(cwd: string, sessionId: string, affinityId?: stri
     renameSync(tmpPath, filePath)
   } catch {
     // Best-effort
+  }
+}
+
+/** Rebind matching saved sessions after clear and reset their prompt hashes, best-effort. */
+export function replacePersistedSessions(cwd: string, previous: string, replacement: string): void {
+  let names: string[]
+  try { names = readdirSync(getSessionDir(cwd)) } catch { return }
+  for (const name of names) {
+    if (!name.endsWith(".json") || name.endsWith(".prompt.json")) continue
+    try {
+      const filePath = join(getSessionDir(cwd), name)
+      const data = JSON.parse(readFileSync(filePath, "utf8")) as PersistedSession | null
+      if (data?.kiroSessionId !== previous) continue
+      const temporary = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+      writeFileSync(temporary, JSON.stringify({ kiroSessionId: replacement, lastUsed: Date.now(), cleared: true,
+        supersededSessionId: data.supersededSessionId ?? previous }), { mode: 0o600 })
+      renameSync(temporary, filePath)
+      persistPromptHashes(cwd, name.slice(0, -5), [])
+    } catch {}
   }
 }
 

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute, resolve } from "node:path"
 import { existsSync, lstatSync, mkdirSync, chmodSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { getXdgDataHome } from "./session-storage"
+import { getXdgDataHome, replacePersistedSessions } from "./session-storage"
 import { getMcpServerName, mcpServerEntry, writeAgentConfig, writeV3AgentConfig, removeAgentConfig } from "./agent-config"
 import { v2Engine, v3Engine, bindEngine, KiroModeError, KiroSessionRestoreError, KiroBridgeError, type KiroEngine } from "./kiro-engine"
 import { createIPCServer, type IPCServer } from "./ipc-server"
@@ -1438,6 +1438,7 @@ export class ACPClient {
       const session = await this.sendNewSession(entries, path)
       try { this.assertSessionAction(sessionId, generation) }
       catch (error) { await this.closeSession(session.sessionId); throw error }
+      replacePersistedSessions(this.options.cwd, sessionId, session.sessionId)
       this.forSessionObservers(observer => observer.replaced(sessionId, session.sessionId))
       await this.closeSession(sessionId)
       return { success: true, message: "", data: { sessionId: session.sessionId } }
