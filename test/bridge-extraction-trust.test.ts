@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
 import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -73,6 +74,49 @@ for (const sticky of [false, true]) test.skipIf(process.platform === "win32")(`e
     if (sticky) expect(resolve).not.toThrow()
     else expect(resolve).toThrow("Unsafe MCP bridge extraction directory")
   } finally {
+    if (previous === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+for (const owner of ["foreign", "root", "current"]) test.skipIf(process.platform === "win32")(`extraction validates symlink ownership and returns a canonical path: ${owner}`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "bridge-link-owner-"))
+  const previous = process.env.XDG_DATA_HOME
+  const sticky = join(root, "sticky"), target = join(root, "target"), alias = join(sticky, "alias")
+  mkdirSync(sticky, { mode: 0o700 }); chmodSync(sticky, 0o1777)
+  mkdirSync(join(target, "data"), { recursive: true, mode: 0o700 })
+  symlinkSync(target, alias)
+  process.env.XDG_DATA_HOME = join(alias, "data")
+  const inspect = fs.lstatSync, follow = fs.statSync
+  const uid = process.getuid!()
+  const owned = (info: any, value: number) => Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid: value })
+  const lstat = spyOn(fs, "lstatSync").mockImplementation((path, ...args) => {
+    const info = inspect(path, ...args)
+    if (String(path) === sticky) return owned(info, 0)
+    if (String(path) === alias) return owned(info, owner === "root" ? 0 : owner === "foreign" ? uid + 1 : uid)
+    return info
+  })
+  const stat = spyOn(fs, "statSync").mockImplementation((path, ...args) => {
+    const info = follow(path, ...args)
+    return String(path) === sticky ? owned(info, 0) : info
+  })
+  try {
+    const client = await embeddedClient(root)
+    const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
+    if (owner === "foreign") expect(resolve).toThrow("Unsafe MCP bridge extraction directory")
+    else {
+      const path = resolve()
+      expect(path).toBe(fs.realpathSync(path))
+      expect(path.startsWith(fs.realpathSync(target) + "/")).toBe(true)
+      const other = join(root, "other")
+      mkdirSync(other, { mode: 0o700 })
+      fs.unlinkSync(alias)
+      symlinkSync(other, alias)
+      expect(resolve()).toBe(path)
+      expect(fs.readFileSync(path, "utf8")).toBe("bridge-source")
+    }
+  } finally {
+    lstat.mockRestore(); stat.mockRestore()
     if (previous === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = previous
     rmSync(root, { recursive: true, force: true })
   }

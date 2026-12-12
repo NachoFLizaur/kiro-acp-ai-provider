@@ -1884,8 +1884,8 @@ export class ACPClient {
 
   private assertTrustedExtractionAncestors(dataDir: string): void {
     if (process.platform === "win32") return
-    /* Check lexical and resolved ancestors before and after creation; only current/root owners are trusted.
-       Writable POSIX ancestors require the sticky bit; missing ownership or permission proof refuses extraction. */
+    /* Check lexical link owners and resolved directories before and after creation.
+       POSIX trusts only current/root owners; writable directory ancestors require the sticky bit. */
     const pending = [dirname(resolve(dataDir))], checked = new Set<string>()
     const uid = process.getuid?.()
     try {
@@ -1893,7 +1893,9 @@ export class ACPClient {
         const path = pending.pop()!
         if (checked.has(path)) continue
         checked.add(path)
-        if (lstatSync(path, { throwIfNoEntry: false })) {
+        const entry = lstatSync(path, { throwIfNoEntry: false })
+        if (entry) {
+          if (entry.isSymbolicLink() && entry.uid !== uid && entry.uid !== 0) throw new KiroACPConnectionError("Unsafe MCP bridge extraction directory")
           const info = statSync(path), real = realpathSync(path)
           if (!info.isDirectory() || (info.uid !== uid && info.uid !== 0) || ((info.mode & 0o022) !== 0 && (info.mode & 0o1000) === 0)) {
             throw new KiroACPConnectionError("Unsafe MCP bridge extraction directory")
@@ -1911,16 +1913,21 @@ export class ACPClient {
     const bridgeDir = join(dataDir, "kiro-acp-ai-provider")
     /* Recheck root and leaf before writes or cached reuse; unsafe ownership, permissions or links refuse extraction.
        Windows retains directory/link checks but has no meaningful POSIX uid or mode oracle. */
-    for (const path of [dataDir, bridgeDir]) {
-      if (!lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { recursive: true, mode: 0o700 })
+    const checkDirectory = (path: string): void => {
       const info = lstatSync(path)
       if (!info.isDirectory() || info.isSymbolicLink() || (process.platform !== "win32" &&
         (info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0))) {
         throw new KiroACPConnectionError("Unsafe MCP bridge extraction directory")
       }
     }
-    this.assertTrustedExtractionAncestors(dataDir)
-    return bridgeDir
+    for (const path of [dataDir, bridgeDir]) {
+      if (!lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { recursive: true, mode: 0o700 })
+      checkDirectory(path)
+    }
+    const canonical = realpathSync(bridgeDir)
+    for (const path of [dirname(canonical), canonical]) checkDirectory(path)
+    this.assertTrustedExtractionAncestors(dirname(canonical))
+    return canonical
   }
 
   /**
