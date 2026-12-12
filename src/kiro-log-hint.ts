@@ -131,15 +131,18 @@ function pickJsonHintDetail(text: string, truncatedHead: boolean, sinceEpochMs: 
   }
 }
 
-// Windows checks lstat before read-only open; all platforms check the descriptor before reading.
-// Unix requires no-follow/nonblocking flags; unsupported flags or failed checks yield no hint.
+// Windows compares nonzero path/descriptor identities before reading; a changed file yields no hint.
+// Unix requires no-follow/nonblocking flags; unavailable identities preserve Windows' regular-file checks.
 async function readTail(
   path: string,
   maxBytes: number,
 ): Promise<{ text: string; truncatedHead: boolean } | undefined> {
   let flags = constants.O_RDONLY
+  let before: { dev: number; ino: number } | undefined
   if (process.platform === "win32") {
-    if (!(await lstat(path)).isFile()) return undefined
+    const stat = await lstat(path)
+    if (!stat.isFile()) return undefined
+    before = stat
   } else {
     if (!constants.O_NOFOLLOW || !constants.O_NONBLOCK) return undefined
     flags |= constants.O_NOFOLLOW | constants.O_NONBLOCK
@@ -148,6 +151,7 @@ async function readTail(
   try {
     const info = await handle.stat()
     if (!info.isFile()) return undefined
+    if (before?.dev && before.ino && info.dev && info.ino && (before.dev !== info.dev || before.ino !== info.ino)) return undefined
     const { size } = info
     if (size <= 0) return undefined
     const length = Math.min(size, maxBytes)
