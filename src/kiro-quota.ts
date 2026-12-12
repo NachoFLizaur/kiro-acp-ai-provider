@@ -1,6 +1,7 @@
 import type { ACPClient } from "./acp-client"
 
 export interface QuotaInfo {
+  /** Sum of latest retained-session credit reports, not an account balance or lifetime total. */
   sessionCredits: number
   contextUsagePercentage?: number
   metering?: Array<{ unit: string; unitPlural: string; value: number }>
@@ -11,10 +12,9 @@ export interface GetQuotaOptions {
   cwd?: string
 }
 
-/**
- * Get per-session credit usage from _kiro.dev/metadata.
- * Full subscription details (plan type, monthly limits) are not available via ACP.
- */
+/** Sum the client's latest retained-session credit reports.
+ * V3 reports cumulative session snapshots; v2 reports its latest turn values.
+ * Subscription balance and lifetime totals are unavailable through ACP. */
 export async function getQuota(options?: GetQuotaOptions): Promise<QuotaInfo> {
   const client = options?.client
   if (!client) {
@@ -27,19 +27,19 @@ export async function getQuota(options?: GetQuotaOptions): Promise<QuotaInfo> {
 
   const allMetadata = client.getAllMetadata()
 
-  let totalCredits = 0
+  let reportedCredits = 0
   let lastContext: number | undefined
   let lastMetering: QuotaInfo["metering"]
 
   for (const meta of allMetadata) {
     const credits = meta.meteringUsage?.find((m) => m.unit === "credit")?.value ?? 0
-    totalCredits += credits
+    reportedCredits += credits
     lastContext = meta.contextUsagePercentage
     lastMetering = meta.meteringUsage
   }
 
   return {
-    sessionCredits: totalCredits,
+    sessionCredits: reportedCredits,
     contextUsagePercentage: lastContext,
     metering: lastMetering,
   }

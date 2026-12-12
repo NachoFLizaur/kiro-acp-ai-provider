@@ -219,9 +219,11 @@ const freshStatus = await verifyAuthAsync({ fresh: true })
 // Discover exact runtime model IDs and their effort options
 const models = await listModels({ cwd: process.cwd() })
 
-// Get per-session credit usage
+// Get the latest retained-session credit snapshot
 const quota = await getQuota({ client: kiro.getClient() })
 ```
+
+`getQuota().sessionCredits` sums the latest credit reports for sessions retained by that client. On v3 those are cumulative session snapshots; on v2 they are the latest reported turn values. It is not an account balance or lifetime total: closing sessions or stopping the client removes their reports. The public field name remains unchanged.
 
 `verifyAuth()` determines authentication solely from `kiro-cli whoami`, which abstracts the per-OS credential store. The on-disk SSO token file and its expiry are not consulted for the auth decision, so a stale token file never misreports a logged-in user. The returned `tokenPath` is provided only as an optional refresh hint for consumers.
 
