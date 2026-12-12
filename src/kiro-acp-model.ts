@@ -1702,7 +1702,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     initialOutputCharCount: number
     streamSegment: number
     options: LanguageModelV3CallOptions
-    trackTurn?: boolean
     /** Stall accounting inherited from earlier segments of the same turn. */
     initialStall?: { stalledMs: number; hint: string | undefined; reason: string | undefined }
     initialCarry?: TurnCarry
@@ -2005,13 +2004,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     armStallTimer()
 
-    // A replacement controller retires the old turn; image-transfer aborts do not.
     const previousAbort = this.promptAborts.get(sessionId)
     if (previousAbort && previousAbort !== promptAbort) this.discardedTurns.add(previousAbort)
     this.promptAborts.set(sessionId, promptAbort)
     const hostSessionId = options.headers?.["x-opencode-session-id"]
     const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
-    const trackedTurn = !this.sideSessions.has(sessionId) && params.trackTurn !== false && typeof hostSessionId === "string" && hostSessionId.length > 0
+    const trackedTurn = !this.sideSessions.has(sessionId) && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
           this.discardedTurns.add(promptAbort)
           if (debounceTimer) clearTimeout(debounceTimer)
@@ -2510,7 +2508,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialOutputCharCount: 0,
       streamSegment: 0,
       options,
-      trackTurn: !beside,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
           sessionId,

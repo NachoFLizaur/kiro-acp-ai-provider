@@ -26,7 +26,6 @@ export class TurnRegistry {
   cancel({ sessionId }: CancelTurnOptions): boolean {
     let cancelled = false
     for (const [abort, turn] of this.turns) {
-      // Match the recorded host id before mutation; remove it before abort callbacks run.
       if (turn.sessionId !== sessionId) continue
       this.turns.delete(abort)
       cancelled = true
