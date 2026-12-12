@@ -47,12 +47,14 @@ for (const [key, value, boundary] of [
       if (m.method === "session/set_mode") { p.reply(m.id, { currentModeId: h.client.getAgentName() }); return true }
       if (m.method === "session/load") { p.reply(m.id, { modes: { currentModeId: h.client.getAgentName() }, configOptions: v3ConfigOptions() }); return true }
     })
-    const preparing = boundary === "mode" ? h.client.setMode(a.sessionId, h.client.getAgentName()!)
-      : boundary === "load" ? h.client.loadSession("saved") : h.client.createSession()
+    const preparing = (boundary === "mode" ? h.client.setMode(a.sessionId, h.client.getAgentName()!)
+      : boundary === "load" ? h.client.loadSession("saved") : h.client.createSession()).catch(error => error)
     queueMicrotask(() => h.processes[0]!.notify("_kiro/policy/changed", {}))
-    await preparing
+    const result = await preparing
+    if (boundary === "mode") expect(result).toBeInstanceOf(Error)
+    expect(JSON.parse(readFileSync(profile(h), "utf8"))[key]).toEqual(expected[key])
     expect(h.client.sessionUsable(b.sessionId, "tool")).toBe(false)
-    expect(h.client.sessionUsable(a.sessionId, "tool")).toBe(boundary === "mode")
+    expect(h.client.sessionUsable(a.sessionId, "tool")).toBe(false)
   } finally { await h.dispose() }
 })
 

@@ -1801,7 +1801,7 @@ export class ACPClient {
     let actual: Record<string, unknown> | undefined
     try { actual = JSON.parse(readFileSync(this.agentConfigPath!, "utf8")) } catch {}
     if (["name", "prompt", "model", "tools", "allowedTools", "includeMcpJson", "mcpServers"].every(key => isDeepStrictEqual(actual?.[key], expected[key]))) return this.profileReload
-    for (const state of this.sessionSafety.values()) state.confirmation = undefined
+    for (const sessionId of this.sessionSafety.keys()) this.failSessionMode(sessionId)
     const reload = this.waitForProfileReload()
     this.setupAgentConfig()
     return reload

@@ -19,8 +19,9 @@ for (const target of ["resident", "new-conversation"]) test(`detecting a shared 
     await preparing
     expect(h.client.getResidentSession(b.sessionId)).toBeUndefined()
     await expect(h.client.prompt({ sessionId: b.sessionId, prompt: [], onUpdate() {} })).rejects.toBeInstanceOf(Error)
-    await h.client.setMode(b.sessionId, h.client.getAgentName()!)
-    expect(h.client.sessionUsable(b.sessionId, "prompt")).toBe(true)
+    await expect(h.client.setMode(b.sessionId, h.client.getAgentName()!)).rejects.toBeInstanceOf(Error)
+    await h.client.abandonSession(b.sessionId)
+    expect(h.client.sessionUsable(b.sessionId, "prompt")).toBe(false)
     expect(h.client.sessionUsable(a.sessionId, "prompt")).toBe(false)
     const fresh = await h.client.createSession()
     await h.client.prompt({ sessionId: fresh.sessionId, prompt: [], onUpdate() {} })
