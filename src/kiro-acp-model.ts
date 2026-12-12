@@ -2322,17 +2322,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const trackedTurn = !this.sideSessions.has(sessionId) && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => this.retireTurn(sessionId, promptAbort)) : undefined
 
-    /* Re-read client session safety before admission and before buffered calls are emitted.
-       v3 failures cancel those calls; v2 keeps its existing tool path. */
-    const sessionAllowsTools = (): boolean => {
-      if (!engineFor(this.client).scopedTools) return true
-      return this.client.sessionUsable(sessionId, "tool")
-    }
-
     const flushToolCalls = async (): Promise<void> => {
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       if (streamClosed || bufferedToolCalls.length === 0) return
-      if (!sessionAllowsTools()) {
+      if (engineFor(this.client).scopedTools && !this.client.sessionUsable(sessionId, "tool")) {
         for (const call of bufferedToolCalls) this.client.getIPCServer()?.cancelToolCall(call.callId)
         bufferedToolCalls = []
         return
@@ -2411,7 +2404,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const onToolCall = (pendingCall: PendingToolCall): void => {
       if (!this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       trackedTurn?.calls.add(pendingCall.callId)
-      if (promptAbort.signal.aborted || !sessionAllowsTools()) {
+      if (promptAbort.signal.aborted || (engineFor(this.client).scopedTools && !this.client.sessionUsable(sessionId, "tool"))) {
         this.client.getIPCServer()?.cancelToolCall(pendingCall.callId)
         return
       }
