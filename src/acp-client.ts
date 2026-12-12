@@ -364,6 +364,7 @@ export class ACPClient {
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly modeErrors = new Map<string, KiroModeError>()
   private readonly restoreFailures = new Map<string, KiroSessionRestoreError>()
+  private readonly modeConfirmationFailures = new WeakSet<object>()
   private readonly bridgeErrors = new Map<string, KiroBridgeError>()
   private readonly modeRestorations = new Map<string, { modeId?: unknown; previousError?: KiroModeError; failed?: boolean }>()
   private readonly loadedSessions = new Set<string>()
@@ -944,6 +945,7 @@ export class ACPClient {
         if (state.modeId !== agent) throw new KiroSessionRestoreError(sessionId)
       } catch (error) {
         if (error instanceof KiroSessionRestoreError) this.restoreFailures.set(sessionId, error)
+        else if (typeof error === "object" && error !== null) this.modeConfirmationFailures.add(error)
         throw error
       }
     }
@@ -1007,6 +1009,7 @@ export class ACPClient {
   canRecoverSessionLoad(error: unknown, sessionId: string): boolean {
     if (error instanceof KiroBridgeError) return error.sessionId === sessionId
     if (error instanceof KiroSessionRestoreError) return error.sessionId === sessionId
+    if (typeof error === "object" && error !== null && this.modeConfirmationFailures.has(error)) return false
     return !(error instanceof KiroModeError) && this.engine.isMissingSession(error, sessionId)
   }
 

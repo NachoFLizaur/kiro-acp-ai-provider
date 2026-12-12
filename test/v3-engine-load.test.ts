@@ -85,7 +85,7 @@ test.each([
   { code: -32603, message: "Session 'saved' not found" },
   { code: -32000, message: "Session 'other' not found" },
   { code: -32000, message: "Permission denied" },
-])("v3 does not replace a session on unrelated load errors (%j)", async (error) => {
+])("v3 replaces unusable saved sessions after load errors (%j)", async (error) => {
   const h = harness()
   h.handle((m, p) => {
     if (m.method !== "session/load") return
@@ -93,8 +93,9 @@ test.each([
     return true
   })
   const model = new KiroACPLanguageModel("claude-haiku-5.5", { client: h.client, sessionId: "saved" })
-  await expect(model.doStream({ headers: { "x-session-affinity": "unrelated-load" }, prompt: history })).rejects.toMatchObject(error)
-  expect(h.processes[0]!.messages.some((m) => m.method === "session/new")).toBe(false)
+  const parts = await collect((await model.doStream({ headers: { "x-session-affinity": "unrelated-load" }, prompt: history })).stream)
+  expect(parts.some(part => part.type === "finish")).toBe(true)
+  expect(h.processes[0]!.messages.some((m) => m.method === "session/new")).toBe(true)
 })
 
 test("v3 own-agent load failures are fatal without replacement", async () => {

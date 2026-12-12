@@ -1,6 +1,6 @@
 import type { ACPClient, ACPClientOptions, ACPSession, PermissionRequest, PermissionOption, EffortOptionsResult, Model, AvailableTool, SessionMetadata, SessionUpdate, SessionConfigOption } from "./acp-client"
 import { generateToollessAgentConfig } from "./agent-config"
-import { KiroACPError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON } from "./acp-errors"
+import { KiroACPError, KiroACPConnectionError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON } from "./acp-errors"
 import { isAbsolute, join } from "node:path"
 import { kiroChatLogPath } from "./kiro-log-hint"
 
@@ -135,9 +135,11 @@ export const v3Engine: KiroEngine = {
     } } }
   },
   isMissingSession(error, sessionId) {
-    if (typeof error !== "object" || error === null) return false
-    const response = error as { code?: unknown; message?: unknown }
-    return response.code === -32000 && response.message === `Session '${sessionId}' not found`
+    if (error instanceof KiroModeError || error instanceof KiroACPConnectionError) return false
+    const response = error as { code?: unknown; message?: unknown; data?: { errorType?: unknown } } | null
+    if (response?.code === -32000 && response.data?.errorType === "SessionNotFoundError") return true
+    if (typeof response?.message === "string" && /not found/i.test(response.message)) return true
+    return true
   },
   isHeldElsewhere(error) {
     if (typeof error !== "object" || error === null) return false
