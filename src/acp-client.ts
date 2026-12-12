@@ -379,6 +379,7 @@ export class ACPClient {
   private newSessionNotifications: JsonRpcNotification[] = []
   private newSessionNotificationOverflow = false
   private readonly newSessionCreations = new Set<symbol>()
+  private readonly newSessionRegistrations = new Map<string, symbol>()
   private readonly configUpdates = new Map<string, SessionConfigOption[]>()
   private readonly configListeners = new Map<string, Set<() => void>>()
   private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
@@ -717,6 +718,7 @@ export class ACPClient {
     this.newSessionNotifications = []
     this.newSessionNotificationOverflow = false
     this.newSessionCreations.clear()
+    this.newSessionRegistrations.clear()
     this.promptCallbacks.clear()
     this.promptTokens.clear()
     this.toolsReadyListeners.clear()
@@ -777,6 +779,7 @@ export class ACPClient {
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
     const creation = Symbol()
+    let registering: string | undefined
     this.newSessionCreations.add(creation)
     try {
       const result = await this.sendRequest("session/new",
@@ -785,6 +788,13 @@ export class ACPClient {
       const session = result as ACPSession
       if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
         throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
+      }
+      if (this.engine.scopedTools) {
+        if (this.sessionMcpEntries.has(session.sessionId) || this.sessions.has(session.sessionId) || this.loadingSessions.has(session.sessionId) || this.newSessionRegistrations.has(session.sessionId)) {
+          throw new KiroACPError("Session ID is already registered", -1)
+        }
+        registering = session.sessionId
+        this.newSessionRegistrations.set(registering, creation)
       }
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
       if (this.engine.scopedTools) {
@@ -795,12 +805,20 @@ export class ACPClient {
             if ((notification.params as { sessionId?: unknown })?.sessionId === session.sessionId) this.handleNotification(notification)
           }
         } finally { this.loadingSessions.delete(session.sessionId) }
+        if (this.newSessionRegistrations.get(session.sessionId) !== creation) throw new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON })
       }
       this.validateSessionMode(session)
       this.cacheSession(session)
       if (this.engine.scopedTools) this.ownedSessions.add(session.sessionId)
       return session
+    } catch (error) {
+      if (registering !== undefined && this.newSessionRegistrations.get(registering) === creation) this.forgetSession(registering)
+      throw error
     } finally {
+      if (registering !== undefined) {
+        if (this.newSessionRegistrations.get(registering) === creation) this.newSessionRegistrations.delete(registering)
+        this.newSessionNotifications = this.newSessionNotifications.filter(notification => (notification.params as { sessionId?: unknown })?.sessionId !== registering)
+      }
       this.newSessionCreations.delete(creation)
       if (this.newSessionCreations.size === 0) {
         this.newSessionNotifications = []
@@ -1095,6 +1113,7 @@ export class ACPClient {
     this.ownedSessions.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
     this.sessionTools.delete(sessionId)
+    this.availableTools = [...this.sessionTools.values()].flat()
     this.sessionToolTags.delete(sessionId)
     this.configUpdates.delete(sessionId)
     this.sessionUsage.delete(sessionId)
@@ -1105,6 +1124,7 @@ export class ACPClient {
     this.loadedSessions.delete(sessionId)
     this.closingSessions.delete(sessionId)
     this.loadingSessions.delete(sessionId)
+    this.newSessionRegistrations.delete(sessionId)
     for (const listener of this.configListeners.get(sessionId) ?? []) listener()
     this.configListeners.delete(sessionId)
     this.ipcServer?.getLaneRouter().unregister(sessionId)

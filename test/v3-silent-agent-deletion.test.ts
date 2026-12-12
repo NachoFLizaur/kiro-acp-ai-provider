@@ -28,7 +28,7 @@ test("a new v3 conversation repairs its deleted profile before creating a sessio
   h.handle((m, p) => {
     if (m.method === "session/new") {
       presentAtCreation.push(existsSync(path()))
-      p.reply(m.id, { sessionId: "fresh", modes: { currentModeId: h.client.getAgentName() }, configOptions: v3ConfigOptions("claude-haiku-4.5") }); return true
+      p.reply(m.id, { sessionId: `fresh-${presentAtCreation.length}`, modes: { currentModeId: h.client.getAgentName() }, configOptions: v3ConfigOptions("claude-haiku-4.5") }); return true
     }
     if (m.method === "session/set_config_option") {
       if (!existsSync(path())) p.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "Agent configuration unavailable" } }) + "\n")
