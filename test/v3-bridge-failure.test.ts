@@ -40,7 +40,7 @@ test("a failed own bridge errors the continuation and the next turn gets a fresh
   expect((h.client as any).sessionMcpEntries.get(prompts.at(-1).params.sessionId)[0].name).not.toBe(name)
 })
 
-test("closing a cancelled IPC request does not fail or replace its session", async () => {
+test("an explicitly cancelled IPC request does not fail or replace its session", async () => {
   const h = failureFixture({ engine: "v3" }); cleanup.push(() => h.dispose())
   h.handle((m) => m.method === "session/prompt")
   await h.client.start()
@@ -58,6 +58,7 @@ test("closing a cancelled IPC request does not fail or replace its session", asy
   await admitted
   let settled = false
   const pending = h.client.prompt({ sessionId: session.sessionId, prompt: [], onUpdate() {} }).then(value => { settled = true; return value }, error => { settled = true; throw error })
+  await fetch(`http://127.0.0.1:${server.getPort()}/tool/cancel`, { method: "POST", headers: { Authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: "disconnected", reason: "mcp-cancelled" }) })
   abort.abort(); await request
   await Bun.sleep(20)
   expect(settled).toBe(false)

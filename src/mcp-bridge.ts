@@ -169,6 +169,13 @@ function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: str
 // MCP Server
 // ---------------------------------------------------------------------------
 
+interface BridgeFlight {
+  cancelled: boolean
+  cancel(): void
+}
+
+const CANCEL_MARKER_TIMEOUT_MS = 1000
+
 class MCPBridgeServer {
   private readonly resultReader = `read_tool_result_${randomBytes(8).toString("hex")}`
   private readonly resultPager = new ToolResultPager(this.resultReader)
@@ -179,7 +186,7 @@ class MCPBridgeServer {
   private ipcSecret: string | undefined
   private ipcHealthy = false
   private initialized = false
-  private readonly inFlight = new Map<number | string, AbortController>()
+  private readonly inFlight = new Map<number | string, BridgeFlight>()
 
   constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
     private readonly timeoutMs = deriveToolTimeLimits().bridgeMs, private readonly refreshOnCall = false, private laneGeneration?: string) {
@@ -239,7 +246,7 @@ class MCPBridgeServer {
       case "notifications/cancelled": {
         const requestId = (msg.params as { requestId?: unknown } | undefined)?.requestId
         if (typeof requestId === "string" || typeof requestId === "number") {
-          this.inFlight.get(requestId)?.abort()
+          this.inFlight.get(requestId)?.cancel()
         }
         break
       }
@@ -422,11 +429,22 @@ class MCPBridgeServer {
     }
 
     const controller = new AbortController()
-    this.inFlight.set(requestId, controller)
+    const callId = `${BRIDGE_ID}-${++globalCallCounter}`
+    const port = this.ipcPort, secret = this.ipcSecret
+    const flight: BridgeFlight = { cancelled: false, cancel: () => {
+      if (flight.cancelled) return
+      flight.cancelled = true
+      if (!this.refreshOnCall) { controller.abort(); return }
+      // Capture IPC identity with the call; acknowledge cancellation before closing its pending request.
+      // A failed marker has no unsafe fallback: unmarked disconnects fail the owning session closed.
+      void httpPost(`http://127.0.0.1:${port}/tool/cancel`, { callId, reason: "mcp-cancelled" }, CANCEL_MARKER_TIMEOUT_MS, secret)
+        .catch(() => { log("warn", "IPC cancellation marker failed") }).finally(() => controller.abort())
+    } }
+    this.inFlight.set(requestId, flight)
     try {
       if (!this.ipcHealthy) {
         const healthy = await this.checkHealth()
-        if (controller.signal.aborted) return null
+        if (flight.cancelled || controller.signal.aborted) return null
         if (!healthy) {
           return {
             jsonrpc: "2.0",
@@ -448,15 +466,15 @@ class MCPBridgeServer {
 
       // Blocks until the harness executes the tool
       const response = await httpPost(
-        `http://127.0.0.1:${this.ipcPort}/tool/pending`,
-        { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args, laneId: this.toolsPath,
+        `http://127.0.0.1:${port}/tool/pending`,
+        { callId, toolName, args, laneId: this.toolsPath,
           ...(laneGeneration !== undefined ? { laneGeneration } : {}),
         },
         this.timeoutMs,
-        this.ipcSecret,
+        secret,
         controller.signal,
       )
-      if (controller.signal.aborted) return null
+      if (flight.cancelled || controller.signal.aborted) return null
 
       if (response.status === "success") {
         // If structured content is available (may include images), use it
@@ -494,7 +512,7 @@ class MCPBridgeServer {
         }
       }
     } catch (err) {
-      if (controller.signal.aborted) return null
+      if (flight.cancelled || controller.signal.aborted) return null
       this.ipcHealthy = false
       const message = err instanceof Error ? err.message : String(err)
       log("error", `IPC delegation failed for ${toolName}:`, message)
@@ -507,7 +525,7 @@ class MCPBridgeServer {
         } satisfies MCPToolResult,
       }
     } finally {
-      if (this.inFlight.get(requestId) === controller) this.inFlight.delete(requestId)
+      if (this.inFlight.get(requestId) === flight) this.inFlight.delete(requestId)
     }
   }
 }

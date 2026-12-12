@@ -502,6 +502,20 @@ export class ACPClient {
     // IPC server must start BEFORE setupAgentConfig so we have the port
     this.ipcServer = createIPCServer({ callMs: this.limits.callMs })
     this.ipcPort = await this.ipcServer.start()
+    if (this.engine.scopedTools) this.ipcServer.onLaneDisconnect?.((path, generation) => {
+      for (const [sessionId, owned] of this.sessionBridgePaths) {
+        if (owned !== path) continue
+        if (generation !== undefined) {
+          // Read the current file before failing a reusable path; stale generations cannot poison a newer turn.
+          // Missing proof fails closed; v2 does not install this observer.
+          try {
+            const current = JSON.parse(readFileSync(path, "utf8")).laneGeneration
+            if (typeof current === "string" && current !== generation) continue
+          } catch {}
+        }
+        this.failBridge(sessionId)
+      }
+    })
 
     if (this.options.agent) {
       this.setupAgentConfig(toolsFilePath)
