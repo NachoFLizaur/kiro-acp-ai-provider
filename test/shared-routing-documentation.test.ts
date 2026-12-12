@@ -14,7 +14,8 @@ test("anonymous continuation documentation starts with unique call identity", ()
 
 test("shared release guidance includes extraction, Windows identity and shutdown admission", () => {
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8")
-  expect(readme).toContain("Both engines now use content-hash names for extracted bridges and check their directories; POSIX checks include ownership and ancestor permissions.")
+  expect(readme).toContain("Both engines use content-hash names for extracted bridges and verify the file hash before reuse.")
+  expect(readme).toContain("The resolved extraction directory and bridge file must belong to the current user and not be other-writable; group-write is allowed for the user's primary group. Ancestors are not checked, and data-directory symlinks are followed. Windows skips POSIX ownership and mode checks.")
   expect(readme).toContain("Windows log hints require matching nonzero file identities on both engines.")
   expect(readme).toContain("Both engines reject late session replies after shutdown rather than registering them.")
 })

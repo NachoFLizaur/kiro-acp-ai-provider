@@ -1,10 +1,10 @@
 import { expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs"
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-async function embeddedClient(root: string) {
+async function embeddedClient(root: string, engine: "v2" | "v3" = "v3") {
   const outdir = join(root, "bundle")
   const result = await Bun.build({ entrypoints: [join(import.meta.dir, "../src/acp-client.ts")], outdir, target: "bun", plugins: [{
     name: "embedded-bridge",
@@ -12,112 +12,102 @@ async function embeddedClient(root: string) {
   }] })
   expect(result.success).toBe(true)
   const { ACPClient } = await import(join(outdir, "acp-client.js"))
-  return new ACPClient({ cwd: root, engine: "v3", agent: "code" })
+  return new ACPClient({ cwd: root, engine, agent: "code" })
 }
 
-for (const kind of ["data-link", "bridge-link", "writable", "cached-writable", "owner"]) test.skipIf(process.platform === "win32")(`embedded extraction refuses an untrusted directory: ${kind}`, async () => {
-  const root = mkdtempSync(join(tmpdir(), "bridge-trust-"))
-  const previous = process.env.XDG_DATA_HOME
-  const data = join(root, "data"), bridge = join(data, "kiro-acp-ai-provider"), target = join(root, "target")
+async function extraction(body: (root: string, data: string, bridge: string) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), "bridge-trust-")), previous = process.env.XDG_DATA_HOME
+  const data = join(root, "data"), bridge = join(data, "kiro-acp-ai-provider")
   process.env.XDG_DATA_HOME = data
-  let restore = () => {}
-  try {
-    mkdirSync(target, { mode: 0o700 })
-    if (kind === "data-link") symlinkSync(target, data)
-    else {
-      mkdirSync(data, { mode: 0o700 })
-      if (kind === "bridge-link") symlinkSync(target, bridge)
-      else if (kind === "writable") { mkdirSync(bridge, { mode: 0o700 }); chmodSync(bridge, 0o777) }
-    }
-    const client = await embeddedClient(root)
-    const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
-    if (kind === "owner") {
-      const uid = spyOn(process, "getuid").mockReturnValue(process.getuid!() + 1)
-      restore = () => uid.mockRestore()
-    }
-    if (kind === "cached-writable") { resolve(); chmodSync(bridge, 0o777) }
-    expect(resolve).toThrow("Unsafe MCP bridge extraction directory")
-  } finally {
-    restore()
+  try { await body(root, data, bridge) } finally {
     if (previous === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = previous
     rmSync(root, { recursive: true, force: true })
   }
-})
+}
 
-test("Windows extraction skips POSIX mode checks without changing directory checks", async () => {
-  const root = mkdtempSync(join(tmpdir(), "bridge-windows-mode-"))
-  const previous = process.env.XDG_DATA_HOME, platform = Object.getOwnPropertyDescriptor(process, "platform")!
-  const data = join(root, "data"), bridge = join(data, "kiro-acp-ai-provider")
+for (const engine of ["v2", "v3"] as const) for (const kind of ["private-group", "group-ancestor", "writable-data", "data-link", "bridge-link", "foreign-ancestor"]) {
+  test.skipIf(process.platform === "win32")(`${engine} extraction accepts a safe resolved directory: ${kind}`, () => extraction(async (root, data, bridge) => {
+    const target = join(root, "target")
+    let restore = () => {}
+    if (kind === "data-link") { mkdirSync(target); symlinkSync(target, data) }
+    else mkdirSync(data)
+    if (kind === "bridge-link") { mkdirSync(target); symlinkSync(target, bridge) }
+    else mkdirSync(bridge)
+    if (kind === "private-group") {
+      const mask = process.umask(0o002)
+      try { fs.rmdirSync(bridge); mkdirSync(bridge) } finally { process.umask(mask) }
+      expect(fs.statSync(bridge).mode & 0o777).toBe(0o775)
+    }
+    if (kind === "group-ancestor") chmodSync(root, 0o775)
+    if (kind === "writable-data") chmodSync(data, 0o777)
+    if (kind === "foreign-ancestor") {
+      const inspect = fs.lstatSync, follow = fs.statSync
+      const foreign = (info: any) => Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid: process.getuid!() + 1 })
+      const lstat = spyOn(fs, "lstatSync").mockImplementation((path, ...args) => String(path) === root ? foreign(inspect(path, ...args)) : inspect(path, ...args))
+      const stat = spyOn(fs, "statSync").mockImplementation((path, ...args) => String(path) === root ? foreign(follow(path, ...args)) : follow(path, ...args))
+      restore = () => { lstat.mockRestore(); stat.mockRestore() }
+    }
+    try {
+      const client = await embeddedClient(root, engine)
+      const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
+      const path = resolve()
+      expect(path).toBe(fs.realpathSync(path))
+      expect(readFileSync(path, "utf8")).toBe("bridge-source")
+      expect(resolve()).toBe(path)
+    } finally { restore() }
+  }))
+}
+
+for (const kind of ["directory-mode", "directory-owner", "directory-group", "cached-directory", "file-mode", "file-owner", "file-group"]) {
+  test.skipIf(process.platform === "win32")(`extraction refuses unsafe entries with a path and reason: ${kind}`, () => extraction(async (root, _data, bridge) => {
+    mkdirSync(bridge, { recursive: true, mode: 0o700 })
+    const client = await embeddedClient(root)
+    const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
+    const path = kind.startsWith("file") ? resolve() : bridge
+    if (kind === "cached-directory") resolve()
+    if (kind.endsWith("mode") || kind === "cached-directory") chmodSync(path, 0o777)
+    const inspect = fs.lstatSync
+    const lstat = spyOn(fs, "lstatSync").mockImplementation((entry, ...args) => {
+      const info = inspect(entry, ...args)
+      if (String(entry) !== path || (!kind.endsWith("owner") && !kind.endsWith("group"))) return info
+      return Object.assign(Object.create(Object.getPrototypeOf(info)), info, kind.endsWith("owner")
+        ? { uid: process.getuid!() + 1 } : { gid: process.getgid!() + 1, mode: info.mode | 0o020 })
+    })
+    try {
+      expect(resolve).toThrow(path)
+      expect(resolve).toThrow(kind.endsWith("owner") ? "owner" : kind.endsWith("group") ? "group" : "other-writable")
+    } finally { lstat.mockRestore() }
+  }))
+}
+
+for (const cached of [false, true]) test(`extracted bridge content is verified before every use: ${cached}`, () => extraction(async (root) => {
+  const client = await embeddedClient(root)
+  const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
+  const path = resolve()
+  writeFileSync(path, "tampered")
+  if (!cached) Reflect.set(client, "resolvedBridgePath", undefined)
+  expect(resolve).toThrow(path)
+  expect(resolve).toThrow("content hash mismatch")
+}))
+
+test.skipIf(process.platform === "win32")("a bridge file writable by the primary group is accepted", () => extraction(async (root) => {
+  const client = await embeddedClient(root)
+  const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
+  const path = resolve()
+  chmodSync(path, 0o660)
+  expect(fs.statSync(path).gid).toBe(process.getgid!())
+  expect(resolve()).toBe(path)
+}))
+
+test("Windows extraction skips POSIX mode checks", () => extraction(async (root, _data, bridge) => {
   mkdirSync(bridge, { recursive: true, mode: 0o700 }); chmodSync(bridge, 0o777)
-  process.env.XDG_DATA_HOME = data
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!
   Object.defineProperty(process, "platform", { value: "win32" })
   try {
     const client = await embeddedClient(root)
-    expect(Reflect.get(client, "resolveBridgePath").call(client)).toContain("mcp-bridge-")
-  } finally {
-    Object.defineProperty(process, "platform", platform)
-    if (previous === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = previous
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-for (const sticky of [false, true]) test.skipIf(process.platform === "win32")(`extraction ancestor writability requires the sticky bit: ${sticky}`, async () => {
-  const root = mkdtempSync(join(tmpdir(), "bridge-ancestor-"))
-  const previous = process.env.XDG_DATA_HOME
-  const ancestor = join(root, "ancestor")
-  mkdirSync(ancestor, { mode: 0o700 })
-  chmodSync(ancestor, sticky ? 0o1777 : 0o777)
-  process.env.XDG_DATA_HOME = join(ancestor, "data")
-  try {
-    const client = await embeddedClient(root)
     const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
-    if (sticky) expect(resolve).not.toThrow()
-    else expect(resolve).toThrow("Unsafe MCP bridge extraction directory")
-  } finally {
-    if (previous === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = previous
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-for (const owner of ["foreign", "root", "current"]) test.skipIf(process.platform === "win32")(`extraction validates symlink ownership and returns a canonical path: ${owner}`, async () => {
-  const root = mkdtempSync(join(tmpdir(), "bridge-link-owner-"))
-  const previous = process.env.XDG_DATA_HOME
-  const sticky = join(root, "sticky"), target = join(root, "target"), alias = join(sticky, "alias")
-  mkdirSync(sticky, { mode: 0o700 }); chmodSync(sticky, 0o1777)
-  mkdirSync(join(target, "data"), { recursive: true, mode: 0o700 })
-  symlinkSync(target, alias)
-  process.env.XDG_DATA_HOME = join(alias, "data")
-  const inspect = fs.lstatSync, follow = fs.statSync
-  const uid = process.getuid!()
-  const owned = (info: any, value: number) => Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid: value })
-  const lstat = spyOn(fs, "lstatSync").mockImplementation((path, ...args) => {
-    const info = inspect(path, ...args)
-    if (String(path) === sticky) return owned(info, 0)
-    if (String(path) === alias) return owned(info, owner === "root" ? 0 : owner === "foreign" ? uid + 1 : uid)
-    return info
-  })
-  const stat = spyOn(fs, "statSync").mockImplementation((path, ...args) => {
-    const info = follow(path, ...args)
-    return String(path) === sticky ? owned(info, 0) : info
-  })
-  try {
-    const client = await embeddedClient(root)
-    const resolve = () => Reflect.get(client, "resolveBridgePath").call(client)
-    if (owner === "foreign") expect(resolve).toThrow("Unsafe MCP bridge extraction directory")
-    else {
-      const path = resolve()
-      expect(path).toBe(fs.realpathSync(path))
-      expect(path.startsWith(fs.realpathSync(target) + "/")).toBe(true)
-      const other = join(root, "other")
-      mkdirSync(other, { mode: 0o700 })
-      fs.unlinkSync(alias)
-      symlinkSync(other, alias)
-      expect(resolve()).toBe(path)
-      expect(fs.readFileSync(path, "utf8")).toBe("bridge-source")
-    }
-  } finally {
-    lstat.mockRestore(); stat.mockRestore()
-    if (previous === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = previous
-    rmSync(root, { recursive: true, force: true })
-  }
-})
+    const path = resolve()
+    chmodSync(path, 0o777)
+    expect(resolve()).toBe(path)
+  } finally { Object.defineProperty(process, "platform", platform) }
+}))

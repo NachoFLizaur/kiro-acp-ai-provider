@@ -283,7 +283,7 @@ Tools work through the standard AI SDK contract. The provider includes an MCP br
 
 Both engines send `tools/list_changed` only when tool definitions change. Rewriting a tools file with unchanged definitions does not send another notification.
 
-Both engines now use content-hash names for extracted bridges and check their directories; POSIX checks include ownership and ancestor permissions.
+Both engines use content-hash names for extracted bridges and verify the file hash before reuse. The resolved extraction directory and bridge file must belong to the current user and not be other-writable; group-write is allowed for the user's primary group. Ancestors are not checked, and data-directory symlinks are followed. Windows skips POSIX ownership and mode checks.
 
 Windows log hints require matching nonzero file identities on both engines.
 
