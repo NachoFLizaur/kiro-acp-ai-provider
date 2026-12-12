@@ -95,6 +95,8 @@ Calls to the session's own recorded bridge are approved with an offered `allow_o
 
 When the provider receives an `x-parent-session-id` header (indicating a subagent/child session), it spawns a **separate kiro-cli process** for that session. This prevents tool definitions from leaking between parent and child sessions. Isolated processes are stopped 3 minutes after their last response stream finishes or is cancelled, or after the tool time limit plus one minute while a turn waits for tool results. A stream left unread for 3 minutes starts the cleanup countdown, but an active reader waiting for model output does not.
 
+Each distinct child host session id in `x-opencode-session-id` gets its own process, even when children share a parent affinity.
+
 ### Cancelling a turn
 
 Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open or held turn for that id.
@@ -102,6 +104,8 @@ Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-op
 This cancels held tool calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. With the same session affinity, the next request starts a new prompt on the same Kiro session.
 
 ### Session Reset (Revert / Fork)
+
+The exported `interceptSessionAffinity` helper resets affinity when the first normalized non-system message differs from its stored fingerprint.
 
 The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. Since ACP doesn't support native fork/truncate, both created and reset sessions replay earlier assistant/tool conversation history as `<context>` in message order, including earlier user messages (images and files as placeholders). The trailing user-message group after the last assistant/tool turn stays the query, with current-query images sent natively and multiple query messages separated by `---`. When joining mid-turn with no trailing user group, the last user message stays in its original place before the replies it produced, and the fresh session is asked to continue rather than start the task over. User-only prompts send all user messages without replay, with images sent natively. Successfully loaded sessions remain incremental unless explicitly reset. This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
 
@@ -284,7 +288,7 @@ Host function tools without an `agent` raise a `KiroACPError` with `data.reason 
 
 When kiro-cli returns a JSON-RPC `-32603` internal error and `kiro-cli whoami` reports you are logged out, the provider raises an actionable error asking you to re-authenticate with `kiro-cli login` (run `kiro-cli doctor` to help diagnose). Recent kiro-cli stderr is appended to the message to aid diagnosis.
 
-Two errors mean "kiro-cli is not logged in" and carry a stable marker (since 3.3.0) so you can match on it instead of on the message text: the `KiroACPError` raised when `initialize` or `session/new` times out while `whoami` reports logged out (`Not logged in. Run 'kiro-cli login' to authenticate.`), and the `-32603` error described above once `whoami` corroborates the logout. Both have `data.reason === KIRO_NOT_LOGGED_IN_REASON` (`"not-logged-in"`). The marker is attached only when `kiro-cli whoami` answered logged out. If the probe is inconclusive, kiro-cli is missing, or `whoami` reports logged in, the generic error is kept without a marker.
+Logged-out errors carry a stable marker (since 3.3.0) so you can match on it instead of on the message text: `data.reason === KIRO_NOT_LOGGED_IN_REASON` (`"not-logged-in"`). It is attached when an `initialize`, `session/new` or `session/prompt` reply has code `-32000` and a recognized not-logged-in phrase, when `initialize` or `session/new` times out while `whoami` reports logged out, or when `whoami` corroborates the `-32603` error described above. Already-marked stream errors retain their code and data and show `Not logged in. Run 'kiro-cli login' to authenticate.` The timeout and `-32603` probes keep the generic error without a marker if the result is inconclusive, kiro-cli is missing, or `whoami` reports logged in.
 
 Handle streaming errors with `onError` and consume the stream; `streamText` returns a result object, not a promise for the completed response:
 

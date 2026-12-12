@@ -302,7 +302,9 @@ function assembleStatus(
   }
 }
 
-/** Probe whoami synchronously; env overrides use a bounded per-env 5s memo shared with async probes. Never throws. */
+/** Auth authority is `kiro-cli whoami --format json` alone, never an OS credential store or SSO token contents; kiro-cli auto-re-authenticates, so stale expiry is not an auth verdict and `tokenPath` is only an optional refresh source.
+ * Synchronous and never throws; shares a 5s memo with async probes, with separate bounded memos for nonempty overrides.
+ * @since 3.4.0 `options.env` */
 export function verifyAuth(options?: Pick<VerifyAuthOptions, "env">): AuthStatus {
   if (options?.env && Object.keys(options.env).length) {
     const env = { ...options.env }
@@ -326,7 +328,9 @@ export function verifyAuth(options?: Pick<VerifyAuthOptions, "env">): AuthStatus
 // of stacking kiro-cli spawns.
 let inflightProbe: Promise<AuthStatus> | null = null
 
-/** Async whoami probe; fresh bypasses the 5s memo, not an in-flight probe. Env overrides have separate bounded memos. @since 3.3.0 */
+/** Nonblocking verifyAuth; never rejects, coalesces probes and re-memos even after cache reset. @since 3.1.0
+ * @since 3.3.0 `options.fresh` bypasses a warm memo, not an in-flight probe; the result is shared with sync probes.
+ * @since 3.4.0 `options.env` uses separate bounded memos. */
 export async function verifyAuthAsync(options?: VerifyAuthOptions): Promise<AuthStatus> {
   if (options?.env && Object.keys(options.env).length) {
     const env = { ...options.env }
