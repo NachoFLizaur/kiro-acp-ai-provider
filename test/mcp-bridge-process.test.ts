@@ -26,10 +26,15 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-async function bridge(args: string[], pending: (res: ServerResponse) => void) {
+async function bridge(args: string[], pending: (res: ServerResponse) => void, health?: (res: ServerResponse) => void) {
+  let healthChecks = 0
   server = createServer((req, res) => {
     req.resume()
-    if (req.url === "/health") res.end(JSON.stringify({ status: "ok" }))
+    if (req.url === "/health") {
+      healthChecks++
+      if (health) health(res)
+      else res.end(JSON.stringify({ status: "ok" }))
+    }
     else pending(res)
   })
   await new Promise<void>(resolve => server!.listen(0, "127.0.0.1", resolve))
@@ -43,11 +48,20 @@ async function bridge(args: string[], pending: (res: ServerResponse) => void) {
   child.stderr.resume()
   const lines = createInterface({ input: child.stdout })
   const responses = new Map<number | string, (value: any) => void>()
+  const received: any[] = []
   lines.on("line", line => {
     const message = JSON.parse(line)
+    received.push(message)
     responses.get(message.id)?.(message)
   })
   return {
+    received,
+    healthChecks: () => healthChecks,
+    ping(id: number | string) {
+      const result = new Promise<any>(resolve => responses.set(id, resolve))
+      child!.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "ping" }) + "\n")
+      return result
+    },
     cancel(id: number | string) {
       child!.stdin.write(JSON.stringify({
         jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id },
@@ -68,20 +82,51 @@ for (const id of [7, "7"]) {
     let closedCount = 0
     const pending = new Promise<void>(resolve => { received = resolve })
     const gone = new Promise<void>(resolve => { closed = resolve })
+    let calls = 0
     const client = await bridge([], res => {
+      if (++calls > 1) {
+        res.end(JSON.stringify({ status: "success", result: "done" }))
+        return
+      }
       res.once("close", () => { closedCount++; closed() })
       received()
     })
-    const result = client.call(id)
+    void client.call(id)
     await pending
     client.cancel(typeof id === "number" ? String(id) : Number(id))
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(closedCount).toBe(0)
     client.cancel(id)
     await gone
-    expect((await result).result.isError).toBe(true)
+    expect((await client.call("next")).result).toEqual({ content: [{ type: "text", text: "done" }] })
+    expect(client.received.some(message => message.id === id)).toBe(false)
+    expect(client.healthChecks()).toBe(1)
   })
 }
+
+test("does not start a tool request cancelled during its health check", async () => {
+  let checking!: () => void
+  let healthResponse!: ServerResponse
+  const started = new Promise<void>(resolve => { checking = resolve })
+  let toolCalls = 0
+  const client = await bridge([], res => {
+    toolCalls++
+    res.end(JSON.stringify({ status: "success", result: "done" }))
+  }, res => {
+    if (!healthResponse) {
+      healthResponse = res
+      checking()
+    } else res.end(JSON.stringify({ status: "ok" }))
+  })
+  void client.call("cancelled")
+  await started
+  client.cancel("cancelled")
+  await client.ping("cancel-received")
+  healthResponse.end(JSON.stringify({ status: "ok" }))
+  await client.call("next")
+  expect(toolCalls).toBe(1)
+  expect(client.received.some(message => message.id === "cancelled")).toBe(false)
+})
 
 test("uses the bridge timeout supplied on the command line", async () => {
   const client = await bridge(["--timeout-ms", "20"], () => {})

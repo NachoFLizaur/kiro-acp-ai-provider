@@ -295,7 +295,7 @@ class MCPBridgeServer {
     }
   }
 
-  private async handleToolsCall(request: JsonRpcRequest): Promise<JsonRpcResponse> {
+  private async handleToolsCall(request: JsonRpcRequest): Promise<JsonRpcResponse | null> {
     const params = request.params as { name: string; arguments?: Record<string, unknown> } | undefined
     if (!params?.name) {
       return {
@@ -376,7 +376,7 @@ class MCPBridgeServer {
     requestId: number | string,
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<JsonRpcResponse> {
+  ): Promise<JsonRpcResponse | null> {
     if (!this.ipcPort) {
       return {
         jsonrpc: "2.0",
@@ -398,6 +398,7 @@ class MCPBridgeServer {
     try {
       if (!this.ipcHealthy) {
         const healthy = await this.checkHealth()
+        if (controller.signal.aborted) return null
         if (!healthy) {
           return {
             jsonrpc: "2.0",
@@ -425,6 +426,7 @@ class MCPBridgeServer {
         this.ipcSecret,
         controller.signal,
       )
+      if (controller.signal.aborted) return null
 
       if (response.status === "success") {
         // If structured content is available (may include images), use it
@@ -462,6 +464,7 @@ class MCPBridgeServer {
         }
       }
     } catch (err) {
+      if (controller.signal.aborted) return null
       this.ipcHealthy = false
       const message = err instanceof Error ? err.message : String(err)
       log("error", `IPC delegation failed for ${toolName}:`, message)
