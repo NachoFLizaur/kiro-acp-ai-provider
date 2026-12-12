@@ -27,6 +27,7 @@ import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
+import { subClientsChanged } from "./subclient-lifecycle"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -852,6 +853,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * and child sessions that would otherwise share the same kiro-cli process.
    */
   private subClients = new Map<string, SubClientEntry>()
+  private readonly stoppingSubClients = new Set<Promise<void>>()
 
   /**
    * Cached ephemeral child model (lazy-initialized on first toolless call).
@@ -1566,6 +1568,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       })
       entry = { client, model, timer: null, openStreams: 0 }
       this.subClients.set(affinityId, entry)
+      subClientsChanged(this, true)
     }
 
     // Clear any pending cleanup timer — this subagent is still active
@@ -1624,7 +1627,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.rememberRetiredCalls(entry.client)
       for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
-      void entry.client.stop()
+      const stopping = entry.client.stop().catch(() => {}).finally(() => {
+        this.stoppingSubClients.delete(stopping)
+        subClientsChanged(this, this.subClients.size > 0 || this.stoppingSubClients.size > 0)
+      })
+      this.stoppingSubClients.add(stopping)
     }
     entry.timer = setTimeout(cleanup, KiroACPLanguageModel.SUB_CLIENT_IDLE_MS)
   }
@@ -1636,13 +1643,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   async shutdownSubClients(): Promise<void> {
     const entries = [...this.subClients.values()]
     this.subClients.clear()
-    for (const entry of entries) {
+    await Promise.allSettled(entries.map(async entry => {
       if (entry.timer) clearTimeout(entry.timer)
       this.rememberRetiredCalls(entry.client)
       for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
       await entry.client.stop()
-    }
+    }))
+    await Promise.allSettled(this.stoppingSubClients)
+    subClientsChanged(this, this.subClients.size > 0)
   }
 
   // -------------------------------------------------------------------------
