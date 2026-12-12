@@ -3,13 +3,14 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { v3ConfigOptions, v3Harness } from "./v3-fixtures"
+import { virtualTest } from "./v3-virtual-time"
 
 const profile = (h: ReturnType<typeof v3Harness>) => join(h.cwd, ".kiro", "agents", `${h.client.getAgentName()}.json`)
 const upgrade = (h: ReturnType<typeof v3Harness>, suffix: string) => {
   const path = profile(h), config = JSON.parse(readFileSync(path, "utf8"))
   renameSync(path, `${path}.${suffix}`)
-  writeFileSync(path, JSON.stringify({ ...config, permissions: { rules: [{ tool: "fs_read", path: "./**", action: "allow" }] },
-    kiroUpgrade: { revision: 4, fingerprint: "managed", sourceHashes: {} } }, null, 4))
+  writeFileSync(path, JSON.stringify({ ...config, permissions: { rules: [{ capability: "fs_read", match: ["./**"], effect: "allow" }] },
+    kiroUpgrade: { revision: 4, fingerprint: "sha256:managed", source: "sha256:source" } }, null, 4))
 }
 
 test("Kiro's managed profile rewrite during creation preserves confirmed admission", async () => {
@@ -26,7 +27,7 @@ test("Kiro's managed profile rewrite during creation preserves confirmed admissi
     expect(h.client.sessionUsable(sessionId, "tool")).toBe(true)
     await h.client.prompt({ sessionId, prompt: [], onUpdate() {} })
     expect(JSON.parse(readFileSync(profile(h), "utf8")).kiroUpgrade.revision).toBe(4)
-    expect(JSON.parse(readFileSync(profile(h), "utf8")).permissions.rules).toEqual([{ tool: "fs_read", path: "./**", action: "allow" }])
+    expect(JSON.parse(readFileSync(profile(h), "utf8")).permissions.rules).toEqual([{ capability: "fs_read", match: ["./**"], effect: "allow" }])
   } finally { await h.dispose() }
 })
 
@@ -64,11 +65,33 @@ test("sibling profile upgrades and policy notifications do not cancel a running 
     const { sessionId } = await h.client.createSession()
     const running = h.client.prompt({ sessionId, prompt: [], onUpdate() {} }).catch(error => error)
     upgrade(h, "bak.1")
+    const upgraded = readFileSync(profile(h))
+    renameSync(profile(h), `${profile(h)}.bak.2`)
     h.processes[0]!.notify("_kiro/policy/changed", { sessionId, status: "success" })
     expect(h.client.sessionUsable(sessionId, "tool")).toBe(true)
+    writeFileSync(profile(h), upgraded)
     h.processes[0]!.reply(promptId, { stopReason: "end_turn" })
     expect(await running).toEqual({ stopReason: "end_turn" })
     expect(h.processes[0]!.messages.filter(m => m.method === "session/cancel")).toHaveLength(0)
+  } finally { await h.dispose() }
+})
+
+virtualTest("an available mode releases the reload wait without reconfirming old sessions", async () => {
+  const h = v3Harness()
+  try {
+    await h.client.start()
+    const old = await h.client.createSession()
+    const config = JSON.parse(readFileSync(profile(h), "utf8"))
+    writeFileSync(profile(h), JSON.stringify({ ...config, tools: ["*"] }))
+    const start = Date.now()
+    const creating = h.client.createSession()
+    queueMicrotask(() => h.processes[0]!.notify("session/update", { sessionId: old.sessionId, update: {
+      sessionUpdate: "config_option_update", configOptions: [{ id: "mode", currentValue: h.client.getAgentName(), options: [{ value: h.client.getAgentName() }] }, ...v3ConfigOptions()],
+    } }))
+    const fresh = await creating
+    expect(Date.now() - start).toBeLessThan(100)
+    expect(h.client.sessionUsable(old.sessionId, "tool")).toBe(false)
+    expect(h.client.sessionUsable(fresh.sessionId, "tool")).toBe(true)
   } finally { await h.dispose() }
 })
 
