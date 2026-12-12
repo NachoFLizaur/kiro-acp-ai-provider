@@ -118,6 +118,7 @@ const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
 const MAX_RETIRED_CALL_IDS = 1_000
 const supersededConfiguredSessions = new WeakMap<ACPClient, Set<string>>()
+const promptSetupLocks = new WeakMap<ACPClient, Promise<void>>()
 
 interface TurnCarry {
   events: CarriedEvent[]
@@ -989,6 +990,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const generation = engineFor(this.client).scopedTools ? randomBytes(16).toString("hex") : undefined
     const previousSessionId = engineFor(this.client).scopedTools && !reset && affinityId
       ? configuredId ?? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
+    if (previousSessionId) this.client.assertSessionIdle(previousSessionId)
     const previousToolsPath = previousSessionId ? this.client.getSessionToolsFilePath(previousSessionId) : undefined
     const checkCancellation = (): void => {
       if (!signal?.aborted) return
@@ -2187,7 +2189,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             ipc?.cancelToolCall(callId)
           }
           if (laneId) laneRouter?.cancel(laneId, laneGeneration)
-          else laneRouter?.unregister(sessionId)
+          else laneRouter?.unregister(sessionId, onToolCall)
           if (ownsPending) {
             pending.pendingToolCalls.clear()
             pending.carry.events.length = 0
@@ -2394,7 +2396,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id))) {
                 turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
                 retained = true
-                laneRouter?.unregister(sessionId)
+                laneRouter?.unregister(sessionId, onToolCall)
                 const settled = [...this.pendingTurns.values()].filter(value => value.settled)
                 for (const oldest of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_TURNS))) {
                   this.config.turns?.release(oldest.promptAbort)
@@ -2475,7 +2477,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             removeAbortListener()
 
             this.pendingTurns.delete(sessionId)
-            laneRouter?.unregister(sessionId)
+            laneRouter?.unregister(sessionId, onToolCall)
             this.cleanupAfterStream(sessionId, affinityId)
             streamClosed = true
             try {
@@ -2524,7 +2526,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           removeAbortListener()
 
           this.pendingTurns.delete(sessionId)
-          laneRouter?.unregister(sessionId)
+          laneRouter?.unregister(sessionId, onToolCall)
           this.cleanupAfterStream(sessionId, affinityId)
           streamClosed = true
           await writeChain
@@ -2540,7 +2542,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
           if (!streamClosed || this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) {
             this.pendingTurns.delete(sessionId)
-            laneRouter?.unregister(sessionId)
+            laneRouter?.unregister(sessionId, onToolCall)
             this.cleanupAfterStream(sessionId, affinityId)
           }
 
@@ -2656,6 +2658,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * derived promise cannot change the original stream's completion/error chain.
    */
   private async startFreshPrompt(
+    options: LanguageModelV3CallOptions,
+    reset = false,
+    recoveryAbort?: AbortController,
+    superseded?: string,
+  ): Promise<LanguageModelV3StreamResult> {
+    if (!engineFor(this.client).scopedTools) return this.startFreshPromptUnlocked(options, reset, recoveryAbort, superseded)
+    const previous = promptSetupLocks.get(this.client)
+    let release!: () => void
+    const lock = new Promise<void>(resolve => { release = resolve })
+    promptSetupLocks.set(this.client, lock)
+    try {
+      await previous
+      return await this.startFreshPromptUnlocked(options, reset, recoveryAbort, superseded)
+    } finally {
+      release()
+      if (promptSetupLocks.get(this.client) === lock) promptSetupLocks.delete(this.client)
+    }
+  }
+
+  private async startFreshPromptUnlocked(
     options: LanguageModelV3CallOptions,
     reset = false,
     recoveryAbort?: AbortController,

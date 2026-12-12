@@ -795,9 +795,7 @@ export class ACPClient {
   // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
     this.assertSessionMode(sessionId)
-    if (this.engine.id === "v3" && this.promptTokens.has(sessionId)) {
-      throw new KiroACPError("Prompt already in progress", -32603)
-    }
+    this.assertSessionIdle(sessionId)
     const previousPath = this.engine.id === "v3" ? this.sessionBridgePaths.get(sessionId) : undefined
     const effectivePath = previousPath ?? toolsFilePath
     if (previousPath && toolsFilePath && toolsFilePath !== previousPath) {
@@ -880,6 +878,13 @@ export class ACPClient {
       this.modeErrors.set(target, previous)
       return false
     } finally { this.modeRestorations.delete(target) }
+  }
+
+  /** @internal */
+  assertSessionIdle(sessionId: string): void {
+    if (!this.engine.scopedTools) return
+    if (this.modeRestorations.has(sessionId)) throw new KiroModeError()
+    if (this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
   }
 
   /** @internal */
@@ -1159,9 +1164,7 @@ export class ACPClient {
     const { sessionId, prompt, onUpdate, signal } = options
     if (this.engine.scopedTools && !this.sessions.has(sessionId)) throw new KiroModeError()
     this.assertSessionMode(sessionId)
-    if (this.engine.id === "v3" && this.promptTokens.has(sessionId)) {
-      throw new KiroACPError("Prompt already in progress", -32603)
-    }
+    this.assertSessionIdle(sessionId)
     if (this.engine.id === "v3") {
       const previous = this.metadata.get(sessionId)
       this.metadata.set(sessionId, { sessionId, contextUsagePercentage: previous?.contextUsagePercentage, ...(previous?.contextWindow ? { contextWindow: previous.contextWindow } : {}) })

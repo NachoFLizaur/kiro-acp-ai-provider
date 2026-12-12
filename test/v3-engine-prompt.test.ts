@@ -22,7 +22,7 @@ test("v3 rejects a busy session before replacing callbacks or sending another pr
   const first = h.client.prompt({ sessionId: session.sessionId, prompt: [], onUpdate: firstUpdates })
   const error = await h.client.prompt({ sessionId: session.sessionId, prompt: [], onUpdate: otherUpdates }).catch((error) => error)
   expect(error).toBeInstanceOf(KiroACPError)
-  expect(error).toMatchObject({ code: -32603, message: "Prompt already in progress" })
+  expect(error).toMatchObject({ code: -1, message: "Prompt already in progress" })
   const proc = h.processes[0]!
   proc.notify("session/update", { sessionId: session.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "first answer" } } })
   expect(firstUpdates).toHaveBeenCalledTimes(1)

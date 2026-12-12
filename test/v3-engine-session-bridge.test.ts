@@ -117,7 +117,7 @@ test("v3 cannot replace a busy session's tool definitions through load", async (
   writeFileSync(second, JSON.stringify({ tools: [{ name: "after" }] }))
   const session = await h.client.createSessionWithToolsPath(first)
   const pending = h.client.prompt({ sessionId: session.sessionId, prompt: [], onUpdate() {} })
-  await expect(h.client.loadSession(session.sessionId, second)).rejects.toMatchObject({ code: -32603 })
+  await expect(h.client.loadSession(session.sessionId, second)).rejects.toMatchObject({ code: -1 })
   expect(JSON.parse(readFileSync(first, "utf8")).tools).toEqual([{ name: "before" }])
   const request = h.processes[0]!.messages.find((m) => m.method === "session/prompt")
   h.processes[0]!.reply(request.id, { stopReason: "end_turn" })
