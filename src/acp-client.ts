@@ -789,7 +789,7 @@ export class ACPClient {
     return this.sendNewSession()
   }
 
-  private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
+  private async sendNewSession(mcpServers: AcpStdioMcpServer[] = [], toolsFilePath?: string): Promise<ACPSession> {
     const creation = Symbol()
     let registering: string | undefined
     this.newSessionCreations.add(creation)
@@ -807,6 +807,10 @@ export class ACPClient {
         }
         registering = session.sessionId
         this.newSessionRegistrations.set(registering, creation)
+        /* A unique new-session response belongs to this creation even when its mode is refused.
+           Bind cleanup resources before callbacks; ownership alone does not admit prompts or permissions. */
+        this.ownedSessions.add(registering)
+        if (toolsFilePath && mcpServers.length) this.sessionBridgePaths.set(registering, toolsFilePath)
       }
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
       if (this.engine.scopedTools) {
@@ -821,10 +825,9 @@ export class ACPClient {
       }
       this.validateSessionMode(session)
       this.cacheSession(session)
-      if (this.engine.scopedTools) this.ownedSessions.add(session.sessionId)
       return session
     } catch (error) {
-      if (registering !== undefined && this.newSessionRegistrations.get(registering) === creation) this.forgetSession(registering)
+      if (registering !== undefined && this.newSessionRegistrations.get(registering) === creation) await this.closeSession(registering)
       throw error
     } finally {
       if (registering !== undefined) {
@@ -1491,8 +1494,7 @@ export class ACPClient {
       const path = previous ? this.createSessionToolsFilePath(randomBytes(4).toString("hex")) : undefined
       if (path) writeFileSync(path, readFileSync(previous!), { mode: 0o600 })
       const entries = path ? this.mcpEntriesForToolsFile(path) : this.sessionMcpEntries.get(sessionId) ?? []
-      const session = await this.sendNewSession(entries)
-      if (path) this.sessionBridgePaths.set(session.sessionId, path)
+      const session = await this.sendNewSession(entries, path)
       try { this.assertSessionAction(sessionId, generation) }
       catch (error) { await this.closeSession(session.sessionId); throw error }
       this.forSessionObservers(observer => observer.replaced(sessionId, session.sessionId))
@@ -1663,9 +1665,7 @@ export class ACPClient {
 
     try {
       await previousLock
-      const session = await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath))
-      if (this.engine.scopedTools && this.options.agent) this.sessionBridgePaths.set(session.sessionId, toolsFilePath)
-      return session
+      return await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
     } finally {
       releaseLock!()
     }

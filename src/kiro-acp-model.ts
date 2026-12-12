@@ -1141,25 +1141,31 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const session = toolsFilePath
       ? await this.client.createSessionWithToolsPath(toolsFilePath)
       : await this.client.createSession()
-    checkCancellation()
-    await this.ensureSessionMode(session)
-    checkCancellation()
+    try {
+      checkCancellation()
+      await this.ensureSessionMode(session)
+      checkCancellation()
 
-    // Without an agent there is no generated agent config or MCP bridge to wait for.
-    if (toolsFilePath && toolNames && this.client.getAgentName()) {
-      await this.client.waitForSessionTools(session.sessionId, toolsFilePath, toolNames.split(","))
+      // Without an agent there is no generated agent config or MCP bridge to wait for.
+      if (toolsFilePath && toolNames && this.client.getAgentName()) {
+        await this.client.waitForSessionTools(session.sessionId, toolsFilePath, toolNames.split(","))
+      }
+      checkCancellation()
+      if (engineFor(this.client).scopedTools) this.client.assertSessionMode(session.sessionId)
+
+      if (toolsFilePath) {
+        this.sessionToolsFiles.set(session.sessionId, { filePath: toolsFilePath, toolNames, generation })
+      }
+
+      if (affinityId && !signal) {
+        this.persistSessionBinding(session.sessionId, affinityId)
+      }
+
+      return this.rememberSession(session, true, affinityId)
+    } catch (error) {
+      if (engineFor(this.client).scopedTools) await this.client.closeSession(session.sessionId)
+      throw error
     }
-    checkCancellation()
-
-    if (toolsFilePath) {
-      this.sessionToolsFiles.set(session.sessionId, { filePath: toolsFilePath, toolNames, generation })
-    }
-
-    if (affinityId && !signal) {
-      this.persistSessionBinding(session.sessionId, affinityId)
-    }
-
-    return this.rememberSession(session, true, affinityId)
   }
 
   // Only the saved mapping's current session may refresh it; others just drop their tools file
