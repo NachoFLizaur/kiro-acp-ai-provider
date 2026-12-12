@@ -2016,7 +2016,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           debounceTimer = null
           clearStallTimer()
           removeAbortListener()
-          for (const callId of trackedTurn?.calls ?? []) this.client.getIPCServer()?.cancelToolCall(callId)
+          const ipc = this.client.getIPCServer()
+          for (const callId of trackedTurn?.calls ?? []) {
+            ipc?.retireCall(callId)
+            ipc?.cancelToolCall(callId)
+          }
           if (laneId) laneRouter?.cancel(laneId)
           else laneRouter?.unregister(sessionId)
           const pending = this.pendingTurns.get(sessionId)

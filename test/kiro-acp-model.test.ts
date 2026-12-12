@@ -7846,6 +7846,44 @@ describe("isolated subagent client idle cleanup", () => {
     expect(child.stop).toHaveBeenCalledTimes(1)
   })
 
+  test.each(["idle", "shutdown"])("ignores cancelled child results before cloning after %s cleanup", async (cleanup) => {
+    const retired = new Set<string>()
+    let pending = true
+    let finish!: (value: { stopReason: string }) => void
+    let prompts = 0
+    const ipc = createMockIPCServer({
+      hasPendingCall: mock(() => pending),
+      hasRetiredCall: mock(id => retired.has(id)),
+      retireCall: mock(id => { retired.add(id) }),
+      getRetiredCallIds: mock(() => [...retired]),
+      resolveToolResult: mock(() => { pending = false }),
+      cancelToolCall: mock(() => false),
+    })
+    const { model, child, main, turns } = fixture((_opts, router) => {
+      if (++prompts > 1) return Promise.resolve({ stopReason: "end_turn" })
+      router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { finish = resolve })
+    }, { getIPCServer: mock(() => ipc) })
+    await drainToolCalls(model)
+    const resumed = collectStream((await model.doStream(resultOptions())).stream)
+    expect(ipc.resolveToolResult).toHaveBeenCalledTimes(1)
+    expect(pending).toBe(false)
+    expect(turns.cancel({ sessionId: "child" })).toBe(true)
+    await resumed
+    finish({ stopReason: "end_turn" })
+    await flushMicrotasks()
+    if (cleanup === "idle") jest.advanceTimersByTime(IDLE_MS)
+    else await model.shutdownSubClients()
+    expect(child.stop).toHaveBeenCalledTimes(1)
+    const late = await model.doStream(resultOptions())
+    const parts = await collectStream(late.stream)
+    expect(main.clone).toHaveBeenCalledTimes(1)
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+    expect(late.request?.body).toBe("[late tool result]")
+    expect(parts.map(part => part.type)).toEqual(["stream-start", "finish"])
+    expect(Reflect.get(model, "retiredCallIds").has("tc-long")).toBe(true)
+  })
+
   test.each(["running", "settled", "resumed"])("cancellation drops carried output and calls before releasing the isolated hold (%s)", async (state) => {
     let update!: PromptOptions["onUpdate"]
     let lane!: LaneRouter

@@ -556,3 +556,36 @@ test("cancellation sends new text once as a fresh query instead of steering an i
   fake.reply(2, false, "end_turn")
   await last
 })
+
+test.each([false, true])("finishes cancelled tool results locally without repeating the user request (already returned: %s)", async (returned) => {
+  const { provider, model } = fixture()
+  const fake = await fakeClient(provider.getClient())
+  const first = collect((await model.doStream(options("host"))).stream)
+  const held = fake.hold("late-call")
+  await first
+  const request = options("host")
+  request.prompt.push(
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "late-call", toolName: "read", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "late-call", toolName: "read", output: {
+      type: "text", value: "late result",
+    } }] },
+  )
+  let resumed: Promise<LanguageModelV3StreamPart[]> | undefined
+  if (returned) {
+    resumed = collect((await model.doStream(request)).stream)
+    expect(await held).toMatchObject({ status: "success" })
+    expect(fake.ipc.hasPendingCall("late-call")).toBe(false)
+  }
+  expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
+  if (!returned) expect(await held).toMatchObject({ code: "TOOL_CANCELLED" })
+  if (resumed) await resumed
+  fake.reply(0, false)
+  const late = await model.doStream(request)
+  if (fake.prompts().length > 1) fake.reply(1, false, "end_turn")
+  const parts = await collect(late.stream)
+  expect(late.request?.body).toBe("[late tool result]")
+  expect(parts.map(part => part.type)).toEqual(["stream-start", "finish"])
+  expect(fake.prompts()).toHaveLength(1)
+  expect(fake.ipc.hasRetiredCall("late-call")).toBe(true)
+  expect(fake.wire.some(message => message.method === "_session/steer")).toBe(false)
+})
