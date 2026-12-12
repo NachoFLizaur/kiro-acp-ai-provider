@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 let cleanup: (() => Promise<void>) | undefined
 afterEach(async () => { await cleanup?.(); cleanup = undefined })
 test("v3 closing notices do not reuse an earlier window's reason", async () => {

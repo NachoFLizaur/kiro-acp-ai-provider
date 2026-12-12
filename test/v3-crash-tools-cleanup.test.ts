@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 test("rewritten tools files remain tracked across a v3 crash restart", async () => {

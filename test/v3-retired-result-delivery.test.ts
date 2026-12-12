@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 for (const state of ["forgotten", "replacement"]) test(`retirement during steering cannot deliver into a ${state} session`, async () => {
   const h = failureFixture({ engine: "v3" })

@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { existsSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 test("a held configured session is retired and superseded on later turns", async () => {
   const h = failureFixture({ engine: "v3" })

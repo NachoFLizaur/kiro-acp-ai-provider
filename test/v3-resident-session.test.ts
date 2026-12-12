@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 let cleanup: (() => Promise<void>) | undefined
 afterEach(async () => { await cleanup?.(); cleanup = undefined })
 test("v3 loads only after the resident client generation ends", async () => {

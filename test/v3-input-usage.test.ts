@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 for (const contextWindow of [undefined, 100000]) test(`v3 input subtracts estimated output with configured window ${String(contextWindow)}`, async () => {

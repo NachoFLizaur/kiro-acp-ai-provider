@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 test("an authenticated cancellation marker arriving before admission suppresses the late request", async () => {
   const h = failureFixture({ engine: "v3" })

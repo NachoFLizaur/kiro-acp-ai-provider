@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { KiroACPConnectionError } from "../src/acp-client"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 for (const error of [
   { code: -32000, message: "Record expired", data: { errorType: "SessionNotFoundError" } },

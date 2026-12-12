@@ -2,7 +2,7 @@ import { expect, mock, spyOn, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { LaneRouter } from "../src/lane-router"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 async function drain(stream: ReadableStream<any>) { for await (const _part of stream) {} }
 

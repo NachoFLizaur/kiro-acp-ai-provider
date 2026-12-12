@@ -3,7 +3,7 @@ import { existsSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { KiroModeError } from "../src/kiro-engine"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 test.each(["restore", "fork", "fail"])("v3 abandons a prior mode violation before prompting (%s)", async (kind) => {

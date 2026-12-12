@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "../src/session-storage"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 for (const history of [true, false]) test(`configured held sessions remain superseded after the first turn: history ${history}`, async () => {
   const h = failureFixture({ engine: "v3" })

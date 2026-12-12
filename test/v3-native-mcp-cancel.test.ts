@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 test("MCP notifications/cancelled retires only the call and leaves the Kiro session resident", async () => {
   const h = failureFixture({ engine: "v3" })

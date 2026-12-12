@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 test("held-session recovery delivers replacement tools with their real IPC ownership", async () => {
   const h = failureFixture({ engine: "v3" })

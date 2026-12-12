@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { KiroACPError, KIRO_BRIDGE_REASON } from "../src/index"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 test("a failed own bridge replays the continuation on a fresh session", async () => {

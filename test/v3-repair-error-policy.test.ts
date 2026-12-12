@@ -3,7 +3,7 @@ import { virtualTest as test } from "./v3-virtual-time"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { KiroACPError, KIRO_MODE_REASON } from "../src/acp-client"
 import { KiroModeError } from "../src/kiro-engine"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose() })

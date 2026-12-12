@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 import { KiroBridgeError } from "../src/kiro-engine"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 

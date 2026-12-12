@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { existsSync, readFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 for (const failure of ["bridge", "mode-repair"]) test(`recovery replaces the readable bridge after ${failure}`, async () => {
   const h = failureFixture({ engine: "v3" })

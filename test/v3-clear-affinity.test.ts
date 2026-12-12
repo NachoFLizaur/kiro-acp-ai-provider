@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test"
 import { statSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "../src/session-storage"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 for (const configured of [false, true]) test(`clear rebinds the next conversation turn without replay: ${configured}`, async () => {
   const h = failureFixture({ engine: "v3" })

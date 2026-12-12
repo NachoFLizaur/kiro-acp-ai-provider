@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { KiroModeError } from "../src/kiro-engine"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 for (const tag of ["load_resource", "tool_call"]) for (const source of ["builtin", "foreign", "future", "system", "mcp", undefined, null]) test(`loader tag ${tag} accepts only native source, received ${String(source)}`, async () => {
   const h = failureFixture({ engine: "v3" })

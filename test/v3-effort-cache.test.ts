@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 test("v3 skips unchanged effort but sends changes after config updates", async () => {
   const h = failureFixture({ engine: "v3" })

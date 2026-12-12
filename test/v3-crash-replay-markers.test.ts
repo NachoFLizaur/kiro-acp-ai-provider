@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 async function interrupt(h: ReturnType<typeof failureFixture>, ids: string[]) {
   await h.client.start()

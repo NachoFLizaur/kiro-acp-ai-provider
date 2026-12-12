@@ -1,12 +1,13 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { failureFixture } from "./failure-fixtures"
+import { failureFixture as v3FailureFixture } from "./v3-failure-fixtures"
 
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 
 async function finishUsage(engine: "v2" | "v3", percentage?: number, contextWindow?: number) {
-  const h = failureFixture({ engine }); cleanup.push(() => h.dispose())
+  const h = (engine === "v3" ? v3FailureFixture : failureFixture)({ engine }); cleanup.push(() => h.dispose())
   h.handle((m, p) => {
     if (m.method !== "session/prompt") return
     if (percentage !== undefined) {
@@ -36,7 +37,7 @@ test("v3 and v2 exclude estimated output from the same context total", async () 
 })
 
 test("v3 tool-step finish also reports non-cached input", async () => {
-  const h = failureFixture({ engine: "v3" }); cleanup.push(() => h.dispose())
+  const h = v3FailureFixture(); cleanup.push(() => h.dispose())
   await h.client.start()
   const pending = spyOn(h.client.getIPCServer()!, "hasPendingCall").mockReturnValue(true)
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 test("model churn prunes dead observers and shutdown releases registrations", async () => {
   const h = failureFixture({ engine: "v3" })

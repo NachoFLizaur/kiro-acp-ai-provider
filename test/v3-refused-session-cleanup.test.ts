@@ -3,7 +3,7 @@ import { existsSync, unlinkSync } from "node:fs"
 import { join } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { KiroModeError } from "../src/kiro-engine"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 
 for (const failure of ["reply", "after-create"]) test(`refused fresh sessions are closed and forgotten: ${failure}`, async () => {
   const h = failureFixture({ engine: "v3" })

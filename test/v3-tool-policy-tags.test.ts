@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { KiroModeError } from "../src/kiro-engine"
-import { failureFixture } from "./failure-fixtures"
+import { failureFixture } from "./v3-failure-fixtures"
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn() })
 test.each(["builtin", "foreign", "helpers"])("v3 validates the complete tool tag set (%s)", async (kind) => {
