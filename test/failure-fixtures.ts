@@ -32,6 +32,9 @@ export function failureFixture(options: Partial<ACPClientOptions> = {}) {
         models: { currentModelId: "model", availableModels: [] },
         ...(options.engine === "v3" ? { configOptions: [{ id: "model", currentValue: "model", options: [] }] } : {}) })
       if (m.method === "session/prompt") p.reply(m.id, { stopReason: "end_turn" })
+      if (options.engine === "v3" && m.method === "session/load") p.reply(m.id, { sessionId: m.params.sessionId,
+        modes: { currentModeId: client.getAgentName(), availableModes: [] }, models: { currentModelId: "model", availableModels: [] },
+        configOptions: [{ id: "model", currentValue: "model", options: [] }] })
     })
     processes.push(p); return p
   })

@@ -17,7 +17,7 @@ import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } f
 import { createHash, randomBytes } from "node:crypto"
 import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
-import { KiroModeError, engineFor } from "./kiro-engine"
+import { KiroModeError, KiroSessionRestoreError, engineFor } from "./kiro-engine"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
@@ -414,7 +414,7 @@ function formatReasonSuffix(reason: string | undefined): string {
 // ---------------------------------------------------------------------------
 
 function buildStreamError(err: unknown, env?: Record<string, string>): Error {
-  if (err instanceof KiroModeError) return err
+  if (err instanceof KiroModeError || err instanceof KiroSessionRestoreError) return err
   if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) {
     return new KiroACPError(NOT_LOGGED_IN_MESSAGE, err.code, err.data)
   }
@@ -951,6 +951,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private async acquireSession(
     tools?: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
     affinityId?: string,
+    reset = false,
   ): Promise<{ session: ACPSession; created: boolean }> {
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
@@ -963,6 +964,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     await this.ensureClient(toolsFilePath)
+    if (engineFor(this.client).scopedTools) {
+      const previousSessionId = !reset && affinityId ? this.config.sessionId ?? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
+      if (!await this.client.repairAgentMode(previousSessionId)) reset = true
+    }
 
     // Re-inject ipcPort now that the IPC server is running
     if (toolsFilePath && this.client.getIpcPort() != null) {
@@ -978,7 +983,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // `affinityId` is the value captured from THIS request's headers. It must not be
     // re-read from `this.currentAffinityId` after an await: another concurrent
     // doStream() on the same model instance may have overwritten that field.
-    if (affinityId) {
+    if (affinityId && !reset) {
       if (this.config.sessionId) {
         try {
           const loaded = await this.client.loadSession(this.config.sessionId, toolsFilePath)
@@ -992,6 +997,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           return { session: loaded, created: false }
         } catch (err) {
           if (err instanceof KiroModeError) throw err
+          if (engineFor(this.client).scopedTools && !this.client.canRecoverSessionLoad(err, this.config.sessionId)) throw err
+          if (engineFor(this.client).scopedTools) this.client.abandonSession(this.config.sessionId)
           // Fall through to persisted session or create new
         }
       }
@@ -1012,6 +1019,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
         } catch (err: unknown) {
           if (err instanceof KiroModeError) throw err
+          if (engineFor(this.client).scopedTools && !this.client.canRecoverSessionLoad(err, persisted.kiroSessionId)) throw err
+          if (engineFor(this.client).scopedTools) this.client.abandonSession(persisted.kiroSessionId)
           // Fall through to create new session
         }
       }

@@ -143,6 +143,8 @@ export class InstructionDeliveryLedger {
     this.sessions.clear()
   }
 
+  forget(sessionId: string): void { this.sessions.delete(sessionId) }
+
   private isCurrent(token: InstructionDeliveryToken, session: SessionDelivery): boolean {
     return token.generation === this.generation && token.invalidation === session.invalidation &&
       token.epoch === this.epoch

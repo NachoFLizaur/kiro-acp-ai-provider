@@ -1,6 +1,6 @@
 import type { ACPClient, ACPClientOptions, ACPSession, PermissionRequest, EffortOptionsResult, Model, AvailableTool, SessionMetadata, SessionUpdate, SessionConfigOption } from "./acp-client"
 import { generateToollessAgentConfig } from "./agent-config"
-import { KiroACPError, KIRO_MODE_REASON } from "./acp-errors"
+import { KiroACPError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON } from "./acp-errors"
 
 export interface KiroEngine {
   readonly id: "v2" | "v3"
@@ -10,6 +10,8 @@ export interface KiroEngine {
   logDir(result: unknown): string | undefined
   agentConfig(options: { name: string; prompt?: string; model?: string }): Record<string, unknown>
   newSessionParams(cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
+  loadParams(sessionId: string, cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
+  isMissingSession(error: unknown, sessionId: string): boolean
   checkSessionMode(session: ACPSession, agentName?: string): void
   permissionServerName(request: PermissionRequest): unknown
   config?: {
@@ -24,7 +26,7 @@ export interface KiroEngine {
 
 type EngineNotification =
   | { kind: "tools"; sessionId: string; tools: AvailableTool[] }
-  | { kind: "modeNotFound"; sessionId: string }
+  | { kind: "modeNotFound"; sessionId: string; requestedAgent: unknown }
   | { kind: "turn"; sessionId: string; metadata: Partial<SessionMetadata>; replay: boolean }
   | { kind: "usage"; sessionId: string; metering: SessionMetadata["meteringUsage"] }
   | { kind: "context"; sessionId: string; percentage: number }
@@ -45,6 +47,9 @@ export class KiroModeError extends KiroACPError {
 }
 
 interface V3InitializeResult { agentCapabilities: Record<string, unknown> }
+export class KiroSessionRestoreError extends KiroACPError {
+  constructor(readonly sessionId: string) { super("Could not restore the configured agent mode", -1, { reason: KIRO_SESSION_RESTORE_REASON }) }
+}
 
 export const v2Engine: KiroEngine = {
   id: "v2",
@@ -63,6 +68,8 @@ export const v2Engine: KiroEngine = {
   logDir() { return undefined },
   agentConfig: generateToollessAgentConfig,
   newSessionParams(cwd, mcpServers) { return { cwd, mcpServers } },
+  loadParams(sessionId, cwd, mcpServers) { return { sessionId, cwd, mcpServers } },
+  isMissingSession() { return true },
   checkSessionMode() {},
   permissionServerName(request) { return request?._meta?.mcpToolIdentity?.serverName },
 }
@@ -89,6 +96,16 @@ export const v3Engine: KiroEngine = {
   },
   newSessionParams(cwd, mcpServers, agentName) {
     return { cwd, mcpServers, ...(agentName ? { _meta: { kiro: { modeId: agentName } } } : {}) }
+  },
+  loadParams(sessionId, cwd, mcpServers, agentName) {
+    return { sessionId, cwd, mcpServers, _meta: { kiro: {
+      ...(agentName ? { modeId: agentName } : {}), requireExisting: true,
+    } } }
+  },
+  isMissingSession(error, sessionId) {
+    if (typeof error !== "object" || error === null) return false
+    const response = error as { code?: unknown; message?: unknown }
+    return response.code === -32000 && response.message === `Session '${sessionId}' not found`
   },
   checkSessionMode(session, agentName) {
     if (agentName && session.modes?.currentModeId !== agentName) throw new KiroModeError()
@@ -138,7 +155,7 @@ export const v3Engine: KiroEngine = {
   mapNotification(method, params) {
     const sessionId = params.sessionId
     if (typeof sessionId !== "string") return undefined
-    if (method === "_kiro/customAgent/not_found") return { kind: "modeNotFound", sessionId }
+    if (method === "_kiro/customAgent/not_found") return { kind: "modeNotFound", sessionId, requestedAgent: params.requestedAgent }
     if (method === "_kiro/tools/didChange") {
       const tools: AvailableTool[] = []
       for (const entry of Array.isArray(params.tags) ? params.tags : []) {
