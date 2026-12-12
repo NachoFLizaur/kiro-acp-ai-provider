@@ -175,7 +175,7 @@ interface BridgeFlight {
   cancel(): void
 }
 
-const CANCEL_MARKER_TIMEOUT_MS = 1000
+const CANCEL_MARKER_TIMEOUT_MS = 5000
 
 class MCPBridgeServer {
   private readonly resultReader = `read_tool_result_${randomBytes(8).toString("hex")}`
