@@ -1898,13 +1898,33 @@ export class ACPClient {
     const hasId = "id" in msg && msg.id !== undefined
     const hasMethod = "method" in msg && typeof (msg as { method?: unknown }).method === "string"
 
-    if (hasId && !hasMethod) {
-      this.handleResponse(msg as JsonRpcResponse)
-    } else if (hasId && hasMethod) {
-      this.handleServerRequest(msg as JsonRpcServerRequest)
-    } else if (hasMethod) {
-      this.handleNotification(msg as JsonRpcNotification)
+    try {
+      if (hasId && !hasMethod) {
+        this.handleResponse(msg as JsonRpcResponse)
+      } else if (hasId && hasMethod) {
+        this.handleServerRequest(msg as JsonRpcServerRequest)
+      } else if (hasMethod) {
+        this.handleNotification(msg as JsonRpcNotification)
+      }
+    } catch (error) {
+      if (!this.engine.scopedTools) throw error
+      this.containNotificationFailure(msg as JsonRpcNotification, error)
     }
+  }
+
+  private containNotificationFailure(msg: JsonRpcNotification, error?: unknown): void {
+    const params = msg.params as { sessionId?: unknown; update?: { sessionUpdate?: unknown } } | undefined
+    const sessionId = typeof params?.sessionId === "string" ? params.sessionId : undefined
+    const updateKind = params?.update?.sessionUpdate
+    const sensitive = ["_kiro/tools/didChange", "_kiro/mcp/status", "_kiro/customAgent/not_found"].includes(msg.method) ||
+      (["session/update", "_kiro.dev/session/update"].includes(msg.method) && typeof updateKind === "string" && ["config_option_update", "current_mode_update"].includes(updateKind))
+    // Classify before recovery: malformed security state fails only a tracked session; other notifications are dropped.
+    // This boundary is v3-only; debug logging is optional and cannot escape transport dispatch.
+    if (sensitive && sessionId && (this.sessions.has(sessionId) || this.loadingSessions.has(sessionId) || this.promptTokens.has(sessionId))) {
+      try { this.failSessionMode(sessionId) } catch {}
+    }
+    const debug = process.env.KIRO_ACP_DEBUG_FILE
+    if (debug) { try { writeFileSync(debug, JSON.stringify({ protocol: "invalid-notification", method: msg.method, sessionId, error: error instanceof Error ? error.name : "invalid-shape" }) + "\n", { flag: "a" }) } catch {} }
   }
 
   private handleResponse(msg: JsonRpcResponse): void {
@@ -2035,13 +2055,17 @@ export class ACPClient {
 
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
-    if (this.engine.id === "v3" && msg.method === "_kiro/mcp/status" && typeof params.sessionId === "string" && Array.isArray(params.servers)) {
-      const own = this.sessionMcpEntries.get(params.sessionId) ?? []
-      if (params.servers.some((server) => own.some((entry) => entry.name === server?.name) && ["failed", "disconnected", "error", "stopped"].includes(server?.status))) this.failBridge(params.sessionId)
-    }
     const mapped = this.engine.mapNotification?.(msg.method, params)
     if (mapped) {
       const sessionId = mapped.sessionId
+      if (mapped.kind === "malformed") {
+        this.containNotificationFailure(msg)
+        return
+      }
+      if (mapped.kind === "bridgeStatus") {
+        const own = this.sessionMcpEntries.get(sessionId) ?? []
+        if (mapped.servers.some(server => own.some(entry => entry.name === server.name) && ["failed", "disconnected", "error", "stopped"].includes(server.status))) this.failBridge(sessionId)
+      }
       if (mapped.kind === "modeNotFound") {
         if (!this.options.agent) return
         if (typeof mapped.requestedAgent === "string" && mapped.requestedAgent !== this.getAgentName() &&

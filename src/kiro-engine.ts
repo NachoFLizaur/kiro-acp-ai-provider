@@ -32,6 +32,8 @@ export interface KiroEngine {
 }
 
 type EngineNotification =
+  | { kind: "malformed"; sessionId: string }
+  | { kind: "bridgeStatus"; sessionId: string; servers: Array<{ name: string; status: string }> }
   | { kind: "tools"; sessionId: string; tools: AvailableTool[]; tags: unknown[] }
   | { kind: "modeNotFound"; sessionId: string; requestedAgent: unknown }
   | { kind: "turn"; sessionId: string; metadata: Partial<SessionMetadata>; replay: boolean }
@@ -40,9 +42,13 @@ type EngineNotification =
   | { kind: "config"; sessionId: string; configOptions: SessionConfigOption[] }
   | { kind: "mode"; sessionId: string; modeId: unknown }
 
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
   if (!Array.isArray(value)) return undefined
-  const entries = value.filter((entry) => entry?.unit === "credit" &&
+  const entries = value.filter((entry) => record(entry) && entry.unit === "credit" &&
     typeof entry.usage === "number" && Number.isFinite(entry.usage) && entry.usage >= 0)
   if (entries.length === 0) return undefined
   const total = entries.reduce((sum, entry) => sum + entry.usage, 0)
@@ -50,12 +56,12 @@ function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
 }
 
 function configOption(session: ACPSession, id: string): SessionConfigOption | undefined {
-  return Array.isArray(session.configOptions) ? session.configOptions.find((option) => option?.id === id) : undefined
+  return Array.isArray(session.configOptions) ? session.configOptions.find((option) => record(option) && option.id === id) : undefined
 }
 
 function configValues(session: ACPSession, id: string): SessionConfigOption["options"] {
   const options = configOption(session, id)?.options
-  return Array.isArray(options) ? options.filter((option) => option && typeof option === "object" &&
+  return Array.isArray(options) ? options.filter((option) => record(option) &&
     typeof option.value === "string" && option.value.length > 0) : []
 }
 
@@ -193,28 +199,41 @@ export const v3Engine: KiroEngine = {
   mapNotification(method, params) {
     const sessionId = params.sessionId
     if (typeof sessionId !== "string") return undefined
+    if (method === "_kiro/mcp/status") {
+      if (!Array.isArray(params.servers) || params.servers.some(server => !record(server) || typeof server.name !== "string" || typeof server.status !== "string")) return { kind: "malformed", sessionId }
+      return { kind: "bridgeStatus", sessionId, servers: params.servers as Array<{ name: string; status: string }> }
+    }
     if (method === "_kiro/customAgent/not_found") return { kind: "modeNotFound", sessionId, requestedAgent: params.requestedAgent }
     if (method === "_kiro/tools/didChange") {
+      if (!Array.isArray(params.tags) || params.tags.some(entry => typeof entry !== "string" && (!record(entry) || typeof entry.tag !== "string"))) return { kind: "malformed", sessionId }
       const tools: AvailableTool[] = []
-      for (const entry of Array.isArray(params.tags) ? params.tags : []) {
-        const tag = typeof entry === "string" ? entry : entry?.tag
+      for (const entry of params.tags) {
+        if (typeof entry !== "string" && !record(entry)) continue
+        const tag = typeof entry === "string" ? entry : entry.tag
         const match = typeof tag === "string" ? /^@([^/]+)\/(.+)$/.exec(tag) : null
         if (match) tools.push({ name: match[2]!, source: `mcp:${match[1]}`,
-          ...(typeof entry?.description === "string" ? { description: entry.description } : {}),
+          ...(record(entry) && typeof entry.description === "string" ? { description: entry.description } : {}),
         })
       }
       return { kind: "tools", sessionId, tools, tags: Array.isArray(params.tags) ? params.tags : [] }
     }
     if (method !== "session/update" && method !== "_kiro.dev/session/update") return undefined
-    const update = params.update as SessionUpdate | undefined
-    if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
-      return { kind: "config", sessionId, configOptions: update.configOptions as SessionConfigOption[] }
+    const update = record(params.update) ? params.update : undefined
+    if (update?.sessionUpdate === "config_option_update") {
+      if (!Array.isArray(update.configOptions)) return { kind: "malformed", sessionId }
+      const options = update.configOptions.filter(record)
+      const invalid = options.length !== update.configOptions.length || options.some(option => typeof option.id !== "string" ||
+        (["mode", "model", "effortLevel"].includes(option.id) && typeof option.currentValue !== "string") ||
+        (option.options !== undefined && (!Array.isArray(option.options) || option.options.some(value => !record(value)))))
+      if (invalid) return { kind: "malformed", sessionId }
+      return { kind: "config", sessionId, configOptions: options as unknown as SessionConfigOption[] }
     }
-    if (update?.sessionUpdate === "current_mode_update" && "currentModeId" in update) {
+    if (update?.sessionUpdate === "current_mode_update") {
+      if (typeof update.currentModeId !== "string" || update.currentModeId.length === 0) return { kind: "malformed", sessionId }
       return { kind: "mode", sessionId, modeId: update.currentModeId }
     }
     if (update?.sessionUpdate !== "session_info_update") return undefined
-    const kiro = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
+    const kiro = record(update._meta) && record(update._meta.kiro) ? update._meta.kiro : undefined
     if (!kiro) return undefined
     if (kiro.kind === "turn_completion") {
       const elapsed = kiro.elapsedTime
@@ -225,9 +244,9 @@ export const v3Engine: KiroEngine = {
     }
     if (kiro.kind === "session_usage") return { kind: "usage", sessionId, metering: creditMetering(kiro.credits) }
     if (kiro.kind === "context_usage") {
-      const usage = (kiro.contextUsage as { usagePercentage?: unknown } | undefined)?.usagePercentage ?? kiro.usagePercentage
+      const usage = (record(kiro.contextUsage) ? kiro.contextUsage.usagePercentage : undefined) ?? kiro.usagePercentage
       const breakdown = kiro.breakdown
-      const entries = typeof breakdown === "object" && breakdown !== null ? Object.values(breakdown) as Array<{ tokens?: number; percent?: number }> : []
+      const entries = record(breakdown) || Array.isArray(breakdown) ? Object.values(breakdown).filter(record) as Array<{ tokens?: number; percent?: number }> : []
       const best = entries.filter((item) => item && typeof item.tokens === "number" && item.tokens > 0 && typeof item.percent === "number" && item.percent > 0).sort((a, b) => b.percent! - a.percent!)[0]
       const inferred = best ? Math.round(best.tokens! * 100 / best.percent!) : undefined
       const contextWindow = inferred && Number.isSafeInteger(inferred) ? inferred : undefined
