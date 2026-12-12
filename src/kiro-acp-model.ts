@@ -1420,6 +1420,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * `x-session-affinity` header.
    */
   private interceptOptions(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
+    if (typeof options.headers?.["x-parent-session-id"] === "string") {
+      const key = this.childSessionKey(options)
+      if (!key) return options
+      const affinity = options.headers?.["x-session-affinity"]
+      const childAffinity = affinity === `${key}:ephemeral` ? affinity : key
+      options = { ...options, headers: { ...options.headers, "x-session-affinity": childAffinity } }
+    }
     if (!this.config.affinityPrompts) return options
     const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts, this.config.affinityStore)
     const affinityId = affinityFromOptions(intercepted)
@@ -1428,6 +1435,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     debugLogIntercept(this.modelId, options, intercepted)
     return intercepted
+  }
+
+  private childSessionKey(options: LanguageModelV3CallOptions): string | undefined {
+    const host = options.headers?.["x-opencode-session-id"]
+    const parent = options.headers?.["x-parent-session-id"]
+    return typeof parent === "string" && typeof host === "string" && host.length > 0 && host !== parent ? host : undefined
   }
 
   /**
@@ -1440,9 +1453,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
     const affinityId = affinityFromOptions(options)
-    this.setAffinityId(affinityId)
-
     const isChild = typeof options.headers?.["x-parent-session-id"] === "string"
+    if (isChild) {
+      if (!this.childSessionKey(options)) options = { ...options, headers: { ...options.headers, "x-session-affinity": undefined } }
+    } else this.setAffinityId(affinityId)
     const hasTools = (options.tools ?? []).length > 0
 
     // Without an agent bridge, kiro-cli would run built-ins instead of the host's tools.
@@ -1466,8 +1480,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // Subagent with tools → use isolated client (separate kiro-cli process)
     // to prevent tool leakage from the parent session.
-    if (isChild && hasTools && affinityId) {
-      return this.doStreamIsolated(options, affinityId)
+    if (isChild && hasTools) {
+      return this.doStreamIsolated(options, this.childSessionKey(options) ?? affinityId ?? `child:${options.headers?.["x-parent-session-id"]}`)
     }
 
     const toolResults = this.extractToolResults(options.prompt)
