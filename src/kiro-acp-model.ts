@@ -117,6 +117,7 @@ type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; 
 const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
 const MAX_RETIRED_CALL_IDS = 1_000
+const MAX_SUPERSEDED_CONFIGURED_SESSIONS = 64
 const supersededConfiguredSessions = new WeakMap<ACPClient, Set<string>>()
 const promptSetupLocks = new WeakMap<ACPClient, Promise<void>>()
 
@@ -884,20 +885,23 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * with the main client used by tooled flows.
    */
   private ephemeralModel: KiroACPLanguageModel | null = null
+  private sessionObservation?: () => void
+  private readonly sessionObserver = {
+    replaced: (previous: string, replacement: string) => this.rebindSession(previous, replacement),
+    forgotten: (sessionId: string) => { this.sessionAffinities.delete(sessionId); this.sessionToolsFiles.delete(sessionId) },
+    stopped: () => { this.sessionAffinities.clear(); this.sessionToolsFiles.clear(); this.sessionObservation = undefined },
+  }
 
   constructor(modelId: string, config: KiroACPModelConfig) {
     this.modelId = modelId
     this.client = config.client
     this.config = config
     this.steeringLedger = steeringLedgerFor(this.client)
-    if (engineFor(this.client).scopedTools) {
-      const owner = new WeakRef(this)
-      const unsubscribe = this.client.onSessionReplaced((previous, replacement) => {
-        const model = owner.deref()
-        if (model) model.rebindSession(previous, replacement)
-        else unsubscribe()
-      })
-    }
+    this.observeSessionLifecycle()
+  }
+
+  private observeSessionLifecycle(): void {
+    if (engineFor(this.client).scopedTools && !this.sessionObservation) this.sessionObservation = this.client.observeSessions(this.sessionObserver)
   }
 
   // -------------------------------------------------------------------------
@@ -958,6 +962,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         throw err
       }
     })
+    this.observeSessionLifecycle()
   }
 
   private rememberSession(session: ACPSession, created: boolean, affinityId?: string): { session: ACPSession; created: boolean } {
@@ -997,7 +1002,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private supersedeConfiguredSession(sessionId: string, affinityId?: string): void {
     if (!affinityId || sessionId !== this.config.sessionId) return
     const sessions = supersededConfiguredSessions.get(this.client) ?? new Set<string>()
-    sessions.add(JSON.stringify([affinityId, sessionId]))
+    const key = JSON.stringify([affinityId, sessionId])
+    sessions.delete(key)
+    sessions.add(key)
+    if (sessions.size > MAX_SUPERSEDED_CONFIGURED_SESSIONS) sessions.delete(sessions.values().next().value!)
     supersededConfiguredSessions.set(this.client, sessions)
   }
 

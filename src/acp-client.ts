@@ -354,6 +354,12 @@ export interface AcpStdioMcpServer {
   env: Array<{ name: string; value: string }>
 }
 
+interface SessionLifecycleObserver {
+  replaced(previous: string, replacement: string): void
+  forgotten(sessionId: string): void
+  stopped(): void
+}
+
 export class ACPClient {
   private readonly options: ACPClientOptions
   private readonly engine: KiroEngine
@@ -429,7 +435,7 @@ export class ACPClient {
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
-  private readonly sessionReplacementListeners = new Set<(previous: string, replacement: string) => void>()
+  private readonly sessionObservers = new Set<WeakRef<SessionLifecycleObserver>>()
 
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
@@ -682,6 +688,8 @@ export class ACPClient {
   private async releaseResources(): Promise<void> {
     // Void proof and outstanding tokens before teardown can settle requests.
     this.instructionDelivery.advanceGeneration()
+    this.forSessionObservers(observer => observer.stopped())
+    this.sessionObservers.clear()
     try {
       this.readline?.close()
     } catch {
@@ -1125,6 +1133,7 @@ export class ACPClient {
     this.closingSessions.delete(sessionId)
     this.loadingSessions.delete(sessionId)
     this.newSessionRegistrations.delete(sessionId)
+    this.forSessionObservers(observer => observer.forgotten(sessionId))
     for (const listener of this.configListeners.get(sessionId) ?? []) listener()
     this.configListeners.delete(sessionId)
     this.ipcServer?.getLaneRouter().unregister(sessionId)
@@ -1431,10 +1440,20 @@ export class ACPClient {
   // Commands
   // -------------------------------------------------------------------------
 
-  /** @internal */
-  onSessionReplaced(listener: (previous: string, replacement: string) => void): () => void {
-    this.sessionReplacementListeners.add(listener)
-    return () => { this.sessionReplacementListeners.delete(listener) }
+  private forSessionObservers(action: (observer: SessionLifecycleObserver) => void): void {
+    for (const reference of this.sessionObservers) {
+      const observer = reference.deref()
+      if (observer) action(observer)
+      else this.sessionObservers.delete(reference)
+    }
+  }
+
+  /** @internal Prune dead owners on registration; shutdown releases all observer references. */
+  observeSessions(observer: SessionLifecycleObserver): () => void {
+    this.forSessionObservers(() => {})
+    const reference = new WeakRef(observer)
+    this.sessionObservers.add(reference)
+    return () => { this.sessionObservers.delete(reference) }
   }
 
   /** Run a native command; v3 clear closes the old session and returns a replacement data.sessionId. @since 3.4.0 */
@@ -1452,7 +1471,7 @@ export class ACPClient {
       const entries = path ? this.mcpEntriesForToolsFile(path) : this.sessionMcpEntries.get(sessionId) ?? []
       const session = await this.sendNewSession(entries)
       if (path) this.sessionBridgePaths.set(session.sessionId, path)
-      for (const listener of this.sessionReplacementListeners) listener(sessionId, session.sessionId)
+      this.forSessionObservers(observer => observer.replaced(sessionId, session.sessionId))
       await this.closeSession(sessionId)
       return { success: true, message: "", data: { sessionId: session.sessionId } }
     }
