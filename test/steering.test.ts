@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -144,6 +144,22 @@ describe("mid-run steering", () => {
     await h.send(round)
     expect(h.events).toEqual(["result:call1"])
     expect(h.delivered).toEqual([{ callId: "call1", result: "result call1", isError: false }])
+  })
+
+  test("does not encode historical images without steering records", async () => {
+    const h = fixture(cwd)
+    await h.open()
+    await h.send(round)
+    const bytes = new Uint8Array([1, 2, 3])
+    const image: Message = { role: "user", content: [{ type: "file", data: bytes, mediaType: "image/png" }] }
+    const from = spyOn(Buffer, "from")
+    try {
+      await h.send([image, { role: "assistant", content: [{ type: "text", text: "seen" }] }, user("next")])
+      expect(from.mock.calls.some(args => args[0] === bytes)).toBe(false)
+      expect(h.ledger.entries("affinity:conversation")).toEqual([])
+    } finally {
+      from.mockRestore()
+    }
   })
 
   test("ignores an assistant suffix when finding new user text", async () => {

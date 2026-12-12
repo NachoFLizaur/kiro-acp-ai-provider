@@ -517,11 +517,9 @@ function isToolMediaMessage(prompt: LanguageModelV3Prompt, index: number): boole
     && files.length > 0 && files.every((part) => part.type === "file")
 }
 
-function midRunUserMessages(prompt: LanguageModelV3Prompt, afterLastTool = true) {
-  let lastTool = -1
-  if (afterLastTool) prompt.forEach((message, index) => { if (message.role === "tool") lastTool = index })
+function userMessages(prompt: LanguageModelV3Prompt, startIndex = 0) {
   return prompt.flatMap((message, index) => {
-    if (index <= lastTool || message.role !== "user" || isToolMediaMessage(prompt, index)) return []
+    if (index < startIndex || message.role !== "user" || isToolMediaMessage(prompt, index)) return []
     const parts: ContentBlock[] = message.content.map(part => part.type === "text"
       ? { type: "text", text: part.text }
       : isImageMediaType(part.mediaType)
@@ -530,6 +528,10 @@ function midRunUserMessages(prompt: LanguageModelV3Prompt, afterLastTool = true)
     return [{ index, text: parts.filter(part => part.type === "text").map(part => part.text ?? "").join("\n"),
       textOnly: message.content.every(part => part.type === "text"), parts }]
   })
+}
+
+function midRunUserMessages(prompt: LanguageModelV3Prompt) {
+  return userMessages(prompt, prompt.findLastIndex(message => message.role === "tool") + 1)
 }
 
 function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
@@ -2368,14 +2370,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options = { ...options, headers: { ...options.headers, "x-session-affinity": undefined } }
     }
 
-    const { session, created } = await this.acquireSession(options.tools, affinityFromOptions(options))
+    const sessionAffinity = affinityFromOptions(options)
+    const { session, created } = await this.acquireSession(options.tools, sessionAffinity)
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
 
-    const steeringKey = affinityFromOptions(options) ? `affinity:${affinityFromOptions(options)}` : `session:${session.sessionId}`
-    const currentMessages = midRunUserMessages(options.prompt, false)
-    await this.steeringLedger.reconcile(steeringKey)
-    const deliveries = this.steeringLedger.matching(steeringKey, currentMessages)
+    const steeringKey = sessionAffinity ? `affinity:${sessionAffinity}` : `session:${session.sessionId}`
+    let deliveries = this.steeringLedger.entries(steeringKey)
+    if (deliveries.length > 0) {
+      await this.steeringLedger.reconcile(steeringKey)
+      deliveries = this.steeringLedger.matching(steeringKey, userMessages(options.prompt))
+    }
     const carried = deliveries.filter(entry => entry.state === "carried")
     const carriedIndexes = new Set(carried.map(entry => entry.index))
     const query = deliveries.length === 0 ? undefined : [
