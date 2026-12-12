@@ -20,8 +20,8 @@ import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
 import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
-import { KiroACPError, KiroACPConnectionError, KIRO_SESSION_CLOSED_REASON } from "./acp-errors"
-export { KiroACPError, KiroACPConnectionError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON, KIRO_SESSION_CLOSED_REASON } from "./acp-errors"
+import { KiroACPError, KiroACPConnectionError, KIRO_SESSION_CLOSED_REASON, KIRO_PROFILE_MIGRATION_REASON } from "./acp-errors"
+export { KiroACPError, KiroACPConnectionError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON, KIRO_SESSION_CLOSED_REASON, KIRO_PROFILE_MIGRATION_REASON } from "./acp-errors"
 
 function appendDebugRecord(record: Record<string, unknown>): void {
   const path = process.env.KIRO_ACP_DEBUG_FILE
@@ -835,6 +835,8 @@ export class ACPClient {
         await this.waitForProfileReload()
         return this.sendNewSession(path ? this.mcpEntriesForToolsFile(path) : mcpServers, path, false)
       }
+      if (!retry && error instanceof KiroModeError && error.cause instanceof KiroACPError &&
+        (error.cause.data as { reason?: unknown } | undefined)?.reason === KIRO_PROFILE_MIGRATION_REASON) throw error.cause
       throw error
     } finally {
       if (registering !== undefined) {
@@ -1006,8 +1008,8 @@ export class ACPClient {
     return true
   }
 
-  private failSessionMode(sessionId: string): void {
-    this.invalidateSession(sessionId, new KiroModeError())
+  private failSessionMode(sessionId: string, cause?: unknown): void {
+    this.invalidateSession(sessionId, new KiroModeError(cause))
   }
 
   private invalidateSession(sessionId: string, error: Error): void {
@@ -1804,11 +1806,15 @@ export class ACPClient {
     let actual: Record<string, unknown> | undefined
     try { actual = JSON.parse(readFileSync(this.agentConfigPath!, "utf8")) } catch {}
     const migration = { rules: [{ capability: "fs_read", match: ["./**"], effect: "allow" }] }
-    if (actual && Object.keys(actual).every(key => Object.hasOwn(expected, key) || key === "kiroUpgrade") &&
-      ["name", "prompt", "model", "tools", "allowedTools", "includeMcpJson", "mcpServers"].every(key => isDeepStrictEqual(actual?.[key], expected[key])) &&
+    const unexpected = actual ? Object.keys(actual).find(key => !Object.hasOwn(expected, key) && key !== "kiroUpgrade") : undefined
+    const changed = ["name", "prompt", "model", "tools", "allowedTools", "includeMcpJson", "mcpServers"].find(key => !isDeepStrictEqual(actual?.[key], expected[key]))
+    if (actual && unexpected === undefined && changed === undefined &&
       [expected.permissions, migration].some(value => isDeepStrictEqual(actual?.permissions, value))) return this.profileReload
+    const field = unexpected ?? changed ?? "permissions", value = actual?.[field]
+    const failure = new KiroACPError(`This kiro-cli version's agent-file migration is not supported yet: unexpected ${JSON.stringify(field)}=${(JSON.stringify(value) ?? "undefined").slice(0, 512)}. Update this provider or use a supported kiro-cli version.`,
+      -1, { reason: KIRO_PROFILE_MIGRATION_REASON, field, value })
     this.profileRevision++
-    for (const sessionId of this.sessionSafety.keys()) this.failSessionMode(sessionId)
+    for (const sessionId of this.sessionSafety.keys()) this.failSessionMode(sessionId, failure)
     const reload = this.waitForProfileReload()
     this.setupAgentConfig()
     return reload

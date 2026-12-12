@@ -19,3 +19,6 @@ export const KIRO_BRIDGE_REASON = "session-bridge-failed" as const
 
 /** The requested session was closed or replaced. @since 3.4.0 */
 export const KIRO_SESSION_CLOSED_REASON = "session-closed" as const
+
+/** Repeated agent-file migration produced an unsupported profile. @since 3.4.0 */
+export const KIRO_PROFILE_MIGRATION_REASON = "agent-profile-migration-unsupported" as const
