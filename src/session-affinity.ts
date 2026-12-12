@@ -87,12 +87,10 @@ export interface AffinityHashStore {
 }
 
 function restoredPrefix(
-  store: AffinityHashStore | undefined,
-  key: string,
+  stored: string[] | undefined,
   prompt: LanguageModelV3Prompt,
   msgs: string[],
 ): string[] | undefined {
-  const stored = store?.load(key)
   if (!stored || stored.length === 0 || diverged(stored, msgs)) return undefined
   const turn = prompt.filter((m) => m.role !== "system")
   let i = turn.length - 1
@@ -117,9 +115,11 @@ export function interceptSessionAffinity(
   const key = ephemeral ? `${affinity}:ephemeral` : affinity
 
   const msgs = hashPromptMessages(options.prompt)
-  const prev = prompts.get(key) ?? (ephemeral ? undefined : restoredPrefix(store, key, options.prompt, msgs))
+  const memory = prompts.get(key)
+  const stored = memory === undefined && !ephemeral ? store?.load(key) : undefined
+  const prev = memory ?? restoredPrefix(stored, options.prompt, msgs)
   const hasHistory = options.prompt.some((m) => m.role === "assistant" || m.role === "tool")
-  const reset = prev ? diverged(prev, msgs) : hasHistory
+  const reset = prev ? diverged(prev, msgs) : hasHistory || (stored !== undefined && stored.length > 0 && diverged(stored, msgs))
   prompts.set(key, msgs)
   if (!ephemeral) store?.save(key, msgs)
 

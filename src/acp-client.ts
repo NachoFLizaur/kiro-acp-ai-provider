@@ -15,6 +15,8 @@ import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
+import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
+import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 
 // ---------------------------------------------------------------------------
@@ -214,7 +216,8 @@ function parseEffortOptions(result: unknown): EffortOptionsResult | undefined {
       return undefined
     }
 
-    const isActive = entry.active === true
+    const isActive = entry.active !== undefined ? entry.active === true
+      : typeof entry.label === "string" && /(?:^|\s)\[active\]$/.test(entry.label.trim())
     const previousActiveState = activeStates.get(entry.value)
     if (previousActiveState !== undefined) {
       if (previousActiveState !== isActive) hasAmbiguousActiveState = true
@@ -269,11 +272,8 @@ export const KIRO_NOT_LOGGED_IN_REASON = "not-logged-in" as const
 /** Error reason for host tools supplied without a configured agent. */
 export const KIRO_TOOLS_REQUIRE_AGENT_REASON = "tools-require-agent" as const
 
-/**
- * Message written on the initialize / session-new timeout path when whoami
- * reports logged out (kiro-cli hangs silently when not authenticated).
- */
-const NOT_LOGGED_IN_MESSAGE = "Not logged in. Run 'kiro-cli login' to authenticate."
+/** Login guidance for a confirmed logged-out response or auth probe. */
+export const NOT_LOGGED_IN_MESSAGE = "Not logged in. Run 'kiro-cli login' to authenticate."
 
 /**
  * Phrases owned by this package that identify a not-logged-in error by its
@@ -281,6 +281,7 @@ const NOT_LOGGED_IN_MESSAGE = "Not logged in. Run 'kiro-cli login' to authentica
  * `Error` (or just its message) where `data.reason` did not survive.
  */
 const NOT_LOGGED_IN_PHRASES: readonly string[] = [
+  "Authentication required. Not logged in.",
   "Not logged in. Run 'kiro-cli login'",
   "does not appear logged in",
 ]
@@ -318,6 +319,7 @@ function containsNotLoggedInPhrase(message: string): boolean {
 // ---------------------------------------------------------------------------
 
 interface PendingRequest {
+  sessionId?: string
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   method: string
@@ -331,6 +333,7 @@ interface PendingRequest {
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000 // 5 minutes (prompts can be long)
 const INITIALIZE_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 10_000
+const PROCESS_CLOSE_TIMEOUT_MS = 1_000
 
 /** One stdio MCP server entry in a `session/new` / `session/load` request. */
 export interface AcpStdioMcpServer {
@@ -344,7 +347,9 @@ export class ACPClient {
   private readonly options: ACPClientOptions
   private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
+  private processClosed: Promise<void> = Promise.resolve()
   private readline: ReadlineInterface | null = null
+  private readlineClosed = true
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
@@ -415,6 +420,7 @@ export class ACPClient {
 
   constructor(options: ACPClientOptions) {
     this.options = options
+    observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
   }
 
@@ -428,6 +434,29 @@ export class ACPClient {
 
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
+    if (hasLostProcess(this)) await this.ipcServer?.stop()
+    try {
+      return await this.startProcess(toolsFilePath, true)
+    } catch (error) {
+      if (!(error instanceof KiroACPConnectionError) ||
+        !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize")) throw error
+      // Read rejection stderr only after close; a missing close refuses retry after one second.
+      const closed = await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => resolve(false), PROCESS_CLOSE_TIMEOUT_MS)
+        void this.processClosed.then(() => { clearTimeout(timer); resolve(true) })
+      })
+      if (!closed || !/unexpected argument ['"]--agent-engine['"]/.test(this.stderrBuffer)) throw error
+      this.readline?.close()
+      this.readline = null
+      this.process = null
+      await this.ipcServer?.stop()
+      this.ipcServer = null
+      this.ipcPort = null
+      return this.startProcess(toolsFilePath, false)
+    }
+  }
+
+  private async startProcess(toolsFilePath: string | undefined, pinEngine: boolean): Promise<InitializeResult> {
     this.stderrBuffer = ""
 
     // Validate cwd is an absolute path to an existing directory
@@ -452,7 +481,7 @@ export class ACPClient {
     // Windows resolves the .exe; elsewhere it is a no-op default.
     const isWin = process.platform === "win32"
 
-    const args = ["acp"]
+    const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
     if (this.options.agent) {
       args.push("--agent", this.uniqueAgentName)
     }
@@ -468,6 +497,7 @@ export class ACPClient {
       shell: isWin, // resolve kiro-cli.exe / PATHEXT on Windows
       windowsHide: true, // no empty console window when the host has none (OpenCode 2 service)
     })
+    this.processClosed = new Promise(resolve => { this.process!.once("close", () => resolve()) })
 
     this.running = true
 
@@ -482,9 +512,12 @@ export class ACPClient {
     // rejecting pending requests — the process can write a valid response
     // to stdout and then exit.
     this.process.on("exit", (code, signal) => {
+      const unexpected = this.running
+      if (unexpected) processFailed(this, true)
       this.running = false
 
       const rejectPending = () => {
+        if (unexpected) processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
         for (const [id, pending] of this.pending) {
           const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
           pending.reject(
@@ -497,7 +530,7 @@ export class ACPClient {
         }
       }
 
-      if (this.readline) {
+      if (this.readline && !this.readlineClosed) {
         this.readline.once("close", rejectPending)
       } else {
         rejectPending()
@@ -505,6 +538,7 @@ export class ACPClient {
     })
 
     this.process.on("error", (err) => {
+      processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
       this.running = false
       for (const [id, pending] of this.pending) {
         const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
@@ -515,6 +549,8 @@ export class ACPClient {
     })
 
     this.readline = createInterface({ input: this.process.stdout! })
+    this.readlineClosed = false
+    this.readline.once("close", () => { this.readlineClosed = true })
     this.readline.on("line", (line) => this.handleLine(line))
 
     const clientInfo = this.options.clientInfo ?? {
@@ -537,6 +573,7 @@ export class ACPClient {
     if (!initResult || typeof initResult !== "object" || !("agentInfo" in initResult)) {
       throw new KiroACPError("Invalid response from initialize: missing agentInfo", -1)
     }
+    processFailed(this, false)
     return initResult
   }
 
@@ -604,6 +641,7 @@ export class ACPClient {
       }
     }
     this.pending.clear()
+    forgetLostPrompts(this)
     this.metadata.clear()
     this.promptCallbacks.clear()
     this.promptTokens.clear()
@@ -747,6 +785,15 @@ export class ACPClient {
     let abortHandler: (() => void) | undefined
     if (signal) {
       abortHandler = () => {
+        if (!this.running) {
+          for (const [id, pending] of this.pending) {
+            if (pending.method !== "session/prompt" || pending.sessionId !== sessionId) continue
+            this.pending.delete(id)
+            clearTimeout(pending.timer ?? undefined)
+            pending.reject(new KiroACPConnectionError("Client is not running"))
+          }
+          return
+        }
         this.sendNotification("session/cancel", { sessionId })
       }
       if (signal.aborted) {
@@ -1300,6 +1347,8 @@ export class ACPClient {
 
       const id = this.nextId++
       const request: JsonRpcRequest = { jsonrpc: "2.0", id, method, params }
+      const sessionId = (params as { sessionId?: string })?.sessionId
+      if (method === "session/prompt" && sessionId) consumeLostPrompt(this, sessionId)
 
       const timer = timeoutMs > 0
         ? setTimeout(() => {
@@ -1317,7 +1366,7 @@ export class ACPClient {
                * definitive installed, logged-out result permits the marker;
                * all other results fall through to the generic timeout with stderr.
                */
-              const auth = verifyAuth()
+              const auth = verifyAuth({ env: this.options.env })
               if (auth.installed && !auth.authenticated && !auth.inconclusive) {
                 reject(new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON }))
                 return
@@ -1327,7 +1376,7 @@ export class ACPClient {
           }, timeoutMs)
         : null
 
-      this.pending.set(id, { resolve, reject, method, timer })
+      this.pending.set(id, { resolve, reject, method, timer, sessionId })
 
       const line = JSON.stringify(request) + "\n"
       this.process!.stdin!.write(line)
@@ -1392,7 +1441,10 @@ export class ACPClient {
       if (msg.error.code === -32603) {
         errorMessage += this.formatRecentStderr()
       }
-      pending.reject(new KiroACPError(errorMessage, msg.error.code, msg.error.data))
+      const loggedOut = msg.error.code === -32000 && containsNotLoggedInPhrase(errorMessage) &&
+        ["initialize", "session/new", "session/prompt"].includes(pending.method)
+      const data = loggedOut ? { ...(typeof msg.error.data === "object" && msg.error.data !== null ? msg.error.data : {}), reason: KIRO_NOT_LOGGED_IN_REASON } : msg.error.data
+      pending.reject(new KiroACPError(errorMessage, msg.error.code, data))
     } else {
       pending.resolve(msg.result)
     }

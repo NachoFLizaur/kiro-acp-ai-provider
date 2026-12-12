@@ -52,6 +52,8 @@ Your App → AI SDK → kiro-acp-ai-provider → kiro-cli (ACP) → AWS Models
 
 The provider translates AI SDK calls into ACP messages sent to a `kiro-cli` subprocess over JSON-RPC stdio. Tool calls are relayed through an MCP bridge back to your application via IPC. The bridge does **not** execute tools, your application does.
 
+The default engine is pinned with `kiro-cli acp --agent-engine v2`, independently of the client name. An older CLI is retried once without the flag only when it rejects that argument before initialization.
+
 ## Configuration
 
 ```typescript
@@ -93,6 +95,8 @@ Calls to the session's own recorded bridge are approved with an offered `allow_o
 
 When the provider receives an `x-parent-session-id` header (indicating a subagent/child session), it spawns a **separate kiro-cli process** for that session. This prevents tool definitions from leaking between parent and child sessions. Isolated processes are stopped 3 minutes after their last response stream finishes or is cancelled, or after the tool time limit plus one minute while a turn waits for tool results. A stream left unread for 3 minutes starts the cleanup countdown, but an active reader waiting for model output does not.
 
+Each distinct child host session id in `x-opencode-session-id` gets its own process, even when children share a parent affinity.
+
 ### Cancelling a turn
 
 Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open or held turn for that id.
@@ -100,6 +104,8 @@ Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-op
 This cancels held tool calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. With the same session affinity, the next request starts a new prompt on the same Kiro session.
 
 ### Session Reset (Revert / Fork)
+
+The exported `interceptSessionAffinity` helper resets affinity when the first normalized non-system message differs from its stored fingerprint.
 
 The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. Since ACP doesn't support native fork/truncate, both created and reset sessions replay earlier assistant/tool conversation history as `<context>` in message order, including earlier user messages (images and files as placeholders). The trailing user-message group after the last assistant/tool turn stays the query, with current-query images sent natively and multiple query messages separated by `---`. When joining mid-turn with no trailing user group, the last user message stays in its original place before the replies it produced, and the fresh session is asked to continue rather than start the task over. User-only prompts send all user messages without replay, with images sent natively. Successfully loaded sessions remain incremental unless explicitly reset. This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
 
@@ -138,6 +144,8 @@ providerMetadata.kiro.status = {
 ```
 
 `hint` is best-effort: it is read from kiro-cli's log file (`kiro-log/kiro-chat.log` under `$XDG_RUNTIME_DIR` on Linux when that path is absolute, otherwise in the OS temp directory), ANSI-stripped and truncated to about 160 characters, and is omitted when the log is missing or unreadable. It never blocks or fails the stream.
+
+Stall hints use bounded, shared in-flight log reads. Unix-like platforms require no-follow/nonblocking file-open support; Windows checks for a regular, non-symlink path before a read-only open. Both paths require a regular file descriptor, and different callers keep their own timestamp bounds.
 
 `reason` is derived by `stallReason` from the full ANSI-stripped, whitespace-collapsed kiro-cli ERROR log line before `hint` is truncated. It prefers the `kind:` value (`kind: ModelOverloadedError`), otherwise the first error-kind-like word (`ConverseStreamError`), and drops a trailing `Error`, giving `ModelOverloaded` and `ConverseStream`. It is omitted when no qualifying log line is available or no reason can be derived. `stallReason` is also exported for your own use, but calling `stallReason(hint)` on the displayed, truncated hint may return a different reason or `undefined`. The same captured reason is used in the closing line of the live notice; inside the notice text itself, only a reason captured during the current silence window is used, so a stale error from earlier in the turn cannot narrate a fresh stall.
 
@@ -193,6 +201,8 @@ const quota = await getQuota({ client: kiro.getClient() })
 `verifyAuthAsync()` runs the same probe and returns the same `AuthStatus`, but the two `kiro-cli` invocations (`--version` and `whoami`) run without blocking the event loop. Prefer it anywhere a stalled event loop would be visible, such as an interactive host, a login poll, or a server request handler; `verifyAuth()` remains available for callers that need a synchronous answer. Both functions share one short-TTL result cache and the same per-command timeouts, so mixing them is safe, and concurrent `verifyAuthAsync()` calls coalesce onto a single in-flight probe. `verifyAuthAsync()` never rejects: a missing `kiro-cli` resolves to `{ installed: false, authenticated: false }`, and a failing or timed-out `whoami` resolves to `authenticated: false`.
 
 `verifyAuthAsync({ fresh: true })` (since 3.3.0) skips a warm memo and runs a new probe, for callers that need to notice a logout that happened after the memo was filled. A probe already in flight is joined rather than duplicated, and the result replaces the shared memo, so a following default call on either path reads it. Without options the behavior is unchanged.
+
+Both probes accept `{ env: { HOME: "..." } }` overrides. Nonempty overrides use a bounded per-environment cache with the same five-second TTL; matching async probes coalesce, and sync probes share their cached result. Empty overrides use the default memo. Only `verifyAuthAsync` accepts `fresh`.
 
 `AuthStatus.inconclusive` (since 3.3.0, always `true` when present) tells you that `authenticated: false` is a default rather than evidence: kiro-cli is installed, but the `whoami` probe timed out or could not be spawned at all (an error such as `ENOENT` or `EACCES` with no exit status). It is absent whenever kiro-cli answered, including a non-zero exit that still printed output, and on every `installed: false` result. Consumers that act on a logout (for example by removing stored credentials) should ignore inconclusive results and probe again later. The `--version` step is unaffected: a timeout there still means `installed: true` and `whoami` decides, and any other failure still means `installed: false`.
 
@@ -278,7 +288,7 @@ Host function tools without an `agent` raise a `KiroACPError` with `data.reason 
 
 When kiro-cli returns a JSON-RPC `-32603` internal error and `kiro-cli whoami` reports you are logged out, the provider raises an actionable error asking you to re-authenticate with `kiro-cli login` (run `kiro-cli doctor` to help diagnose). Recent kiro-cli stderr is appended to the message to aid diagnosis.
 
-Two errors mean "kiro-cli is not logged in" and carry a stable marker (since 3.3.0) so you can match on it instead of on the message text: the `KiroACPError` raised when `initialize` or `session/new` times out while `whoami` reports logged out (`Not logged in. Run 'kiro-cli login' to authenticate.`), and the `-32603` error described above once `whoami` corroborates the logout. Both have `data.reason === KIRO_NOT_LOGGED_IN_REASON` (`"not-logged-in"`). The marker is attached only when `kiro-cli whoami` answered logged out. If the probe is inconclusive, kiro-cli is missing, or `whoami` reports logged in, the generic error is kept without a marker.
+Logged-out errors carry a stable marker (since 3.3.0) so you can match on it instead of on the message text: `data.reason === KIRO_NOT_LOGGED_IN_REASON` (`"not-logged-in"`). It is attached when an `initialize`, `session/new` or `session/prompt` reply has code `-32000` and a recognized not-logged-in phrase, when `initialize` or `session/new` times out while `whoami` reports logged out, or when `whoami` corroborates the `-32603` error described above. Already-marked stream errors retain their code and data and show `Not logged in. Run 'kiro-cli login' to authenticate.` The timeout and `-32603` probes keep the generic error without a marker if the result is inconclusive, kiro-cli is missing, or `whoami` reports logged in.
 
 Handle streaming errors with `onError` and consume the stream; `streamText` returns a result object, not a promise for the completed response:
 

@@ -14,12 +14,12 @@ import type {
   SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
 import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
-import { randomBytes } from "node:crypto"
-import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
+import { createHash, randomBytes } from "node:crypto"
+import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
-import { interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
+import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
@@ -27,6 +27,9 @@ import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
+import { subClientsChanged } from "./subclient-lifecycle"
+import { consumeLostPrompt, hasLostProcess } from "./client-failure"
+import { clientEnvironment } from "./client-environment"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -82,6 +85,11 @@ function affinityFromOptions(options: LanguageModelV3CallOptions): string | unde
   return typeof value === "string" ? value : undefined
 }
 
+function hostSessionFromOptions(options: LanguageModelV3CallOptions): string | undefined {
+  const value = options.headers?.["x-opencode-session-id"]
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
 /**
  * Normalize an AI SDK mediaType to a concrete MIME type.
  *
@@ -125,6 +133,9 @@ interface PendingTurnState {
   carry: TurnCarry
   settled?: { stopReason: string; metadata?: SessionMetadata }
   affinityId?: string
+  hostSessionId?: string
+  conversationAffinity?: string
+  conversationPrefix?: { length: number; digest: string }
   /** Stall accounting carried across tool-call segments of the same turn. */
   stalledMs: number
   stallHint: string | undefined
@@ -401,14 +412,10 @@ function formatReasonSuffix(reason: string | undefined): string {
 // Stream error construction
 // ---------------------------------------------------------------------------
 
-/**
- * Build the error emitted on the stream when a turn fails. Every failure is
- * surfaced as a plain Error carrying the best available message, except the
- * whoami-corroborated -32603 case, which is a `KiroACPError` marked with
- * `data.reason === KIRO_NOT_LOGGED_IN_REASON` so in-process consumers can
- * recognize it without matching text.
- */
-function buildStreamError(err: unknown): Error {
+function buildStreamError(err: unknown, env?: Record<string, string>): Error {
+  if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) {
+    return new KiroACPError(NOT_LOGGED_IN_MESSAGE, err.code, err.data)
+  }
   // -32603 is the GENERIC JSON-RPC "Internal error", NOT a token-expiry signal.
   // Only claim an auth problem when kiro-cli itself reports NOT logged in (per
   // the whoami --format json detection rule in kiro-auth); otherwise surface
@@ -423,7 +430,7 @@ function buildStreamError(err: unknown): Error {
      * installed, logged-out result permits logout wording and the marker;
      * authenticated, inconclusive or missing-CLI results keep the generic error.
      */
-    const auth = verifyAuth()
+    const auth = verifyAuth({ env })
     if (auth.installed && !auth.authenticated && !auth.inconclusive) {
       const originalData = typeof err.data === "object" && err.data !== null ? err.data : {}
       return new KiroACPError(
@@ -548,6 +555,17 @@ function userQueryIndexes(prompt: LanguageModelV3Prompt): number[] {
   return indexes.length > 0 ? indexes : lastUserIndex === undefined ? [] : [lastUserIndex]
 }
 
+function prefixDigest(hashes: string[]): string {
+  return createHash("sha256").update(JSON.stringify(hashes)).digest("hex")
+}
+
+function conversationPrefix(prompt: LanguageModelV3Prompt): PendingTurnState["conversationPrefix"] {
+  const end = prompt.findLastIndex((message, index) => message.role === "user" && !isToolMediaMessage(prompt, index))
+  if (end < 0) return undefined
+  const hashes = hashPromptMessages(prompt.slice(0, end + 1))
+  return { length: hashes.length, digest: prefixDigest(hashes) }
+}
+
 function hasReplayableHistory(prompt: LanguageModelV3Prompt): boolean {
   const queryIndexes = new Set(userQueryIndexes(prompt))
   return prompt.some((message, index) =>
@@ -605,7 +623,7 @@ function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(p
 }
 
 // Created and reset sessions need ordered history before the current query.
-function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[]): string {
+function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[], includeCalls = false, historyStart = 0): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
   const queryIndexes = query ?? userQueryIndexes(prompt)
@@ -622,6 +640,7 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
       systemParts.push(message.content)
       continue
     }
+    if (index < historyStart) continue
 
     if (message.role === "user") {
       const toolMedia = isToolMediaMessage(prompt, index)
@@ -652,8 +671,8 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
         if (part.type === "text") {
           parts.push(part.text)
         }
-        // Skip tool-call parts — including tool names primes the model
-        // to reference tools that may not be available in the new session.
+        // Include calls only when carrying an unmatched result as replay data.
+        if (includeCalls && part.type === "tool-call") parts.push(`Earlier tool call: ${part.toolName} ${JSON.stringify(part.input)}`)
       }
       if (parts.length > 0) {
         historyParts.push(`Assistant: ${parts.join("\n")}`)
@@ -852,6 +871,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * and child sessions that would otherwise share the same kiro-cli process.
    */
   private subClients = new Map<string, SubClientEntry>()
+  private readonly stoppingSubClients = new Set<Promise<void>>()
 
   /**
    * Cached ephemeral child model (lazy-initialized on first toolless call).
@@ -1418,6 +1438,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * `x-session-affinity` header.
    */
   private interceptOptions(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
+    if (typeof options.headers?.["x-parent-session-id"] === "string") {
+      const key = this.childSessionKey(options)
+      if (!key) return options
+      const affinity = options.headers?.["x-session-affinity"]
+      const childAffinity = affinity === `${key}:ephemeral` ? affinity : key
+      options = { ...options, headers: { ...options.headers, "x-session-affinity": childAffinity } }
+    }
     if (!this.config.affinityPrompts) return options
     const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts, this.config.affinityStore)
     const affinityId = affinityFromOptions(intercepted)
@@ -1426,6 +1453,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     debugLogIntercept(this.modelId, options, intercepted)
     return intercepted
+  }
+
+  private childSessionKey(options: LanguageModelV3CallOptions): string | undefined {
+    const host = options.headers?.["x-opencode-session-id"]
+    const parent = options.headers?.["x-parent-session-id"]
+    return typeof parent === "string" && typeof host === "string" && host.length > 0 && host !== parent ? host : undefined
   }
 
   /**
@@ -1438,9 +1471,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
     const affinityId = affinityFromOptions(options)
-    this.setAffinityId(affinityId)
-
     const isChild = typeof options.headers?.["x-parent-session-id"] === "string"
+    if (isChild) {
+      if (!this.childSessionKey(options)) options = { ...options, headers: { ...options.headers, "x-session-affinity": undefined } }
+    } else this.setAffinityId(affinityId)
     const hasTools = (options.tools ?? []).length > 0
 
     // Without an agent bridge, kiro-cli would run built-ins instead of the host's tools.
@@ -1464,14 +1498,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // Subagent with tools → use isolated client (separate kiro-cli process)
     // to prevent tool leakage from the parent session.
-    if (isChild && hasTools && affinityId) {
-      return this.doStreamIsolated(options, affinityId)
+    if (isChild && hasTools) {
+      return this.doStreamIsolated(options, this.childSessionKey(options) ?? affinityId ?? `child:${options.headers?.["x-parent-session-id"]}`)
     }
 
     const toolResults = this.extractToolResults(options.prompt)
 
     if (toolResults.length > 0) {
-      const pendingEntry = this.findPendingTurnForResults(toolResults)
+      const pendingEntry = this.findPendingTurnForResults(toolResults, options)
       if (pendingEntry) {
         return this.resumeWithToolResults(pendingEntry.sessionId, options)
       }
@@ -1566,6 +1600,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       })
       entry = { client, model, timer: null, openStreams: 0 }
       this.subClients.set(affinityId, entry)
+      subClientsChanged(this, true)
     }
 
     // Clear any pending cleanup timer — this subagent is still active
@@ -1624,7 +1659,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.rememberRetiredCalls(entry.client)
       for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
-      void entry.client.stop()
+      const stopping = entry.client.stop().catch(() => {}).finally(() => {
+        this.stoppingSubClients.delete(stopping)
+        subClientsChanged(this, this.subClients.size > 0 || this.stoppingSubClients.size > 0)
+      })
+      this.stoppingSubClients.add(stopping)
     }
     entry.timer = setTimeout(cleanup, KiroACPLanguageModel.SUB_CLIENT_IDLE_MS)
   }
@@ -1636,13 +1675,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   async shutdownSubClients(): Promise<void> {
     const entries = [...this.subClients.values()]
     this.subClients.clear()
-    for (const entry of entries) {
+    await Promise.allSettled(entries.map(async entry => {
       if (entry.timer) clearTimeout(entry.timer)
       this.rememberRetiredCalls(entry.client)
       for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
       await entry.client.stop()
-    }
+    }))
+    await Promise.allSettled(this.stoppingSubClients)
+    subClientsChanged(this, this.subClients.size > 0)
   }
 
   // -------------------------------------------------------------------------
@@ -1672,16 +1713,35 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
   }
 
-  /** Find the pending turn whose tool call IDs match the given tool results. */
   private findPendingTurnForResults(
     toolResults: Array<{ toolCallId: string }>,
+    options: LanguageModelV3CallOptions,
   ): { sessionId: string; state: PendingTurnState } | null {
+    const host = hostSessionFromOptions(options)
+    const affinity = affinityFromOptions(options) || undefined
+    const anonymousMatches: Array<{ sessionId: string; state: PendingTurnState }> = []
     for (const [sessionId, state] of this.pendingTurns) {
-      const pendingCallIds = new Set(state.pendingToolCalls.keys())
-      const hasMatch = toolResults.some(r => pendingCallIds.has(r.toolCallId))
-      if (hasMatch) return { sessionId, state }
+      if (!toolResults.some(result => state.pendingToolCalls.has(result.toolCallId))) continue
+      const ownerAffinity = (state.conversationAffinity ?? state.affinityId) || undefined
+      if (host !== undefined || state.hostSessionId !== undefined) {
+        if (host !== state.hostSessionId) continue
+      } else if (affinity !== undefined || ownerAffinity !== undefined) {
+        if (affinity !== ownerAffinity) continue
+      } else {
+        anonymousMatches.push({ sessionId, state })
+        continue
+      }
+      return { sessionId, state }
     }
-    return null
+    if (anonymousMatches.length <= 1) return anonymousMatches[0] ?? null
+    // Before resolving duplicate anonymous IDs, compare the pre-dispatch prefix snapshot.
+    // Missing, shortened or non-unique proof refuses; unique IDs need no history proof.
+    const hashes = hashPromptMessages(options.prompt)
+    const proven = anonymousMatches.filter(({ state }) => {
+      const prefix = state.conversationPrefix
+      return prefix && hashes.length >= prefix.length && prefixDigest(hashes.slice(0, prefix.length)) === prefix.digest
+    })
+    return proven.length === 1 ? proven[0] : null
   }
 
   // -------------------------------------------------------------------------
@@ -2067,6 +2127,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         writePart({ type: "text-end", id: textId })
       }
 
+      ensureStreamStarted()
       for (const call of bufferedToolCalls) {
         const argsJson = JSON.stringify(call.args)
         writePart({ type: "tool-input-start", id: call.callId, toolName: call.toolName })
@@ -2381,7 +2442,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             })
           }
 
-          writePart({ type: "error", error: buildStreamError(err) })
+          writePart({ type: "error", error: buildStreamError(err, clientEnvironment(this.client)) })
 
           removeAbortListener()
 
@@ -2431,6 +2492,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
     reset = false,
   ): Promise<LanguageModelV3StreamResult> {
+    const restartingProcess = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
     let beside = false
     if (!reset && affinityId) {
@@ -2444,6 +2506,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const sessionAffinity = affinityFromOptions(options)
     const { session, created } = await this.acquireSession(options.tools, sessionAffinity)
+    const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) || (created && restartingProcess)
     if (beside) this.sideSessions.add(session.sessionId)
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
@@ -2461,14 +2524,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       ...userQueryIndexes(options.prompt).filter(index => !deliveries.some(entry => entry.index === index)),
     ]
     const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes)
+    const prefix = conversationPrefix(options.prompt)
     let deliversInstructions = false
     let promptBlocks: ContentBlock[]
 
     // Loaded sessions already retain history in kiro-cli.
-    const hasHistory = (reset || created) && hasReplayableHistory(options.prompt)
+    const trailing = options.prompt.at(-1)
+    const unmatched = trailing?.role === "tool" || (trailing?.role === "user" && isToolMediaMessage(options.prompt, options.prompt.length - 1))
+    const hasHistory = (reset || created || (recoveringCrash && unmatched)) && hasReplayableHistory(options.prompt)
 
     if (hasHistory) {
-      const compositeText = formatConversationReplay(options.prompt, query)
+      const historyStart = created || reset ? 0 : Math.max(0, options.prompt.findLastIndex((message, index) => message.role === "user" && !isToolMediaMessage(options.prompt, index)))
+      const compositeText = formatConversationReplay(options.prompt, query, recoveringCrash && unmatched, historyStart)
       // Replay placeholders do not carry the current query's image bytes.
       const imageBlocks = userParts.filter((p) => p.type === "image")
       promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]
@@ -2522,6 +2589,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           promptAbort,
           carry: state.carry,
           affinityId: affinityFromOptions(options),
+          hostSessionId: hostSessionFromOptions(options),
+          conversationAffinity: affinityId,
+          conversationPrefix: prefix,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
@@ -2715,6 +2785,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           promptAbort,
           carry: state.carry,
           affinityId: turn.affinityId,
+          hostSessionId: turn.hostSessionId,
+          conversationAffinity: turn.conversationAffinity,
+          conversationPrefix: turn.conversationPrefix,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,

@@ -5,6 +5,7 @@ import type { KiroEffort } from "./kiro-effort"
 import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "./session-storage"
+import { observeSubClients } from "./subclient-lifecycle"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -114,6 +115,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   }
 
   let lastModel: KiroACPLanguageModel | null = null
+  const models = new Set<KiroACPLanguageModel>()
 
   // Session-affinity intercept state (tracked message hashes per affinity
   // key), shared by ALL models created from this provider instance so
@@ -152,6 +154,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       turns,
     })
     lastModel = model
+    observeSubClients(model, active => { if (active) models.add(model); else models.delete(model) })
     return model
   }
 
@@ -163,10 +166,10 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   provider.cancelTurn = (options) => turns.cancel(options)
 
   provider.shutdown = async (): Promise<void> => {
-    await client.stop()
-    if (ephemeralClient) {
-      await ephemeralClient.stop()
-    }
+    const owned = [...models]
+    models.clear()
+    await Promise.allSettled(owned.map(model => model.shutdownSubClients()))
+    await Promise.all([client.stop(), ...(ephemeralClient ? [ephemeralClient.stop()] : [])])
   }
 
   provider.getClient = (): ACPClient => {
