@@ -628,7 +628,7 @@ function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(p
 }
 
 // Created and reset sessions need ordered history before the current query.
-function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[], includeCalls = false): string {
+function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[], includeCalls = false, historyStart = 0): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
   const queryIndexes = query ?? userQueryIndexes(prompt)
@@ -645,6 +645,7 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
       systemParts.push(message.content)
       continue
     }
+    if (index < historyStart) continue
 
     if (message.role === "user") {
       const toolMedia = isToolMediaMessage(prompt, index)
@@ -2538,7 +2539,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const hasHistory = (reset || created || (recoveringCrash && unmatched)) && hasReplayableHistory(options.prompt)
 
     if (hasHistory) {
-      const compositeText = formatConversationReplay(options.prompt, query, recoveringCrash && unmatched)
+      const historyStart = created || reset ? 0 : Math.max(0, options.prompt.findLastIndex((message, index) => message.role === "user" && !isToolMediaMessage(options.prompt, index)))
+      const compositeText = formatConversationReplay(options.prompt, query, recoveringCrash && unmatched, historyStart)
       // Replay placeholders do not carry the current query's image bytes.
       const imageBlocks = userParts.filter((p) => p.type === "image")
       promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]

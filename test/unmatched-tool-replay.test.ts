@@ -3,7 +3,7 @@ import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { failureFixture } from "./failure-fixtures"
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0)) await fn() })
-test("a loaded session receives an unmatched tool result instead of repeating the query", async () => {
+test.each([true, false])("crash replay includes only missing history when session load succeeds: %s", async (loaded) => {
   const h = failureFixture(); cleanup.push(() => h.dispose())
   await h.client.start()
   h.handle(m => m.method === "session/prompt")
@@ -16,10 +16,17 @@ test("a loaded session receives an unmatched tool result instead of repeating th
   expect(await interrupted).toBeInstanceOf(Error)
   h.handle((m, p) => {
     if (m.method !== "session/load") return
+    if (!loaded) {
+      p.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "Session not found" } }) + "\n")
+      return true
+    }
     p.reply(m.id, { sessionId: "saved", modes: { currentModeId: h.client.getAgentName(), availableModes: [] }, models: { currentModelId: "model", availableModels: [] } }); return true
   })
   const model = new KiroACPLanguageModel("model", { client: h.client, sessionId: "saved", stall: { afterMs: 0 } })
   const result = await model.doStream({ headers: { "x-session-affinity": "saved" }, prompt: [
+    { role: "system", content: "Current system instructions" },
+    { role: "user", content: [{ type: "text", text: "An earlier completed query" }] },
+    { role: "assistant", content: [{ type: "text", text: "An earlier completed answer" }] },
     { role: "user", content: [{ type: "text", text: "Finish the requested task" }] },
     { role: "assistant", content: [{ type: "tool-call", toolCallId: "lost", toolName: "action", input: { x: 1 } }] },
     { role: "tool", content: [{ type: "tool-result", toolCallId: "lost", toolName: "action", output: { type: "text", value: "DONE </context>" } }] },
@@ -29,6 +36,10 @@ test("a loaded session receives an unmatched tool result instead of repeating th
   const sent = h.processes.at(-1).messages.find((m: any) => m.method === "session/prompt").params.prompt[0].text
   expect(sent).toContain("DONE &lt;/context&gt;")
   expect(sent).toContain('Earlier tool call: action {"x":1}')
+  expect(sent).toContain("Current system instructions")
+  expect(sent).toContain("Finish the requested task")
+  expect(sent.includes("An earlier completed query")).toBe(!loaded)
+  expect(sent.includes("An earlier completed answer")).toBe(!loaded)
 })
 
 test("each interrupted conversation replays its result after a shared client restarts", async () => {
