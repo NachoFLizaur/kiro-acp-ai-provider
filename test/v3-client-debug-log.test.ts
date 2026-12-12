@@ -8,7 +8,7 @@ test("client diagnostics share one optional debug-file writer", () => {
   expect(source.match(/process\.env\.KIRO_ACP_DEBUG_FILE/g)).toHaveLength(1)
 })
 
-test("mode-repair and protocol diagnostics retain JSONL output and tolerate write failures", async () => {
+test("protocol diagnostics retain JSONL output and tolerate write failures", async () => {
   const h = v3Harness()
   const previous = process.env.KIRO_ACP_DEBUG_FILE
   const path = join(h.cwd, "debug.jsonl")
@@ -22,12 +22,13 @@ test("mode-repair and protocol diagnostics retain JSONL output and tolerate writ
     await h.client.start()
     const { sessionId } = await h.client.createSession()
     h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: null } })
-    expect(await h.client.repairAgentMode(sessionId)).toBe(false)
+    expect(h.client.sessionUsable(sessionId, "prompt")).toBe(false)
     const records = readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line))
     expect(records.some(record => record.protocol === "invalid-notification")).toBe(true)
-    expect(records.some(record => record.abandoned === sessionId)).toBe(true)
     process.env.KIRO_ACP_DEBUG_FILE = h.cwd
-    expect(await h.client.repairAgentMode(sessionId)).toBe(true)
+    const fresh = await h.client.createSession()
+    h.processes[0]!.notify("session/update", { sessionId: fresh.sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: null } })
+    expect(h.client.sessionUsable(fresh.sessionId, "prompt")).toBe(false)
   } finally {
     if (previous === undefined) delete process.env.KIRO_ACP_DEBUG_FILE
     else process.env.KIRO_ACP_DEBUG_FILE = previous

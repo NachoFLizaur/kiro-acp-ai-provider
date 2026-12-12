@@ -26,7 +26,6 @@ for (const confirmation of ["current_mode_update", "config_option_update", "new-
   h.processes[0]!.notify("session/update", { sessionId, update: confirmation === "config_option_update"
     ? { sessionUpdate: confirmation, configOptions: [{ id: "mode", currentValue: h.client.getAgentName(), options: [] }, ...v3ConfigOptions()] }
     : { sessionUpdate: "current_mode_update", currentModeId: h.client.getAgentName() } })
-  expect(await h.client.repairAgentMode(sessionId)).toBe(true)
   expect(h.client.getResidentSession(sessionId)).toBeUndefined()
   expect(h.client.getResidentSession((await h.client.createSession()).sessionId)).toBeDefined()
 })

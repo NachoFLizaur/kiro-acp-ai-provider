@@ -1062,7 +1062,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.supersedeConfiguredSession(sessionId, affinityId)
       await this.client.abandonSession(sessionId)
       if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) clearPersistedSession(this.client.getCwd(), affinityId)
-      await this.client.repairAgentMode()
       this.sessionToolsFiles.delete(sessionId)
       if (toolsFilePath && (oldPath === toolsFilePath || !existsSync(toolsFilePath))) {
         toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
@@ -1077,14 +1076,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     await this.ensureClient(toolsFilePath)
     checkCancellation()
-    if (engineFor(this.client).scopedTools) {
-      if (!await this.client.repairAgentMode(previousSessionId)) {
-        if (previousSessionId) await abandon(previousSessionId)
-        reset = true
-      }
-    }
-    checkCancellation()
-
     // Re-inject ipcPort now that the IPC server is running
     if (toolsFilePath && this.client.getIpcPort() != null) {
       this.ensureIpcPortInToolsFile(toolsFilePath)

@@ -54,7 +54,6 @@ for (const failure of ["mismatch", "empty", "error"]) test(`public mode failure 
   expect(prompt).toBeInstanceOf(Error)
   expect(h.processes[0]!.messages.filter(m => m.method === "session/prompt")).toHaveLength(0)
   repairing = true
-  expect(await h.client.repairAgentMode(sessionId)).toBe(true)
   expect(h.client.getResidentSession(sessionId)).toBeUndefined()
   expect(h.client.getResidentSession((await h.client.createSession()).sessionId)).toBeDefined()
 })

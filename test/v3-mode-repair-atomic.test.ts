@@ -6,7 +6,7 @@ import { v3Harness } from "./v3-fixtures"
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })
 
-for (const failure of ["error", "timeout"]) test(`mode repair remains fail-closed after ${failure}`, async () => {
+for (const failure of ["error", "timeout"]) test(`mode confirmation refuses reuse after ${failure}`, async () => {
   const h = v3Harness()
   cleanups.push(() => h.dispose())
   h.handle((m, p) => {
@@ -17,8 +17,7 @@ for (const failure of ["error", "timeout"]) test(`mode repair remains fail-close
   })
   await h.client.start()
   const { sessionId } = await h.client.createSession()
-  h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
-  await h.client.repairAgentMode(sessionId).catch(() => false)
+  await expect(h.client.setMode(sessionId, h.client.getAgentName()!)).rejects.toBeInstanceOf(Error)
   expect(h.client.getResidentSession(sessionId)).toBeUndefined()
   await expect(h.client.prompt({ sessionId, prompt: [], onUpdate() {} })).rejects.toBeInstanceOf(KiroModeError)
   expect(h.processes[0]!.messages.filter(m => m.method === "session/prompt")).toHaveLength(0)

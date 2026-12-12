@@ -31,15 +31,20 @@ for (const endpoint of ["http", "public"]) for (const timing of ["before", "afte
     expect(parts.some(part => part.type === "tool-call" && part.toolCallId === "guarded")).toBe(true)
     const ipc = h.client.getIPCServer()!
     const agent = join(h.cwd, ".kiro", "agents", `${h.client.getAgentName()}.json`)
-    if (timing === "before") unlinkSync(agent)
+    const sessionId = h.processes[0]!.messages.find(m => m.method === "session/prompt").params.sessionId
+    const loseMode = () => {
+      unlinkSync(agent)
+      h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
+    }
+    if (timing === "before") loseMode()
     else {
       const original = ipc.resolveToolResult.bind(ipc)
-      settle = spyOn(ipc, "resolveToolResult").mockImplementation(request => { original(request); unlinkSync(agent) })
+      settle = spyOn(ipc, "resolveToolResult").mockImplementation(request => { original(request); loseMode() })
     }
     const result = { callId: "guarded", result: "must not reach bridge" }
     if (endpoint === "http") {
       const response = await fetch(`http://127.0.0.1:${ipc.getPort()}/tool/result`, { method: "POST", headers: { authorization: `Bearer ${ipc.getSecret()}` }, body: JSON.stringify(result) })
-      expect(response.status).toBe(200)
+      expect(response.status).toBe(timing === "before" ? 404 : 200)
     } else ipc.resolveToolResult(result)
     expect(await (await pending!).json()).toMatchObject({ status: "error", code: "TOOL_CANCELLED" })
     expect(ipc.hasRetiredCall("guarded")).toBe(true)

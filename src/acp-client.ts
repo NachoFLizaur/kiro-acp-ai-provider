@@ -3,6 +3,7 @@ import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { createInterface, type Interface as ReadlineInterface } from "node:readline"
 import { createHash, randomBytes } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
 import { existsSync, lstatSync, mkdirSync, chmodSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
@@ -374,7 +375,7 @@ export class ACPClient {
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
-  private readonly sessionSafety = new Map<string, { confirmation?: string; pending?: { modeId?: unknown }; error?: Error; closing?: boolean }>()
+  private readonly sessionSafety = new Map<string, { confirmation?: boolean; pending?: { modeId?: unknown }; error?: Error; closing?: boolean }>()
   private readonly sessions = new Map<string, ACPSession>()
   private readonly newSessionNotifications = new Map<string, JsonRpcNotification[] | null>()
   private readonly forgottenSessionIds = new Set<string>()
@@ -426,7 +427,8 @@ export class ACPClient {
    * after deletion, so a second stop() has nothing left to remove.
    */
   private agentConfigPath: string | null = null
-  private agentConfigHash: string | undefined
+  private profileReload?: Promise<void>
+  private profileReloaded?: () => void
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
@@ -768,7 +770,7 @@ export class ACPClient {
 
     if (this.agentConfigPath && this.options.agent) {
       this.agentConfigPath = null
-      this.agentConfigHash = undefined
+      this.profileReloaded?.()
       // removeAgentConfig is best-effort and derives the same path that
       // writeAgentConfig produced for this name and instance.
       removeAgentConfig(this.options.cwd, this.options.agent, this.instanceId, this.engine.id === "v3")
@@ -784,6 +786,8 @@ export class ACPClient {
   }
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = [], toolsFilePath?: string): Promise<ACPSession> {
+    const reload = this.prepareAgentProfile()
+    if (reload) await reload
     const creation = Symbol()
     let registering: string | undefined
     this.newSessionCreations.add(creation)
@@ -837,6 +841,8 @@ export class ACPClient {
 
   // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
+    const reload = this.prepareAgentProfile()
+    if (reload) await reload
     if (this.engine.scopedTools && this.forgottenSessionIds.has(sessionId)) throw new KiroModeError()
     this.assertSessionIdle(sessionId)
     if (this.engine.scopedTools && this.sessionSafety.has(sessionId) && !this.sessionUsable(sessionId, "prompt")) {
@@ -888,19 +894,6 @@ export class ACPClient {
     }
   }
 
-  /** @internal Abandon unsafe sessions and prepare the profile for a fresh session. */
-  async repairAgentMode(sessionId?: string): Promise<boolean> {
-    if (this.engine.id !== "v3" || !this.options.agent) return true
-    if (sessionId) this.assertSessionIdle(sessionId)
-    const usable = !sessionId || !this.sessionSafety.has(sessionId) || this.sessionUsable(sessionId, "prompt")
-    if (!usable) {
-      appendDebugRecord({ abandoned: sessionId })
-      await this.abandonSession(sessionId!)
-    }
-    if (!this.agentFileIntact()) this.setupAgentConfig()
-    return usable
-  }
-
   private async confirmSessionMode(session: ACPSession, modeId: string): Promise<void> {
     const sessionId = session.sessionId
     const state = this.sessionSafety.get(sessionId)
@@ -929,7 +922,7 @@ export class ACPClient {
       state.pending = undefined
       this.validateSessionTools(sessionId)
       if (state.error) throw state.error
-      state.confirmation = this.agentConfigHash ?? "agentless"
+      state.confirmation = true
     } catch (error) {
       if (this.sessionSafety.get(sessionId) === state) await this.closeSession(sessionId)
       throw error
@@ -1030,14 +1023,9 @@ export class ACPClient {
     const state = this.sessionSafety.get(session.sessionId)
     if (!state || state.error || state.closing) throw state?.error ?? new KiroModeError()
     this.validateSessionTools(session.sessionId)
-    try {
-      this.engine.checkSessionMode(session, this.getAgentName())
-    } catch (error) {
-      if (error instanceof KiroModeError) this.failSessionMode(session.sessionId)
-      throw error
-    }
+    this.engine.checkSessionMode(session, this.getAgentName())
     state.pending = undefined
-    state.confirmation = this.agentConfigHash ?? "agentless"
+    state.confirmation = true
     this.assertSessionMode(session.sessionId)
   }
 
@@ -1103,22 +1091,13 @@ export class ACPClient {
     if (!this.sessionUsable(sessionId, "prompt")) throw this.sessionError(sessionId) ?? new KiroModeError()
   }
 
-  /** @internal Read registered confirmation and the profile before each action; unsafe v3 actions refuse.
+  /** @internal Read registered mode/tool confirmation before each action; unsafe v3 actions refuse.
    * Tool use requires an agent; v2 bypasses this check. */
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!this.engine.scopedTools) return true
     const state = this.sessionSafety.get(sessionId)
-    if (this.options.agent) this.agentFileIntact()
     return !!(this.running && this.sessions.has(sessionId) && state?.confirmation && !state.pending && !state.error && !state.closing &&
       (action === "prompt" || this.options.agent))
-  }
-
-  private agentFileIntact(): boolean {
-    let intact = false
-    try { intact = !!this.agentConfigPath && createHash("sha256").update(readFileSync(this.agentConfigPath)).digest("hex") === this.agentConfigHash }
-    catch {}
-    if (!intact) for (const sessionId of this.sessionSafety.keys()) this.failSessionMode(sessionId)
-    return intact
   }
 
   /** @internal Capture registered session identity before an action can wait. */
@@ -1139,8 +1118,8 @@ export class ACPClient {
     return state?.error ?? (state?.closing ? new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON }) : undefined)
   }
 
-  private async waitForSession(sessionId: string, ready: () => boolean, timeoutMs = V3_CONFIG_WAIT_MS, ignoredError?: Error): Promise<void> {
-    const done = () => ready() || !this.running || (this.sessionError(sessionId) !== undefined && this.sessionError(sessionId) !== ignoredError) ||
+  private async waitForSession(sessionId: string, ready: () => boolean, timeoutMs = V3_CONFIG_WAIT_MS): Promise<void> {
+    const done = () => ready() || !this.running || this.sessionError(sessionId) !== undefined ||
       (!this.sessions.has(sessionId) && !this.loadingSessions.has(sessionId))
     if (done()) return
     await new Promise<void>(resolve => {
@@ -1379,6 +1358,8 @@ export class ACPClient {
     }
     if (this.engine.id === "v3" && this.options.agent) {
       if (modeId !== this.getAgentName()) throw new KiroModeError()
+      const reload = this.prepareAgentProfile()
+      if (reload) await reload
       this.assertSessionIdle(sessionId)
       const session = this.sessions.get(sessionId)
       if (!session) throw new KiroModeError()
@@ -1800,7 +1781,28 @@ export class ACPClient {
     })
     const write = this.engine.id === "v3" ? writeV3AgentConfig : writeAgentConfig
     this.agentConfigPath = write(this.options.cwd, this.options.agent!, config, this.instanceId)
-    this.agentConfigHash = createHash("sha256").update(readFileSync(this.agentConfigPath)).digest("hex")
+  }
+
+  /* Compare owned fields only at Kiro read boundaries; rewrites invalidate confirmation and await reload.
+     Kiro-managed fields are ignored; v2, agentless and stopped clients bypass this preparation. */
+  private prepareAgentProfile(): Promise<void> | undefined {
+    if (!this.engine.scopedTools || !this.options.agent || !this.running) return
+    const expected = this.engine.agentConfig({ name: this.uniqueAgentName, prompt: this.options.agentPrompt })
+    let actual: Record<string, unknown> | undefined
+    try { actual = JSON.parse(readFileSync(this.agentConfigPath!, "utf8")) } catch {}
+    if (["name", "prompt", "model", "tools", "allowedTools", "includeMcpJson", "mcpServers"].every(key => isDeepStrictEqual(actual?.[key], expected[key]))) return this.profileReload
+    for (const state of this.sessionSafety.values()) state.confirmation = undefined
+    const reload = this.waitForProfileReload()
+    this.setupAgentConfig()
+    return reload
+  }
+
+  private waitForProfileReload(): Promise<void> {
+    return this.profileReload ??= new Promise(resolve => {
+      const finish = () => { clearTimeout(timer); this.profileReload = undefined; this.profileReloaded = undefined; resolve() }
+      const timer = setTimeout(finish, V3_CONFIG_WAIT_MS)
+      this.profileReloaded = finish
+    })
   }
 
   /**
@@ -2237,6 +2239,7 @@ export class ACPClient {
 
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
+    if (this.engine.scopedTools && msg.method === "_kiro/policy/changed") this.profileReloaded?.()
     if (this.engine.scopedTools && typeof params.sessionId === "string" &&
       !this.sessions.has(params.sessionId) && !this.loadingSessions.has(params.sessionId)) {
       if (this.newSessionCreations.size > 0 && !this.forgottenSessionIds.has(params.sessionId)) {
@@ -2265,6 +2268,7 @@ export class ACPClient {
       }
       if (mapped.kind === "config") {
         const mode = mapped.configOptions.find((option) => option.id === "mode")
+        if (mode?.options?.some(option => option.value === this.getAgentName())) this.profileReloaded?.()
         if (mode && !this.recordSessionMode(sessionId, mode.currentValue)) return
         if (this.sessionError(sessionId)) return
         this.configUpdates.set(sessionId, mapped.configOptions)

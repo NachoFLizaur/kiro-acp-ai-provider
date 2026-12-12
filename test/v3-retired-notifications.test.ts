@@ -21,12 +21,11 @@ test("late and foreign notifications cannot repopulate retired session state", a
         expect(Reflect.get(h.client, name).has(id)).toBe(false)
       }
     }
-    expect(await h.client.repairAgentMode()).toBe(true)
     expect(h.processes[0]!.messages.filter(m => m.method === "session/set_mode")).toHaveLength(0)
   } finally { await h.dispose() }
 })
 
-test("repair targets only the requested session", async () => {
+test("explicit confirmation targets only the requested session", async () => {
   const h = v3Harness()
   try {
     await h.client.start()
@@ -35,9 +34,10 @@ test("repair targets only the requested session", async () => {
     const writes = Reflect.get(h.client, "agentConfigPath")
     const { statSync } = await import("node:fs")
     const before = statSync(writes).mtimeMs
-    expect(await h.client.repairAgentMode(b.sessionId)).toBe(true)
+    h.handle((m, p) => { if (m.method === "session/set_mode") { p.reply(m.id, { currentModeId: h.client.getAgentName() }); return true } })
+    await h.client.setMode(b.sessionId, h.client.getAgentName()!)
     expect(statSync(writes).mtimeMs).toBe(before)
-    expect(h.processes[0]!.messages.filter(m => m.method === "session/set_mode")).toHaveLength(0)
+    expect(h.processes[0]!.messages.filter(m => m.method === "session/set_mode").map(m => m.params.sessionId)).toEqual([b.sessionId])
   } finally { await h.dispose() }
 })
 
