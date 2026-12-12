@@ -15,7 +15,7 @@ import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
-import { hasLostProcess, processFailed } from "./client-failure"
+import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 
@@ -641,6 +641,7 @@ export class ACPClient {
       }
     }
     this.pending.clear()
+    forgetLostPrompts(this)
     this.metadata.clear()
     this.promptCallbacks.clear()
     this.promptTokens.clear()
@@ -1346,6 +1347,8 @@ export class ACPClient {
 
       const id = this.nextId++
       const request: JsonRpcRequest = { jsonrpc: "2.0", id, method, params }
+      const sessionId = (params as { sessionId?: string })?.sessionId
+      if (method === "session/prompt" && sessionId) consumeLostPrompt(this, sessionId)
 
       const timer = timeoutMs > 0
         ? setTimeout(() => {
@@ -1373,7 +1376,7 @@ export class ACPClient {
           }, timeoutMs)
         : null
 
-      this.pending.set(id, { resolve, reject, method, timer, sessionId: (params as { sessionId?: string })?.sessionId })
+      this.pending.set(id, { resolve, reject, method, timer, sessionId })
 
       const line = JSON.stringify(request) + "\n"
       this.process!.stdin!.write(line)
