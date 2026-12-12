@@ -808,7 +808,7 @@ export class ACPClient {
         if (notifications === null) throw new KiroModeError()
         this.loadingSessions.add(session.sessionId)
         try {
-          for (const notification of notifications ?? []) this.handleNotification(notification)
+          for (const notification of notifications ?? []) this.handleLine(JSON.stringify(notification))
         } finally { this.loadingSessions.delete(session.sessionId) }
         if (this.newSessionRegistrations.get(session.sessionId) !== creation) throw new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON })
       }
