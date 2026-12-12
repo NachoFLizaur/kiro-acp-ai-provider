@@ -451,6 +451,7 @@ export class ACPClient {
   private ensureClientLock: Promise<void> = Promise.resolve()
 
   constructor(options: ACPClientOptions) {
+    if (options.engine !== undefined && options.engine !== "v2" && options.engine !== "v3") throw new TypeError("Engine must be v2 or v3")
     this.options = options
     observeEnvironment(this, () => this.options.env)
     this.engine = options.engine === "v3" ? v3Engine : v2Engine
