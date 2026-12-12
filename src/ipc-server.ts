@@ -332,6 +332,9 @@ class IPCServerImpl implements IPCServer {
     }
 
     let entry!: PendingCallEntry
+    const limit = this.callMs % 60_000 === 0
+      ? `${this.callMs / 60_000}-minute`
+      : this.callMs < 1_000 ? `${this.callMs}-millisecond` : `${this.callMs / 1_000}-second`
     const resultPromise = new Promise<ToolExecuteResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pendingCalls.get(callId) !== entry) return
@@ -340,7 +343,7 @@ class IPCServerImpl implements IPCServer {
         this.retireCall(callId)
         resolve({
           status: "error",
-          error: `Tool "${toolName}" did not finish within the ${this.callMs % 60_000 === 0 ? `${this.callMs / 60_000}-minute` : `${Math.round(this.callMs / 1_000)}-second`} tool time limit (mcpTimeout)`,
+          error: `Tool "${toolName}" did not finish within the ${limit} tool time limit (mcpTimeout)`,
           code: "TOOL_TIMEOUT",
         })
       }, this.callMs)
@@ -359,12 +362,12 @@ class IPCServerImpl implements IPCServer {
     }
     res.once("close", release)
 
-    const pendingCall: PendingToolCall = { callId, toolName, args }
-    this.laneRouter.route(pendingCall)
+    if (res.destroyed || req.socket.destroyed) release()
+    else this.laneRouter.route({ callId, toolName, args })
 
     const result = await resultPromise
     res.off("close", release)
-    if (!res.destroyed) respond(res, 200, result)
+    if (!res.destroyed && !req.socket.destroyed) respond(res, 200, result)
   }
 
   // -------------------------------------------------------------------------

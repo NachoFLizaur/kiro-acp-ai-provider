@@ -1,5 +1,6 @@
 import { describe, test, expect, afterEach, spyOn, jest, mock } from "bun:test"
 import { createConnection } from "node:net"
+import { EventEmitter } from "node:events"
 import {
   createIPCServer,
   type IPCServer,
@@ -66,14 +67,21 @@ describe("IPCServer", () => {
         server = createIPCServer({ callMs: retired === "expired" ? 20 : 1_000 })
         port = await server.start()
         const controller = new AbortController()
+        const router = server.getLaneRouter()
+        let routed!: () => void
+        let withdrawn!: () => void
+        const registered = new Promise<void>(resolve => { routed = resolve })
+        const released = new Promise<void>(resolve => { withdrawn = resolve })
+        const route = router.route.bind(router)
+        const withdraw = router.withdraw.bind(router)
+        const routeSpy = spyOn(router, "route").mockImplementation(call => { route(call); routed() })
+        const withdrawSpy = spyOn(router, "withdraw").mockImplementation(id => { withdraw(id); withdrawn() })
         const pending = fetch(`http://127.0.0.1:${port}/tool/pending`, {
           method: "POST", signal: controller.signal,
           headers: { Authorization: `Bearer ${server.getSecret()}`, "Content-Type": "application/json" },
           body: JSON.stringify({ callId: "buffered", toolName: "bash", args: {} }),
         }).then(response => response.json(), () => undefined)
-        for (let i = 0; i < 50 && server.getPendingCount() === 0; i++) {
-          await new Promise(resolve => setTimeout(resolve, 1))
-        }
+        await registered
         expect(server.getLaneRouter().getBufferedCallCount()).toBe(1)
         expect(server.hasPendingCall("buffered")).toBe(true)
         if (retired === "closed") controller.abort()
@@ -83,9 +91,9 @@ describe("IPCServer", () => {
           server.resolveToolResult({ callId: "buffered", result: "done" })
         }
         await pending
-        for (let i = 0; i < 50 && server.getPendingCount(); i++) {
-          await new Promise(resolve => setTimeout(resolve, 1))
-        }
+        await released
+        routeSpy.mockRestore()
+        withdrawSpy.mockRestore()
         expect(server.getPendingCount()).toBe(0)
         expect(server.hasPendingCall("buffered")).toBe(false)
         expect(server.getLaneRouter().getBufferedCallCount()).toBe(0)
@@ -94,7 +102,7 @@ describe("IPCServer", () => {
         expect(delivered).not.toHaveBeenCalled()
       })
     }
-    for (const [callMs, label] of [[60_000, "1-minute"], [61_000, "61-second"], [90_000, "90-second"]] as const) {
+    for (const [callMs, label] of [[20, "20-millisecond"], [60_000, "1-minute"], [61_000, "61-second"], [90_000, "90-second"]] as const) {
       test(`formats the ${callMs} ms limit as ${label}`, async () => {
         server = createIPCServer({ callMs })
         port = await server.start()
@@ -153,7 +161,7 @@ describe("IPCServer", () => {
       }, server.getSecret())
       expect(response.body).toEqual({
         status: "error", code: "TOOL_TIMEOUT",
-        error: 'Tool "bash" did not finish within the 0-second tool time limit (mcpTimeout)',
+        error: 'Tool "bash" did not finish within the 20-millisecond tool time limit (mcpTimeout)',
       })
       expect(server.getPendingCount()).toBe(0)
       expect(server.hasRetiredCall("limited")).toBe(true)
@@ -163,6 +171,33 @@ describe("IPCServer", () => {
       await server.stop()
       expect(server.hasRetiredCall("limited")).toBe(false)
     })
+
+    for (const destroyed of ["response", "socket"]) {
+      test(`does not route a call when its ${destroyed} closed while reading the body`, async () => {
+        server = createIPCServer()
+        const req = Object.assign(new EventEmitter(), { socket: { destroyed: false } })
+        const res = Object.assign(new EventEmitter(), { destroyed: false, writeHead: mock(), end: mock() })
+        const routed = mock(() => {})
+        server.getLaneRouter().register("disconnected", routed)
+        const pending = (server as any).handleToolPending(req, res)
+        req.emit("data", Buffer.from(JSON.stringify({ callId: "disconnected", toolName: "bash" })))
+        req.emit("end")
+        if (destroyed === "response") res.destroyed = true
+        else req.socket.destroyed = true
+        res.emit("close")
+        await Promise.resolve()
+        try {
+          expect(server.getPendingCount()).toBe(0)
+          expect(routed).not.toHaveBeenCalled()
+          expect(server.hasRetiredCall("disconnected")).toBe(true)
+          await pending
+          expect(res.writeHead).not.toHaveBeenCalled()
+        } finally {
+          await server.stop()
+          await pending
+        }
+      })
+    }
 
     test("bounds the record of retired call ids", async () => {
       server = createIPCServer({ callMs: 1 })

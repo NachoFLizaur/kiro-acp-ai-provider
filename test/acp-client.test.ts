@@ -1578,7 +1578,7 @@ describe("ACPClient start() process calls", () => {
       })
       expect(await response.json()).toEqual({
         status: "error", code: "TOOL_TIMEOUT",
-        error: 'Tool "bash" did not finish within the 0-second tool time limit (mcpTimeout)',
+        error: 'Tool "bash" did not finish within the 20-millisecond tool time limit (mcpTimeout)',
       })
       expect(ipc.hasRetiredCall("short-call")).toBe(true)
     } finally {
