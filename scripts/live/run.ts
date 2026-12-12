@@ -1,9 +1,9 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { spawn } from "node:child_process"
 import { cases } from "./cases"
-import { buildEnvironment, cleanupScratch, runPreflight, snapshotConfiguration } from "./safety"
+import { buildEnvironment, cleanupScratch, createScratch, runPreflight, snapshotConfiguration } from "./safety"
 import { runChecks, type Options, type Report } from "./harness"
 
 export function parse(args: string[]): Options {
@@ -67,8 +67,7 @@ async function main(): Promise<void> {
   if (existsSync(reportPath)) throw new Error("Report file already exists; choose a new --report file")
   const home = homedir()
   const before = snapshotConfiguration(home)
-  const scratch = mkdtempSync(join(tmpdir(), "kiro-live-"))
-  chmodSync(scratch, 0o700)
+  const scratch = createScratch(tmpdir())
   let child: ReturnType<typeof spawn> | undefined
   const killGroup = () => { if (child?.pid) { try { process.kill(-child.pid, "SIGKILL") } catch {} } }
   const interrupted = new AbortController()
@@ -86,7 +85,6 @@ async function main(): Promise<void> {
       return sdk.verifyAuthAsync({ fresh: true })
     }, interrupted.signal)
     if (!auth.installed || !auth.authenticated || auth.inconclusive) throw new Error("Existing login required: kiro-cli whoami did not confirm an account; log in normally outside this runner")
-    writeFileSync(join(scratch, "owner.pid"), String(process.pid), { mode: 0o600 })
     for (const name of ["project", "bin", "data", "config", "cache", "state", "tmp"]) mkdirSync(join(scratch, name), { mode: 0o700 })
     const wrapper = join(scratch, "bin", "kiro-cli")
     writeFileSync(wrapper, `#!/bin/sh

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
-import { lstatSync, readFileSync, readdirSync, readlinkSync, rmSync } from "node:fs"
-import { join } from "node:path"
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { basename, join } from "node:path"
 
 /** Wait for login preparation without allowing an interrupted run to start a worker. */
 export async function runPreflight<T>(prepare: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -13,6 +13,21 @@ export async function runPreflight<T>(prepare: () => Promise<T>, signal: AbortSi
     signal.throwIfAborted()
     return result
   } finally { signal.removeEventListener("abort", onAbort) }
+}
+
+/** Publish a scratch directory with its owner recorded before concurrent cleanup can see it. */
+export function createScratch(parent: string): string {
+  const staging = mkdtempSync(join(parent, ".kiro-live-"))
+  try {
+    chmodSync(staging, 0o700)
+    writeFileSync(join(staging, "owner.pid"), String(process.pid), { mode: 0o600, flag: "wx" })
+    const scratch = join(parent, basename(staging).slice(1))
+    renameSync(staging, scratch)
+    return scratch
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true })
+    throw error
+  }
 }
 
 /** Build SDK isolation without replacing the account's HOME or copying login files. */

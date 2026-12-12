@@ -103,8 +103,12 @@ checks detect configuration changes; they do not sandbox the CLI's account.
 At live startup, leftover `kiro-live-*` regular directories under the temporary
 directory are removed. Symlink roots and other prefixes are left alone, nested
 links are not followed, and an active owner PID is preserved. Dry runs do not
-perform cleanup. Normal exit and interrupts remove the current scratch directory;
-SIGKILL can leave it for the next live startup. No login copies are created.
+perform cleanup. Before login preflight, scratch ownership is recorded in a hidden
+staging directory and published by atomic rename, so another run cannot delete it
+while login is pending. Normal exit and interrupts remove the current scratch directory;
+SIGKILL can leave published scratch for the next live startup. An unpublished
+`.kiro-live-*` staging directory is left alone; remove it manually only when no
+runner is active. No login copies are created.
 
 The PATH guard permits only ACP, version and whoami commands and refuses all
 settings commands, login, logout and updates. It does not change permissions or
