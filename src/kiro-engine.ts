@@ -14,7 +14,7 @@ export interface KiroEngine {
   agentConfig(options: { name: string; prompt?: string; model?: string }): Record<string, unknown>
   newSessionParams(cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
   loadParams(sessionId: string, cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
-  isMissingSession(error: unknown, sessionId: string): boolean
+  canReplayAfterLoad(error: unknown): boolean
   isHeldElsewhere(error: unknown): boolean
   stallLog(logDir?: string): { path: string; format: "text" | "jsonl" } | undefined
   checkSessionMode(session: ACPSession, agentName?: string): void
@@ -100,7 +100,7 @@ export const v2Engine: KiroEngine = {
   agentConfig: generateToollessAgentConfig,
   newSessionParams(cwd, mcpServers) { return { cwd, mcpServers } },
   loadParams(sessionId, cwd, mcpServers) { return { sessionId, cwd, mcpServers } },
-  isMissingSession() { return true },
+  canReplayAfterLoad() { return true },
   isHeldElsewhere() { return false },
   stallLog() { return { path: kiroChatLogPath(), format: "text" } },
   checkSessionMode() {},
@@ -137,13 +137,7 @@ export const v3Engine: KiroEngine = {
       ...(agentName ? { modeId: agentName } : {}), requireExisting: true,
     } } }
   },
-  isMissingSession(error, sessionId) {
-    if (error instanceof KiroModeError || error instanceof KiroACPConnectionError) return false
-    const response = error as { code?: unknown; message?: unknown; data?: { errorType?: unknown } } | null
-    if (response?.code === -32000 && response.data?.errorType === "SessionNotFoundError") return true
-    if (typeof response?.message === "string" && /not found/i.test(response.message)) return true
-    return true
-  },
+  canReplayAfterLoad(error) { return !(error instanceof KiroACPConnectionError) },
   isHeldElsewhere(error) {
     if (typeof error !== "object" || error === null) return false
     const response = error as { code?: unknown; data?: { errorType?: unknown } }
