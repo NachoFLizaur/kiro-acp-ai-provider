@@ -122,6 +122,8 @@ When the provider receives an `x-parent-session-id` header (indicating a subagen
 
 Each distinct child host session id in `x-opencode-session-id` gets its own process, even when children share a parent affinity.
 
+Identity-bearing continuations stay with their host or affinity. A unique anonymous tool-call ID can resume its turn without a digest. When several turns claim the same ID, the normalized-prefix digest must identify exactly one; ambiguous matches are refused.
+
 ### Cancelling a turn
 
 Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open or held turn for that id.
@@ -278,6 +280,8 @@ failures remain fail-soft and do not change the turn result.
 ## Tools
 
 Tools work through the standard AI SDK contract. The provider includes an MCP bridge that reads tool definitions from a JSON file and relays calls to your application via IPC. Pass custom tools through the AI SDK as usual; the provider handles the MCP bridge plumbing.
+
+Both engines send `tools/list_changed` only when tool definitions change. Rewriting a tools file with unchanged definitions does not send another notification.
 
 Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
 
