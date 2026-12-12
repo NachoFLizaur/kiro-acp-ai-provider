@@ -13,6 +13,7 @@ import * as http from "node:http"
 import type * as net from "node:net"
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { LaneRouter } from "./lane-router"
+import { deriveToolTimeLimits } from "./tool-time-limit"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -51,6 +52,7 @@ export interface ToolExecuteResponse {
 
 export interface IPCServerOptions {
   host?: string
+  callMs?: number
 }
 
 export interface IPCServer {
@@ -59,6 +61,10 @@ export interface IPCServer {
   getPort(): number | null
   getSecret(): string
   getPendingCount(): number
+  hasPendingCall(callId: string): boolean
+  hasRetiredCall(callId: string): boolean
+  retireCall(callId: string): void
+  getRetiredCallIds(): readonly string[]
   getLaneRouter(): LaneRouter
   resolveToolResult(request: ToolResultRequest): void
 }
@@ -106,21 +112,24 @@ interface PendingCallEntry {
   timer: ReturnType<typeof setTimeout>
 }
 
-const PENDING_CALL_TIMEOUT_MS = 300_000
 const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
 const MAX_PENDING_CALLS = 1_000
+const MAX_RETIRED_CALL_IDS = 1_000
 
 class IPCServerImpl implements IPCServer {
   private server: http.Server | null = null
   private port: number | null = null
   private readonly host: string
+  private readonly callMs: number
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
+  private readonly retiredCallIds = new Set<string>()
   private readonly laneRouter = new LaneRouter()
   private readonly secret: string
 
   constructor(options: IPCServerOptions = {}) {
     this.host = options.host ?? "127.0.0.1"
+    this.callMs = options.callMs ?? deriveToolTimeLimits().callMs
     this.secret = randomBytes(32).toString("hex")
   }
 
@@ -162,6 +171,7 @@ class IPCServerImpl implements IPCServer {
       })
     }
     this.pendingCalls.clear()
+    this.retiredCallIds.clear()
     this.laneRouter.clear()
 
     if (this.server) {
@@ -190,6 +200,25 @@ class IPCServerImpl implements IPCServer {
     return this.pendingCalls.size
   }
 
+  hasPendingCall(callId: string): boolean {
+    return this.pendingCalls.has(callId)
+  }
+
+  hasRetiredCall(callId: string): boolean {
+    return this.retiredCallIds.has(callId)
+  }
+
+  retireCall(callId: string): void {
+    this.retiredCallIds.add(callId)
+    if (this.retiredCallIds.size > MAX_RETIRED_CALL_IDS) {
+      this.retiredCallIds.delete(this.retiredCallIds.values().next().value!)
+    }
+  }
+
+  getRetiredCallIds(): readonly string[] {
+    return [...this.retiredCallIds]
+  }
+
   getLaneRouter(): LaneRouter {
     return this.laneRouter
   }
@@ -201,6 +230,7 @@ class IPCServerImpl implements IPCServer {
 
     clearTimeout(pending.timer)
     this.pendingCalls.delete(callId)
+    this.laneRouter.withdraw(callId)
 
     pending.resolve({
       status: isError ? "error" : "success",
@@ -301,24 +331,43 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
+    let entry!: PendingCallEntry
+    const limit = this.callMs % 60_000 === 0
+      ? `${this.callMs / 60_000}-minute`
+      : this.callMs < 1_000 ? `${this.callMs}-millisecond` : `${this.callMs / 1_000}-second`
     const resultPromise = new Promise<ToolExecuteResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
+        if (this.pendingCalls.get(callId) !== entry) return
         this.pendingCalls.delete(callId)
+        this.laneRouter.withdraw(callId)
+        this.retireCall(callId)
         resolve({
           status: "error",
-          error: "Tool call timed out waiting for result from harness",
+          error: `Tool "${toolName}" did not finish within the ${limit} tool time limit (mcpTimeout)`,
           code: "TOOL_TIMEOUT",
         })
-      }, PENDING_CALL_TIMEOUT_MS)
+      }, this.callMs)
 
-      this.pendingCalls.set(callId, { resolve, reject, toolName, timer })
+      entry = { resolve, reject, toolName, timer }
+      this.pendingCalls.set(callId, entry)
     })
 
-    const pendingCall: PendingToolCall = { callId, toolName, args }
-    this.laneRouter.route(pendingCall)
+    const release = (): void => {
+      if (this.pendingCalls.get(callId) !== entry) return
+      clearTimeout(entry.timer)
+      this.pendingCalls.delete(callId)
+      this.laneRouter.withdraw(callId)
+      this.retireCall(callId)
+      entry.resolve({ status: "error", code: "TOOL_CANCELLED", error: "Bridge request closed" })
+    }
+    res.once("close", release)
+
+    if (res.destroyed || req.socket.destroyed) release()
+    else this.laneRouter.route({ callId, toolName, args })
 
     const result = await resultPromise
-    respond(res, 200, result)
+    res.off("close", release)
+    if (!res.destroyed && !req.socket.destroyed) respond(res, 200, result)
   }
 
   // -------------------------------------------------------------------------
@@ -363,6 +412,7 @@ class IPCServerImpl implements IPCServer {
 
     clearTimeout(pending.timer)
     this.pendingCalls.delete(body.callId)
+    this.laneRouter.withdraw(body.callId)
 
     pending.resolve({
       status: body.isError ? "error" : "success",
@@ -399,6 +449,8 @@ class IPCServerImpl implements IPCServer {
     if (pending) {
       clearTimeout(pending.timer)
       this.pendingCalls.delete(body.callId)
+      this.laneRouter.withdraw(body.callId)
+      this.retireCall(body.callId)
       pending.resolve({
         status: "error",
         error: "Tool execution was cancelled",

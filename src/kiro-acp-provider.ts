@@ -31,7 +31,7 @@ export interface KiroACPProviderSettings {
   effort?: KiroEffort
   /** Explicit per-model efforts keyed by model id. */
   efforts?: Record<string, KiroEffort>
-  /** MCP tool call timeout in minutes. Default: 30. */
+  /** Time limit for one tool call, in minutes (default: 45). */
   mcpTimeout?: number
   /**
    * Stall watchdog: how long kiro-cli may stay silent during a turn before

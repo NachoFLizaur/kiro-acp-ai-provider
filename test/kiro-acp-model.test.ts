@@ -6,6 +6,7 @@ import type { ACPClient, ACPSession, SessionUpdate, PromptOptions } from "../src
 import { InstructionDeliveryLedger, INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT, type InstructionDeliveryToken } from "../src/delivery-ledger"
 import type { IPCServer, PendingToolCall, ToolResultRequest } from "../src/ipc-server"
 import { LaneRouter } from "../src/lane-router"
+import { deriveToolTimeLimits } from "../src/tool-time-limit"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes, persistSession } from "../src/session-storage"
 import { hashPromptMessages } from "../src/session-affinity"
 import type {
@@ -50,6 +51,10 @@ function createMockIPCServer(overrides: Partial<IPCServer> = {}): IPCServer {
     stop: mock(() => Promise.resolve()),
     getPort: mock(() => null),
     getPendingCount: mock(() => 0),
+    hasPendingCall: mock(() => true),
+    hasRetiredCall: mock(() => false),
+    retireCall: mock(() => {}),
+    getRetiredCallIds: mock(() => []),
     getLaneRouter: mock(() => new LaneRouter()),
     resolveToolResult: mock(() => {}),
     ...overrides,
@@ -72,6 +77,7 @@ function createMockClient(
   let ensureClientLock: Promise<void> = Promise.resolve()
   return {
     startedToolless: false,
+    toolTimeLimits: deriveToolTimeLimits(),
     withEnsureClientLock: mock(async <T,>(fn: () => Promise<T>): Promise<T> => {
       const previousLock = ensureClientLock
       let releaseLock!: () => void
@@ -7257,7 +7263,7 @@ describe("stall notice", () => {
 
 describe("isolated subagent client idle cleanup", () => {
   const IDLE_MS = 180_000
-  const PENDING_IDLE_MS = 1_800_000
+  const PENDING_IDLE_MS = deriveToolTimeLimits().holdMs
   const tool: LanguageModelV3FunctionTool = { type: "function", name: "bash", inputSchema: { type: "object" } }
   let testDir: string
   let originalXdgDataHome: string | undefined
@@ -7300,7 +7306,7 @@ describe("isolated subagent client idle cleanup", () => {
     } as unknown as Partial<ACPClient>)
     const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client: main, stall: { afterMs: 0 } })
     models.push(model)
-    return { model, child }
+    return { model, child, main }
   }
 
   async function flushMicrotasks(): Promise<void> {
@@ -7367,6 +7373,451 @@ describe("isolated subagent client idle cleanup", () => {
     jest.advanceTimersByTime(IDLE_MS)
     expect(child.stop).not.toHaveBeenCalled()
     jest.advanceTimersByTime(PENDING_IDLE_MS - IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  function resultOptions() {
+    const options = childOptions()
+    options.prompt.push(
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "tc-long", toolName: "bash", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "tc-long", toolName: "bash", output: { type: "text", value: "done" } }] },
+    )
+    return options
+  }
+
+  test("keeps a live turn registered throughout a resumed segment", async () => {
+    const { model, resolve } = pendingFixture()
+    await drainToolCalls(model)
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const turn = entry.model.pendingTurns.get("sess-1")
+    const parts = collectStream((await model.doStream(resultOptions())).stream)
+    try {
+      expect(entry.model.pendingTurns.get("sess-1")).toBe(turn)
+    } finally {
+      resolve({ stopReason: "end_turn" })
+      await parts
+    }
+    expect(entry.model.pendingTurns.size).toBe(0)
+  })
+
+  async function expiredFixture(withRetry = false) {
+    let update!: PromptOptions["onUpdate"]
+    let lane!: LaneRouter
+    let settle!: (value: { stopReason: string }) => void
+    const ipc = createMockIPCServer({
+      hasRetiredCall: mock(id => id === "tc-long"),
+      getRetiredCallIds: mock(() => ["tc-long"]),
+    })
+    let metadata = { sessionId: "sess-1", contextUsagePercentage: 10, turnDurationMs: 25 }
+    let prompts = 0
+    const result = fixture((opts, router) => {
+      if (++prompts > 1) return Promise.resolve({ stopReason: "end_turn" })
+      update = opts.onUpdate
+      lane = router
+      router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { settle = resolve })
+    }, {
+      getIPCServer: mock(() => ipc),
+      getMetadata: mock(() => metadata),
+    })
+    await drainToolCalls(result.model)
+    if (withRetry) {
+      lane.route({ callId: "tc-retry", toolName: "bash", args: {} })
+      update({ sessionUpdate: "agent_thought_chunk", content: { text: "The retry failed too." } })
+    }
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "The tool hit the time limit." } })
+    settle({ stopReason: "max_tokens" })
+    await flushMicrotasks()
+    metadata = { sessionId: "sess-1", contextUsagePercentage: 90, turnDurationMs: 99 }
+    const entry = [...(Reflect.get(result.model, "subClients") as Map<string, any>).values()][0]
+    return { ...result, ipc, entry }
+  }
+
+  test("drops carried tool calls when replaying a settled turn", async () => {
+    const { model, child, ipc, entry } = await expiredFixture(true)
+    const parts = await collectStream((await model.doStream(resultOptions())).stream)
+    expect(parts.some(part => part.type === "tool-call" || part.type.startsWith("tool-input"))).toBe(false)
+    expect(parts.filter(part => part.type === "reasoning-delta" || part.type === "text-delta").map(part => part.delta))
+      .toEqual(["The retry failed too.", "The tool hit the time limit."])
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+    expect(ipc.resolveToolResult).not.toHaveBeenCalled()
+    expect(entry.model.pendingTurns.size).toBe(0)
+  })
+
+  test("does not stop an isolated client when the parent client stops", async () => {
+    const { model, main, child, resolve } = pendingFixture()
+    await drainToolCalls(model)
+    await main.stop()
+    expect(child.stop).not.toHaveBeenCalled()
+    expect((Reflect.get(model, "subClients") as Map<string, unknown>).size).toBe(1)
+    resolve({ stopReason: "end_turn" })
+    await flushMicrotasks()
+  })
+
+  test("does not discard a live turn when a fresh prompt reuses its session", async () => {
+    const ends: Array<(value: { stopReason: string }) => void> = []
+    const { model } = fixture((_opts, router) => {
+      if (ends.length === 0) router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { ends.push(resolve) })
+    })
+    await drainToolCalls(model)
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const turn = entry.model.pendingTurns.get("sess-1")
+    const parts = collectStream((await model.doStream(childOptions())).stream)
+    try {
+      expect(entry.model.pendingTurns.get("sess-1")).toBe(turn)
+    } finally {
+      for (const end of ends) end({ stopReason: "end_turn" })
+      await parts
+    }
+  })
+
+  for (const image of [false, true]) {
+    test(`ignores a late ${image ? "image" : "text"} result after an expired turn settles`, async () => {
+      const { model, child, ipc, entry } = await expiredFixture()
+      expect(entry.model.pendingTurns.size).toBe(1)
+      const options = resultOptions()
+      if (image) {
+        options.prompt[options.prompt.length - 1] = {
+          role: "tool", content: [{ type: "tool-result", toolCallId: "tc-long", toolName: "bash", output: {
+            type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }],
+          } }],
+        }
+      }
+      const parts = await collectStream((await model.doStream(options)).stream)
+      expect(child.prompt).toHaveBeenCalledTimes(1)
+      expect(child.setPromptCallback).not.toHaveBeenCalled()
+      expect(ipc.resolveToolResult).not.toHaveBeenCalled()
+      expect(parts.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["The tool hit the time limit."])
+      const finish = parts.find(p => p.type === "finish")!
+      expect(finish.finishReason).toEqual({ unified: "length", raw: "max_tokens" })
+      expect(finish.usage.inputTokens.total).toBeLessThan(100_000)
+      expect(finish.providerMetadata?.kiro?.turnDurationMs).toBe(25)
+      expect(entry.model.pendingTurns.size).toBe(0)
+      const next = await collectStream((await model.doStream(childOptions())).stream)
+      expect(next.some(p => p.type === "error")).toBe(false)
+      expect(child.prompt).toHaveBeenCalledTimes(2)
+    })
+  }
+
+  test("overwrites an expired settled turn on the session's next prompt", async () => {
+    const { model, child, entry } = await expiredFixture()
+    expect(entry.model.pendingTurns.size).toBe(1)
+    const next = await collectStream((await model.doStream(childOptions())).stream)
+    expect(next.some(p => p.type === "error")).toBe(false)
+    expect(child.prompt).toHaveBeenCalledTimes(2)
+    expect(entry.model.pendingTurns.size).toBe(0)
+  })
+
+  test("ignores an expired image result while the ACP turn is still running", async () => {
+    let settle!: (value: { stopReason: string }) => void
+    const ipc = createMockIPCServer({ hasRetiredCall: mock(() => true) })
+    const { model, child } = fixture((_opts, router) => {
+      router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { settle = resolve })
+    }, { getIPCServer: mock(() => ipc) })
+    await drainToolCalls(model)
+    const options = resultOptions()
+    options.prompt[options.prompt.length - 1] = {
+      role: "tool", content: [{ type: "tool-result", toolCallId: "tc-long", toolName: "bash", output: {
+        type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }],
+      } }],
+    }
+    const parts = collectStream((await model.doStream(options)).stream)
+    settle({ stopReason: "end_turn" })
+    expect((await parts).some(p => p.type === "error")).toBe(false)
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+    expect(ipc.resolveToolResult).not.toHaveBeenCalled()
+  })
+
+  test("releases expired settled turns at the isolated client's hold deadline", async () => {
+    const { child, entry } = await expiredFixture()
+    jest.advanceTimersByTime(PENDING_IDLE_MS - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+    expect(entry.model.pendingTurns.size).toBe(0)
+  })
+
+  test("releases an expired settled turn on isolated shutdown", async () => {
+    const { model, entry } = await expiredFixture()
+    await model.shutdownSubClients()
+    expect(entry.model.pendingTurns.size).toBe(0)
+  })
+
+  for (const media of ["text", "image", "attached image"]) {
+    test(`finishes locally for a late ${media} result after the isolated client stops`, async () => {
+      const { model, child, main } = await expiredFixture()
+      jest.advanceTimersByTime(PENDING_IDLE_MS)
+      expect(child.stop).toHaveBeenCalledTimes(1)
+      const options = resultOptions()
+      if (media === "image") {
+        options.prompt[options.prompt.length - 1] = { role: "tool", content: [{
+          type: "tool-result", toolCallId: "tc-long", toolName: "bash",
+          output: { type: "content", value: [{ type: "image-data", data: "aW1n", mediaType: "image/png" }] },
+        }] }
+      } else if (media === "attached image") {
+        options.prompt.push({ role: "user", content: [
+          { type: "text", text: "Attached media from tool result:" },
+          { type: "file", data: "aW1n", mediaType: "image/png" },
+        ] })
+      }
+      const parts = await collectStream((await model.doStream(options)).stream)
+      expect(main.clone).toHaveBeenCalledTimes(1)
+      expect(child.prompt).toHaveBeenCalledTimes(1)
+      expect(parts.map(part => part.type)).toEqual(["stream-start", "finish"])
+    })
+  }
+
+  test("bounds retired ids retained after isolated clients stop", async () => {
+    const { model, ipc } = await expiredFixture()
+    const ids = Array.from({ length: 1_100 }, (_, i) => `retired-${i}`)
+    ipc.getRetiredCallIds = mock(() => ids)
+    jest.advanceTimersByTime(PENDING_IDLE_MS)
+    const remembered = Reflect.get(model, "retiredCallIds") as Set<string>
+    expect(remembered.size).toBe(1_000)
+    expect(remembered.has("retired-0")).toBe(false)
+    expect(remembered.has("retired-1099")).toBe(true)
+  })
+
+  for (const media of ["text", "image", "attached image"]) {
+    test(`finishes locally for a late ${media} result after its retained turn was evicted`, async () => {
+      let settle!: (value: { stopReason: string }) => void
+      let sessions = 0
+      const ipc = createMockIPCServer({ hasRetiredCall: mock(id => id.startsWith("expired-")) })
+      const { model, child } = fixture((_opts, router) => {
+        if (sessions > 65) return Promise.resolve({ stopReason: "end_turn" })
+        router.route({ callId: `expired-${sessions}`, toolName: "bash", args: {} })
+        return new Promise(resolve => { settle = resolve })
+      }, {
+        getIPCServer: mock(() => ipc),
+        loadSession: mock(async () => { throw new Error("not found") }),
+        createSessionWithToolsPath: mock(async () => ({
+          sessionId: `session-${++sessions}`,
+          modes: { currentModeId: "agent", availableModes: [] },
+          models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
+        })),
+      })
+      for (let i = 0; i < 65; i++) {
+        await drainToolCalls(model)
+        settle({ stopReason: "end_turn" })
+        await flushMicrotasks()
+      }
+      const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+      expect(entry.model.pendingTurns.size).toBe(64)
+      expect(entry.model.pendingTurns.has("session-1")).toBe(false)
+      const options = resultOptions()
+      const output: LanguageModelV3ToolResultOutput = media === "image"
+        ? { type: "content", value: [
+            { type: "text", text: "late-output-must-not-be-sent" },
+            { type: "image-data", data: "aW1n", mediaType: "image/png" },
+          ] }
+        : { type: "text", value: media === "attached image"
+            ? "Media attached in the following user message." : "late-output-must-not-be-sent" }
+      options.prompt.push(
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "expired-1", toolName: "bash", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "expired-1", toolName: "bash", output }] },
+      )
+      if (media === "attached image") {
+        options.prompt.push({ role: "user", content: [
+          { type: "text", text: "Attached media from tool result:" },
+          { type: "file", data: "aW1n", mediaType: "image/png" },
+        ] })
+      }
+      const parts = await collectStream((await model.doStream(options)).stream)
+      expect(child.prompt).toHaveBeenCalledTimes(65)
+      expect(child.createSessionWithToolsPath).toHaveBeenCalledTimes(65)
+      expect(parts.find(part => part.type === "finish")?.finishReason.unified).toBe("stop")
+      expect(ipc.resolveToolResult).not.toHaveBeenCalled()
+    })
+  }
+
+  test("starts fresh when a genuine user follows expired tool history", async () => {
+    const ipc = createMockIPCServer({ hasRetiredCall: mock(() => true) })
+    const { model, child } = fixture(async opts => {
+      opts.onUpdate({ sessionUpdate: "agent_message_chunk", content: { text: "new reply" } })
+      return { stopReason: "end_turn" }
+    }, { getIPCServer: mock(() => ipc) })
+    const options = resultOptions()
+    options.prompt.push({ role: "user", content: [{ type: "text", text: "new question" }] })
+    const parts = await collectStream((await model.doStream(options)).stream)
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+    expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(["new reply"])
+  })
+
+  test("starts fresh when trailing results include a non-expired call", async () => {
+    const ipc = createMockIPCServer({ hasRetiredCall: mock(id => id === "expired-1") })
+    const { model, child } = fixture(async () => ({ stopReason: "end_turn" }), { getIPCServer: mock(() => ipc) })
+    const options = resultOptions()
+    options.prompt.push({ role: "tool", content: [{
+      type: "tool-result", toolCallId: "expired-1", toolName: "bash", output: { type: "text", value: "late" },
+    }] })
+    await collectStream((await model.doStream(options)).stream)
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+  })
+
+  test("replays the reply to a tool error when the host resumes", async () => {
+    let update!: PromptOptions["onUpdate"]
+    let settle!: (value: { stopReason: string }) => void
+    const { model, child } = fixture((opts, router) => {
+      update = opts.onUpdate
+      router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { settle = resolve })
+    })
+    await drainToolCalls(model)
+    update({ sessionUpdate: "agent_thought_chunk", content: { text: "The tool failed." } })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "That call hit the time limit." } })
+    const result = await model.doStream(resultOptions())
+    const partsPromise = collectStream(result.stream)
+    settle({ stopReason: "end_turn" })
+    const parts = await partsPromise
+    expect(parts.filter(p => p.type === "reasoning-delta" || p.type === "text-delta").map(p => p.delta))
+      .toEqual(["The tool failed.", "That call hit the time limit."])
+    expect(child.prompt).toHaveBeenCalledTimes(1)
+  })
+
+  test("replays a retried tool call and keeps later text for the next segment", async () => {
+    let update!: PromptOptions["onUpdate"]
+    let router!: LaneRouter
+    const { model } = fixture((opts, lane) => {
+      update = opts.onUpdate
+      router = lane
+      lane.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    })
+    await drainToolCalls(model)
+    router.route({ callId: "tc-retry", toolName: "bash", args: { command: "retry" } })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "After retry" } })
+    const result = await model.doStream(resultOptions())
+    const parts = await collectStream(result.stream)
+    expect(parts.filter(p => p.type === "tool-call").map(p => p.toolCallId)).toEqual(["tc-retry"])
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const turn = [...entry.model.pendingTurns.values()][0] as any
+    expect(turn.carry.events).toEqual([
+      { type: "update", update: { sessionUpdate: "agent_message_chunk", content: { text: "After retry" } } },
+    ])
+  })
+
+  for (const retired of ["expired", "closed", "during debounce", "before prompt settles"]) {
+    test(`drops a carried retry retired ${retired} while the ACP turn is running`, async () => {
+      const active = new Set(["tc-long", "tc-retry"])
+      const ipc = createMockIPCServer({
+        hasPendingCall: mock(id => active.has(id)),
+        hasRetiredCall: mock(id => retired === "expired" && !active.has(id)),
+      })
+      let router!: LaneRouter
+      let settle!: (value: { stopReason: string }) => void
+      const { model, child } = fixture((_opts, lane) => {
+        router = lane
+        lane.route({ callId: "tc-long", toolName: "bash", args: {} })
+        return new Promise(resolve => { settle = resolve })
+      }, { getIPCServer: mock(() => ipc) })
+      await drainToolCalls(model)
+      router.route({ callId: "tc-retry", toolName: "bash", args: { command: "write" } })
+      if (retired === "expired" || retired === "closed") active.delete("tc-retry")
+      const parts = collectStream((await model.doStream(resultOptions())).stream)
+      active.delete("tc-retry")
+      await flushMicrotasks()
+      if (retired !== "before prompt settles") jest.advanceTimersByTime(100)
+      settle({ stopReason: "end_turn" })
+      const emitted = await parts
+      expect(emitted.some(part => part.type === "tool-call" || part.type.startsWith("tool-input"))).toBe(false)
+      expect(child.prompt).toHaveBeenCalledTimes(1)
+    })
+  }
+
+  test("correlates a retry to its closed session beside another session", async () => {
+    let update!: PromptOptions["onUpdate"]
+    let router!: LaneRouter
+    let sessionId = ""
+    const { model } = fixture((opts, lane) => {
+      update = opts.onUpdate
+      router = lane
+      sessionId = opts.sessionId
+      lane.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    })
+    await drainToolCalls(model)
+    const other = mock(() => {})
+    router.register("another-session", other)
+    router.route({ callId: "tc-retry", toolName: "bash", args: { command: "retry" } })
+    update({ sessionUpdate: "tool_call", toolCallId: "acp-retry", title: "Running: @tools/bash", rawInput: { command: "retry" } })
+    expect(router.getBufferedCallCount()).toBe(0)
+    jest.advanceTimersByTime(2_100)
+    expect(other).not.toHaveBeenCalled()
+    const result = await model.doStream(resultOptions())
+    const parts = collectStream(result.stream)
+    await flushMicrotasks()
+    jest.advanceTimersByTime(100)
+    expect((await parts).filter(p => p.type === "tool-call").map(p => p.toolCallId)).toEqual(["tc-retry"])
+    expect(sessionId).not.toBe("another-session")
+  })
+
+  test("merges carried chunks without dropping a reply after many thought chunks", async () => {
+    let update!: PromptOptions["onUpdate"]
+    let settle!: (value: { stopReason: string }) => void
+    const { model } = fixture((opts, router) => {
+      update = opts.onUpdate
+      router.route({ callId: "tc-long", toolName: "bash", args: {} })
+      return new Promise(resolve => { settle = resolve })
+    })
+    await drainToolCalls(model)
+    for (let i = 0; i < 300; i++) update({ sessionUpdate: "agent_thought_chunk", content: { text: "x" } })
+    update({ sessionUpdate: "agent_message_chunk", content: { text: "reply" } })
+    const entry = [...(Reflect.get(model, "subClients") as Map<string, any>).values()][0]
+    const turn = [...entry.model.pendingTurns.values()][0] as any
+    expect(turn.carry.events).toHaveLength(2)
+    expect(turn.carry.chars).toBe(305)
+    const parts = collectStream((await model.doStream(resultOptions())).stream)
+    settle({ stopReason: "end_turn" })
+    expect((await parts).filter(p => p.type === "reasoning-delta" || p.type === "text-delta").map(p => p.delta))
+      .toEqual(["x".repeat(300), "reply"])
+  })
+
+  for (const chunkSize of [100_000, 300_000]) {
+    test(`keeps a contiguous carried prefix and reports truncation for ${chunkSize}-character chunks`, async () => {
+      let update!: PromptOptions["onUpdate"]
+      let settle!: (value: { stopReason: string }) => void
+      const { model } = fixture((opts, router) => {
+        update = opts.onUpdate
+        router.route({ callId: "tc-long", toolName: "bash", args: {} })
+        return new Promise(resolve => { settle = resolve })
+      })
+      await drainToolCalls(model)
+      for (let i = 0; i < 3; i++) update({ sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(chunkSize) } })
+      update({ sessionUpdate: "agent_message_chunk", content: { text: "must not skip ahead" } })
+      const parts = collectStream((await model.doStream(resultOptions())).stream)
+      settle({ stopReason: "end_turn" })
+      expect((await parts).filter(p => p.type === "text-delta").map(p => p.delta).join(""))
+        .toBe("x".repeat(262_144) + "\nKiro: output after the tool call was truncated.\n")
+    })
+  }
+
+  test("uses the isolated client's configured hold limit", async () => {
+    const holdMs = 2 * IDLE_MS + 1_000
+    const { model, child } = fixture((_opts, router) => {
+      router.route({ callId: "tc-custom", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    }, { toolTimeLimits: { ...deriveToolTimeLimits(), holdMs } })
+    await drainToolCalls(model)
+    jest.advanceTimersByTime(holdMs - 1)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(1)
+    expect(child.stop).toHaveBeenCalledTimes(1)
+  })
+
+  test("keeps normal idle cleanup when the tool hold limit is shorter", async () => {
+    const limits = deriveToolTimeLimits(0.01)
+    const { model, child } = fixture((_opts, router) => {
+      router.route({ callId: "tc-short", toolName: "bash", args: {} })
+      return new Promise(() => {})
+    }, { toolTimeLimits: limits })
+    await drainToolCalls(model)
+    jest.advanceTimersByTime(limits.holdMs)
+    expect(child.stop).not.toHaveBeenCalled()
+    jest.advanceTimersByTime(IDLE_MS - limits.holdMs - 1)
     expect(child.stop).not.toHaveBeenCalled()
     jest.advanceTimersByTime(1)
     expect(child.stop).toHaveBeenCalledTimes(1)

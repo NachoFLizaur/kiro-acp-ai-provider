@@ -15,6 +15,8 @@ import * as http from "node:http"
 import { randomBytes } from "node:crypto"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { ToolExecuteResponse } from "./ipc-server"
+import { deriveToolTimeLimits } from "./tool-time-limit"
+import { parseBridgeOptions } from "./mcp-bridge-options"
 
 // Per-process unique prefix to avoid callId collisions across bridge processes
 const BRIDGE_ID = randomBytes(4).toString("hex")
@@ -66,34 +68,6 @@ interface MCPToolResult {
 }
 
 // ---------------------------------------------------------------------------
-// CLI argument parsing
-// ---------------------------------------------------------------------------
-
-function parseArgs(): { toolsPath: string; cwd: string } {
-  const args = process.argv.slice(2)
-  let toolsPath = ""
-  let cwd = process.cwd()
-
-  for (let i = 0; i < args.length; i++) {
-    switch (args[i]) {
-      case "--tools":
-        toolsPath = args[++i] ?? ""
-        break
-      case "--cwd":
-        cwd = args[++i] ?? process.cwd()
-        break
-    }
-  }
-
-  if (!toolsPath) {
-    log("error", "Missing required --tools argument")
-    process.exit(1)
-  }
-
-  return { toolsPath, cwd }
-}
-
-// ---------------------------------------------------------------------------
 // Logging (stderr only)
 // ---------------------------------------------------------------------------
 
@@ -125,7 +99,7 @@ function loadToolsFile(toolsPath: string): MCPToolsFile {
 // HTTP client for IPC delegation
 // ---------------------------------------------------------------------------
 
-function httpPost(url: string, body: unknown, timeoutMs: number = 310_000, authToken?: string): Promise<ToolExecuteResponse> {
+function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: string, signal?: AbortSignal): Promise<ToolExecuteResponse> {
   const MAX_RESPONSE_SIZE = 10 * 1024 * 1024 // 10 MB
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body)
@@ -147,6 +121,7 @@ function httpPost(url: string, body: unknown, timeoutMs: number = 310_000, authT
         method: "POST",
         headers,
         timeout: timeoutMs,
+        signal,
       },
       (res) => {
         let settled = false
@@ -200,8 +175,10 @@ class MCPBridgeServer {
   private ipcSecret: string | undefined
   private ipcHealthy = false
   private initialized = false
+  private readonly inFlight = new Map<number | string, AbortController>()
 
-  constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string) {
+  constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
+    private readonly timeoutMs = deriveToolTimeLimits().bridgeMs) {
     this.tools = tools
     this.cwd = cwd
     this.toolsPath = toolsPath
@@ -255,9 +232,13 @@ class MCPBridgeServer {
       case "notifications/initialized":
         log("info", "Client sent initialized notification")
         break
-      case "notifications/cancelled":
-        log("info", "Client cancelled request:", JSON.stringify(msg.params))
+      case "notifications/cancelled": {
+        const requestId = (msg.params as { requestId?: unknown } | undefined)?.requestId
+        if (typeof requestId === "string" || typeof requestId === "number") {
+          this.inFlight.get(requestId)?.abort()
+        }
         break
+      }
       default:
         log("debug", `Ignoring notification: ${msg.method}`)
     }
@@ -314,7 +295,7 @@ class MCPBridgeServer {
     }
   }
 
-  private async handleToolsCall(request: JsonRpcRequest): Promise<JsonRpcResponse> {
+  private async handleToolsCall(request: JsonRpcRequest): Promise<JsonRpcResponse | null> {
     const params = request.params as { name: string; arguments?: Record<string, unknown> } | undefined
     if (!params?.name) {
       return {
@@ -395,7 +376,7 @@ class MCPBridgeServer {
     requestId: number | string,
     toolName: string,
     args: Record<string, unknown>,
-  ): Promise<JsonRpcResponse> {
+  ): Promise<JsonRpcResponse | null> {
     if (!this.ipcPort) {
       return {
         jsonrpc: "2.0",
@@ -412,9 +393,12 @@ class MCPBridgeServer {
       }
     }
 
+    const controller = new AbortController()
+    this.inFlight.set(requestId, controller)
     try {
       if (!this.ipcHealthy) {
         const healthy = await this.checkHealth()
+        if (controller.signal.aborted) return null
         if (!healthy) {
           return {
             jsonrpc: "2.0",
@@ -438,9 +422,11 @@ class MCPBridgeServer {
       const response = await httpPost(
         `http://127.0.0.1:${this.ipcPort}/tool/pending`,
         { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args },
-        310_000,
+        this.timeoutMs,
         this.ipcSecret,
+        controller.signal,
       )
+      if (controller.signal.aborted) return null
 
       if (response.status === "success") {
         // If structured content is available (may include images), use it
@@ -478,6 +464,7 @@ class MCPBridgeServer {
         }
       }
     } catch (err) {
+      if (controller.signal.aborted) return null
       this.ipcHealthy = false
       const message = err instanceof Error ? err.message : String(err)
       log("error", `IPC delegation failed for ${toolName}:`, message)
@@ -489,6 +476,8 @@ class MCPBridgeServer {
           isError: true,
         } satisfies MCPToolResult,
       }
+    } finally {
+      if (this.inFlight.get(requestId) === controller) this.inFlight.delete(requestId)
     }
   }
 }
@@ -542,7 +531,11 @@ function watchToolsFile(toolsPath: string, server: MCPBridgeServer): void {
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  const { toolsPath, cwd } = parseArgs()
+  const { toolsPath, cwd, timeoutMs } = parseBridgeOptions(process.argv.slice(2))
+  if (!toolsPath) {
+    log("error", "Missing required --tools argument")
+    process.exit(1)
+  }
 
   log("info", `Starting MCP bridge server (cwd: ${cwd})`)
   log("info", `Tools file: ${toolsPath}`)
@@ -550,7 +543,7 @@ async function main(): Promise<void> {
   const toolsFile = loadToolsFile(toolsPath)
   const effectiveCwd = toolsFile.cwd ?? cwd
 
-  const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret)
+  const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret, timeoutMs)
 
   watchToolsFile(toolsPath, server)
 

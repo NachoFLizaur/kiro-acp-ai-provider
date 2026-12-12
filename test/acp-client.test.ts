@@ -5,7 +5,6 @@ import {
   KiroACPConnectionError,
   KIRO_NOT_LOGGED_IN_REASON,
   isKiroNotLoggedInError,
-  resetMcpTimeoutSettingMemo,
   type ACPClientOptions,
   type PermissionRequest,
   type PermissionDecision,
@@ -30,6 +29,14 @@ import { tmpdir } from "node:os"
 
 describe("ACPClient", () => {
   describe("constructor and options", () => {
+    test("computes tool timers once and passes the option to clones", () => {
+      const options = { cwd: tmpdir(), mcpTimeout: 0.5 }
+      const client = new ACPClient(options)
+      expect(client.toolTimeLimits.callMs).toBe(30_000)
+      expect(client.clone().toolTimeLimits).toEqual(client.toolTimeLimits)
+      options.mcpTimeout = 1
+      expect(client.toolTimeLimits.callMs).toBe(30_000)
+    })
     test("stores options correctly", () => {
       const opts: ACPClientOptions = {
         cwd: "/tmp/test",
@@ -46,6 +53,12 @@ describe("ACPClient", () => {
   })
 
   describe("isRunning()", () => {
+    test("session prompts do not have an ACP request timeout", async () => {
+      const client = new ACPClient({ cwd: tmpdir() })
+      const send = spyOn(client as any, "sendRequest").mockResolvedValue({ stopReason: "end_turn" })
+      await client.prompt({ sessionId: "s", prompt: [], onUpdate: () => {} })
+      expect(send.mock.calls[0]?.[2]).toBe(0)
+    })
     test("returns false before start", () => {
       const client = new ACPClient({ cwd: "/tmp" })
       expect(client.isRunning()).toBe(false)
@@ -1426,7 +1439,6 @@ describe("ACPClient instruction delivery process generations", () => {
   let spies: ReturnType<typeof installChildProcessSpies> | undefined
 
   beforeEach(() => {
-    resetMcpTimeoutSettingMemo()
     spies = installChildProcessSpies()
   })
 
@@ -1442,7 +1454,6 @@ describe("ACPClient instruction delivery process generations", () => {
     }
     spies?.restore()
     spies = undefined
-    resetMcpTimeoutSettingMemo()
     for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
     clients.length = tempDirs.length = oldIpcServers.length = 0
   })
@@ -1518,7 +1529,7 @@ describe("ACPClient instruction delivery process generations", () => {
   })
 })
 
-describe("ACPClient start() - MCP timeout setting", () => {
+describe("ACPClient start() process calls", () => {
   const tempDirs: string[] = []
   let spies: ReturnType<typeof installChildProcessSpies>
 
@@ -1528,23 +1539,16 @@ describe("ACPClient start() - MCP timeout setting", () => {
     return dir
   }
 
-  beforeEach(() => {
-    resetMcpTimeoutSettingMemo()
-  })
-
   afterEach(() => {
     spies?.restore()
-    resetMcpTimeoutSettingMemo()
     for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
     tempDirs.length = 0
   })
 
-  test("applies the setting once per process for each distinct value", async () => {
-    // Arrange
+  test("does not run a settings command on start", async () => {
     spies = installChildProcessSpies()
     const cwd = makeCwd()
 
-    // Act: two clients with the same value, then one with a different value
     const first = new ACPClient({ cwd, mcpTimeout: 45 })
     await first.start()
     await first.stop()
@@ -1555,80 +1559,34 @@ describe("ACPClient start() - MCP timeout setting", () => {
     await third.start()
     await third.stop()
 
-    // Assert
-    expect(spies.execCalls.map((c) => c.args)).toEqual([
-      ["settings", "mcp.noInteractiveTimeout", "45"],
-      ["settings", "mcp.noInteractiveTimeout", "60"],
-    ])
-    expect(spies.execCalls.every((c) => c.file === "kiro-cli")).toBe(true)
+    expect(spies.execCalls).toEqual([])
     expect(spies.spawnCalls).toHaveLength(3)
+    expect(spies.spawnCalls.every(call => call.args[0] === "acp")).toBe(true)
   })
 
-  test("shares one exec between clients starting at the same time with the same value", async () => {
-    // Arrange
-    spies = installChildProcessSpies({ execDelayMs: 40 })
-    const cwd = makeCwd()
-    const a = new ACPClient({ cwd, mcpTimeout: 30 })
-    const b = new ACPClient({ cwd, mcpTimeout: 30 })
-
-    // Act
-    await Promise.all([a.start(), b.start()])
-    await Promise.all([a.stop(), b.stop()])
-
-    // Assert
-    expect(spies.execCalls).toHaveLength(1)
-    expect(spies.spawnCalls).toHaveLength(2)
-  })
-
-  test("uses the default of 30 minutes when mcpTimeout is not set", async () => {
+  test("passes the configured call limit to its IPC server", async () => {
     spies = installChildProcessSpies()
-    const client = new ACPClient({ cwd: makeCwd() })
-
-    await client.start()
-    await client.stop()
-
-    expect(spies.execCalls[0].args).toEqual(["settings", "mcp.noInteractiveTimeout", "30"])
+    const client = new ACPClient({ cwd: makeCwd(), mcpTimeout: 1 / 3_000 })
+    try {
+      await client.start()
+      const ipc = client.getIPCServer()!
+      ipc.getLaneRouter().register("short-call", () => {})
+      const response = await fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ipc.getSecret()}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ callId: "short-call", toolName: "bash", args: {} }),
+      })
+      expect(await response.json()).toEqual({
+        status: "error", code: "TOOL_TIMEOUT",
+        error: 'Tool "bash" did not finish within the 20-millisecond tool time limit (mcpTimeout)',
+      })
+      expect(ipc.hasRetiredCall("short-call")).toBe(true)
+    } finally {
+      await client.stop()
+    }
   })
 
-  test("waits for the setting to be applied before spawning kiro-cli", async () => {
-    // Arrange: a slow settings exec makes any ordering slip visible
-    spies = installChildProcessSpies({ execDelayMs: 50 })
-    const client = new ACPClient({ cwd: makeCwd() })
-
-    // Act
-    await client.start()
-    await client.stop()
-
-    // Assert
-    expect(spies.events).toEqual(["execFile:start", "execFile:done", "spawn"])
-  })
-
-  test("retries on the next start after a failed attempt, and start still succeeds", async () => {
-    // Arrange: the first exec fails, later ones succeed
-    let attempts = 0
-    spies = installChildProcessSpies({ execFails: () => ++attempts === 1 })
-    const cwd = makeCwd()
-
-    // Act: the failure is best-effort and does not stop the client
-    const first = new ACPClient({ cwd, mcpTimeout: 30 })
-    await first.start()
-    expect(first.isRunning()).toBe(true)
-    await first.stop()
-
-    const second = new ACPClient({ cwd, mcpTimeout: 30 })
-    await second.start()
-    await second.stop()
-
-    const third = new ACPClient({ cwd, mcpTimeout: 30 })
-    await third.start()
-    await third.stop()
-
-    // Assert: the failed value was retried once, then remembered
-    expect(spies.execCalls).toHaveLength(2)
-    expect(spies.spawnCalls).toHaveLength(3)
-  })
-
-  test("runs both the settings exec and the spawn through a shell on Windows", async () => {
+  test("spawns through a shell on Windows", async () => {
     // Arrange
     spies = installChildProcessSpies()
     const originalPlatform = process.platform
@@ -1644,13 +1602,11 @@ describe("ACPClient start() - MCP timeout setting", () => {
     }
 
     // Assert
-    expect(spies.execCalls[0].options.shell).toBe(true)
     expect(spies.spawnCalls[0].options.shell).toBe(true)
-    expect(spies.execCalls[0].options.windowsHide).toBe(true)
     expect(spies.spawnCalls[0].options.windowsHide).toBe(true)
   })
 
-  test("branches shell on the real process.platform and hides both console children", async () => {
+  test("branches shell on process.platform and hides the console child", async () => {
     spies = installChildProcessSpies()
     const client = new ACPClient({ cwd: makeCwd() })
 
@@ -1658,9 +1614,7 @@ describe("ACPClient start() - MCP timeout setting", () => {
     await client.stop()
 
     const expectedShell = process.platform === "win32"
-    expect(spies.execCalls[0].options.shell).toBe(expectedShell)
     expect(spies.spawnCalls[0].options.shell).toBe(expectedShell)
-    expect(spies.execCalls[0].options.windowsHide).toBe(true)
     expect(spies.spawnCalls[0].options.windowsHide).toBe(true)
   })
 })
@@ -1682,7 +1636,6 @@ describe("ACPClient stop() - resource teardown", () => {
   afterEach(() => {
     spies?.restore()
     spies = undefined
-    resetMcpTimeoutSettingMemo()
     for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
     tempDirs.length = 0
   })
@@ -2135,6 +2088,7 @@ describe("own bridge permission policy", () => {
       const session = await client.createSessionWithToolsPath(toolsPath)
       const request = spies.processes[0]!.requests.filter((r) => r.method === "session/new").at(-1)!
       const servers = request.params!.mcpServers as Array<{ name: string }>
+      expect((servers[0] as unknown as { args: string[] }).args.slice(-2)).toEqual(["--timeout-ms", "2730000"])
       sessions.push({ sessionId: session.sessionId, serverName: servers[0]!.name })
     }
     return { a: sessions[0]!, b: sessions[1]! }

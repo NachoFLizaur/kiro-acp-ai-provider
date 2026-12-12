@@ -1,5 +1,4 @@
-// Namespace import (not destructured) so tests can replace `execFile` and
-// `spawn` on the module object; a named import would capture the originals.
+// Keep spawn replaceable on the module object in tests.
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { createInterface, type Interface as ReadlineInterface } from "node:readline"
@@ -11,6 +10,7 @@ import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
 import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
 import { createIPCServer, type IPCServer } from "./ipc-server"
+import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
@@ -124,7 +124,7 @@ export interface ACPClientOptions {
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void
   clientInfo?: { name: string; version: string; title?: string }
-  /** MCP tool call timeout in minutes (default: 30). */
+  /** Time limit for one tool call, in minutes (default: 45). */
   mcpTimeout?: number
 }
 
@@ -319,83 +319,6 @@ interface PendingRequest {
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000 // 5 minutes (prompts can be long)
 const INITIALIZE_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 10_000
-const SETTINGS_EXEC_TIMEOUT_MS = 5_000
-
-/**
- * Memo for `kiro-cli settings mcp.noInteractiveTimeout <value>`, keyed by the
- * stringified timeout value. The setting is a user-level kiro-cli preference,
- * so it only needs to be applied once per process for each distinct value,
- * not on every client start.
- *
- * Invariants:
- * - Key: `String(mcpTimeout ?? 30)` - the exact value passed to kiro-cli.
- * - Once per process per value: concurrent or repeated `start()` calls with
- *   the same value share a single child process; a different value runs its
- *   own one-time exec.
- * - Ordering: `start()` awaits the memoized promise before spawning
- *   `kiro-cli acp`, so the setting is in place when the agent process reads it.
- * - Failure direction: best-effort, matching the previous synchronous call.
- *   Errors (missing binary, non-zero exit, timeout) are swallowed and the
- *   promise resolves. The failed entry is evicted from the memo so a later
- *   `start()` retries instead of trusting a failed attempt for the rest of
- *   the process lifetime.
- */
-const settingsApplied = new Map<string, Promise<void>>()
-
-/**
- * Drop every memoized settings attempt so the next `start()` re-applies the
- * MCP timeout setting. Does not cancel an in-flight exec; its result is simply
- * no longer remembered. Intended for tests; not part of the package entry point.
- */
-export function resetMcpTimeoutSettingMemo(): void {
-  settingsApplied.clear()
-}
-
-/**
- * Apply the MCP tool timeout setting once per process per value. Never rejects.
- * See `settingsApplied` for the memo contract.
- */
-function ensureMcpTimeoutSetting(value: string): Promise<void> {
-  const memoized = settingsApplied.get(value)
-  if (memoized) return memoized
-
-  let settle!: (failed: boolean) => void
-  const attempt = new Promise<void>((resolve) => {
-    let settled = false
-    settle = (failed) => {
-      if (settled) return
-      settled = true
-      // Evict only this attempt's own entry, never a newer one for the same key.
-      if (failed && settingsApplied.get(value) === attempt) settingsApplied.delete(value)
-      resolve()
-    }
-  })
-  // Register before running so a callback that fires synchronously (possible
-  // with a mocked execFile) still finds and evicts the right entry.
-  settingsApplied.set(value, attempt)
-
-  try {
-    // On win32 a bare exec of "kiro-cli" does not resolve kiro-cli.exe via
-    // PATHEXT and uses no shell, so it can fail with ENOENT. shell:true on
-    // Windows resolves the .exe; elsewhere it is a no-op default.
-    childProcess.execFile(
-      "kiro-cli",
-      ["settings", "mcp.noInteractiveTimeout", value],
-      {
-        timeout: SETTINGS_EXEC_TIMEOUT_MS,
-        shell: process.platform === "win32", // resolve kiro-cli.exe / PATHEXT on Windows
-        windowsHide: true, // no empty console window when the host has none
-      },
-      (error) => settle(error != null),
-    )
-  } catch {
-    // execFile can throw synchronously on invalid arguments; treat it like
-    // any other failed attempt.
-    settle(true)
-  }
-
-  return attempt
-}
 
 /** One stdio MCP server entry in a `session/new` / `session/load` request. */
 export interface AcpStdioMcpServer {
@@ -407,6 +330,7 @@ export interface AcpStdioMcpServer {
 
 export class ACPClient {
   private readonly options: ACPClientOptions
+  private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
   private readline: ReadlineInterface | null = null
   private nextId = 0
@@ -459,6 +383,7 @@ export class ACPClient {
       mcpBridgePath: this.resolveBridgePath(),
       toolsFilePath,
       cwd: this.options.cwd,
+      timeoutMs: this.limits.bridgeMs,
     })
     return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env: [] }]
   }
@@ -476,6 +401,11 @@ export class ACPClient {
 
   constructor(options: ACPClientOptions) {
     this.options = options
+    this.limits = deriveToolTimeLimits(options.mcpTimeout)
+  }
+
+  get toolTimeLimits(): Readonly<ToolTimeLimits> {
+    return this.limits
   }
 
   // -------------------------------------------------------------------------
@@ -496,7 +426,7 @@ export class ACPClient {
     }
 
     // IPC server must start BEFORE setupAgentConfig so we have the port
-    this.ipcServer = createIPCServer()
+    this.ipcServer = createIPCServer({ callMs: this.limits.callMs })
     this.ipcPort = await this.ipcServer.start()
 
     if (this.options.agent) {
@@ -507,12 +437,6 @@ export class ACPClient {
     // PATHEXT and uses no shell, so it can fail with ENOENT. shell:true on
     // Windows resolves the .exe; elsewhere it is a no-op default.
     const isWin = process.platform === "win32"
-
-    // Ensure MCP tool timeout is sufficient for long-running subagent tasks.
-    // Default is 5 minutes which is too short for complex planning operations.
-    // Applied once per process per value (see settingsApplied); awaited so the
-    // setting is in place before kiro-cli acp starts. Best-effort: never throws.
-    await ensureMcpTimeoutSetting(String(this.options.mcpTimeout ?? 30))
 
     const args = ["acp"]
     if (this.options.agent) {
