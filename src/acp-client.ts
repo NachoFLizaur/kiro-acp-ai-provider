@@ -1316,7 +1316,10 @@ export class ACPClient {
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
     if (this.engine.config) {
+      const generation = this.getSessionGeneration(sessionId)
+      this.assertSessionAction(sessionId, generation)
       await this.waitForModelOption(sessionId, modelId)
+      this.assertSessionAction(sessionId, generation)
       await this.setConfigOption(sessionId, "model", modelId)
       return
     }
@@ -1349,9 +1352,10 @@ export class ACPClient {
 
   async setEffort(sessionId: string, level: KiroEffort): Promise<CommandResult> {
     if (this.engine.config) {
-      this.assertSessionMode(sessionId)
+      const generation = this.getSessionGeneration(sessionId)
+      this.assertSessionAction(sessionId, generation)
       await this.waitForEffortOption(sessionId)
-      this.assertSessionMode(sessionId)
+      this.assertSessionAction(sessionId, generation)
       const session = this.sessions.get(sessionId)
       const effort = session?.configOptions?.find((option) => option.id === "effortLevel")
       if (effort) {
@@ -1424,12 +1428,18 @@ export class ACPClient {
   }
 
   async steer(sessionId: string, text: string): Promise<boolean> {
+    const generation = this.getSessionGeneration(sessionId)
+    this.assertSessionAction(sessionId, generation)
     const result = await this.sendRequest("_session/steer", { sessionId, message: text }, 10_000)
+    this.assertSessionAction(sessionId, generation)
     return typeof result === "object" && result !== null && (result as { queued?: unknown }).queued === true
   }
 
   async clearSteers(sessionId: string): Promise<void> {
+    const generation = this.getSessionGeneration(sessionId)
+    this.assertSessionAction(sessionId, generation)
     await this.sendRequest("_session/steer/clear", { sessionId }, 10_000)
+    this.assertSessionAction(sessionId, generation)
   }
 
   onSteeringInjected(listener: (sessionId: string, text: string) => void): () => void {
@@ -1463,6 +1473,8 @@ export class ACPClient {
     command: string,
     args: Record<string, unknown> = {},
   ): Promise<CommandResult> {
+    const generation = this.getSessionGeneration(sessionId)
+    this.assertSessionAction(sessionId, generation)
     const history = this.engine.historyCommand?.(command, sessionId)
     if (history) this.assertSessionMode(sessionId)
     if (history?.kind === "clear") {
@@ -1472,6 +1484,8 @@ export class ACPClient {
       const entries = path ? this.mcpEntriesForToolsFile(path) : this.sessionMcpEntries.get(sessionId) ?? []
       const session = await this.sendNewSession(entries)
       if (path) this.sessionBridgePaths.set(session.sessionId, path)
+      try { this.assertSessionAction(sessionId, generation) }
+      catch (error) { await this.closeSession(session.sessionId); throw error }
       this.forSessionObservers(observer => observer.replaced(sessionId, session.sessionId))
       await this.closeSession(sessionId)
       return { success: true, message: "", data: { sessionId: session.sessionId } }
@@ -1480,6 +1494,7 @@ export class ACPClient {
       sessionId,
       command: { command, args },
     })
+    this.assertSessionAction(sessionId, generation)
     if (history?.kind === "compact" && typeof result === "object" && result !== null && !Array.isArray(result)) {
       const reply = result as Partial<CommandResult>
       if (reply.success !== undefined && typeof reply.success !== "boolean") throw new KiroACPError(`Invalid response from ${history.method}: invalid success field`, -1)
