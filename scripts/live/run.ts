@@ -1,8 +1,9 @@
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { join, resolve } from "node:path"
 import { spawn } from "node:child_process"
 import { cases } from "./cases"
+import { buildEnvironment, cleanupScratch, snapshotConfiguration } from "./safety"
 import { runChecks, type Options, type Report } from "./harness"
 
 export function parse(args: string[]): Options {
@@ -42,29 +43,6 @@ function table(report: Report): void {
   console.log(`Prompts: ${report.prompts}/${report.maxPrompts}`)
 }
 
-// Copy credentials, never symlink the real home into the writable sandbox.
-export function copyLogin(home: string, target: string, data: string): void {
-  const stores = [[join(home, ".kiro"), join(target, ".kiro")],
-    [join(home, "Library", "Application Support", "kiro-cli"), join(target, "Library", "Application Support", "kiro-cli")],
-    [join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "kiro-cli"), join(data, "kiro-cli")]]
-  for (const [from, to] of stores) for (const suffix of ["", "-wal"]) {
-    const source = join(from, `data.sqlite3${suffix}`)
-    if (lstatSync(source, { throwIfNoEntry: false })?.isFile()) {
-      mkdirSync(to, { recursive: true, mode: 0o700 })
-      copyFileSync(source, join(to, `data.sqlite3${suffix}`))
-      chmodSync(join(to, `data.sqlite3${suffix}`), 0o600)
-    }
-  }
-  const cache = join(home, ".aws", "sso", "cache")
-  if (!lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) return
-  for (const name of readdirSync(cache)) {
-    if (!name.endsWith(".json") || !lstatSync(join(cache, name)).isFile()) continue
-    const destination = join(target, ".aws", "sso", "cache", name)
-    mkdirSync(dirname(destination), { recursive: true, mode: 0o700 })
-    copyFileSync(join(cache, name), destination); chmodSync(destination, 0o600)
-  }
-}
-
 async function main(): Promise<void> {
   const options = parse(process.argv.slice(2))
   const selected = cases.filter(item => options.only.length === 0 || options.only.includes(item.name))
@@ -80,12 +58,15 @@ async function main(): Promise<void> {
     return
   }
   if (process.platform === "win32") throw new Error("Live checks require macOS or Linux (process-group cleanup and a POSIX PATH guard)")
+  cleanupScratch(tmpdir())
   const repository = resolve(import.meta.dir, "../..")
   for (const name of ["index.js", "mcp-bridge.mjs"]) if (!existsSync(join(repository, "dist", name))) throw new Error("Run bun run build first; live checks use dist, not src")
   const realKiro = Bun.which("kiro-cli")
   if (!realKiro) throw new Error("kiro-cli is not on PATH; install it and log in before running live checks")
   const reportPath = resolve(options.report)
   if (existsSync(reportPath)) throw new Error("Report file already exists; choose a new --report file")
+  const home = homedir()
+  const before = snapshotConfiguration(home)
   const scratch = mkdtempSync(join(tmpdir(), "kiro-live-"))
   chmodSync(scratch, 0o700)
   let child: ReturnType<typeof spawn> | undefined
@@ -93,9 +74,11 @@ async function main(): Promise<void> {
   const signal = () => { killGroup() }
   process.once("SIGINT", signal); process.once("SIGTERM", signal)
   try {
-    const home = join(scratch, "home")
-    for (const name of ["home", "project", "bin", "data", "config", "cache", "tmp"]) mkdirSync(join(scratch, name), { mode: 0o700 })
-    copyLogin(homedir(), home, join(scratch, "data"))
+    const sdk: typeof import("../../src/index") = await import(new URL("../../dist/index.js", import.meta.url).href)
+    const auth = await sdk.verifyAuthAsync({ fresh: true })
+    if (!auth.installed || !auth.authenticated || auth.inconclusive) throw new Error("Existing login required: kiro-cli whoami did not confirm an account; log in normally outside this runner")
+    writeFileSync(join(scratch, "owner.pid"), String(process.pid), { mode: 0o600 })
+    for (const name of ["project", "bin", "data", "config", "cache", "state", "tmp"]) mkdirSync(join(scratch, name), { mode: 0o700 })
     const wrapper = join(scratch, "bin", "kiro-cli")
     writeFileSync(wrapper, `#!/bin/sh
 for arg in "$@"; do
@@ -103,15 +86,15 @@ for arg in "$@"; do
 done
 case "$1" in acp|whoami|--version) ;; *) echo "Live guard: command refused" >&2; exit 97;; esac
 printf '%s\\t%s\\n' "$$" "$*" >> "$KIRO_LIVE_ARGV"
+export XDG_DATA_HOME="$KIRO_LIVE_AUTH_XDG_DATA_HOME"
+export XDG_CONFIG_HOME="$KIRO_LIVE_AUTH_XDG_CONFIG_HOME"
+export XDG_CACHE_HOME="$KIRO_LIVE_AUTH_XDG_CACHE_HOME"
+export XDG_STATE_HOME="$KIRO_LIVE_AUTH_XDG_STATE_HOME"
 exec "$KIRO_LIVE_REAL" "$@"
 `, { mode: 0o700 })
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, XDG_DATA_HOME: join(scratch, "data"), XDG_CONFIG_HOME: join(scratch, "config"),
-      XDG_CACHE_HOME: join(scratch, "cache"), TMPDIR: join(scratch, "tmp"), TMP: join(scratch, "tmp"), TEMP: join(scratch, "tmp"),
-      PATH: `${join(scratch, "bin")}:${process.env.PATH ?? ""}`, KIRO_LIVE_WORKER: "1", KIRO_LIVE_ROOT: scratch,
-      KIRO_LIVE_ARGV: join(scratch, "argv.log"), KIRO_LIVE_REAL: realKiro, KIRO_LIVE_REPORT: join(scratch, "report.json") }
-    delete env.KIRO_ACP_DEBUG_FILE
-    delete env.KIRO_AGENT_CONFIG_DIR
-    delete env.KIRO_TEST_AGENTS_DIR
+    const env = buildEnvironment(scratch, realKiro)
+    env.KIRO_LIVE_AUTHENTICATED = "1"
+    env.KIRO_LIVE_VERSION = auth.version
     child = spawn(process.execPath, [resolve(import.meta.path), ...process.argv.slice(2)], { cwd: repository, env, detached: true, stdio: ["ignore", "ignore", "pipe"] })
     // A separate process group bounds even a blocked worker; SDK shutdown is
     // checked first by the worker, before this last-resort cleanup can hide leaks.
@@ -123,7 +106,8 @@ exec "$KIRO_LIVE_REAL" "$@"
     else report = { engine: options.engine, model: options.model, effort: options.effort, maxPrompts: options.maxPrompts, prompts: 0, cases: [] }
     if (exit !== 0 && !report.cases.some(row => row.result === "FAIL")) report.cases.push({ name: "runner", result: "FAIL", detail: "Worker exited before completing checks; inspect login/build and retry a subset", prompts: 0 })
     if (report.cases.length === 0) report.cases.push({ name: "runner", result: "FAIL", detail: "No case results produced", prompts: 0 })
-    // Do not persist wire frames, account output, stderr, or credential copies.
+    if (snapshotConfiguration(home) !== before) report.cases.push({ name: "configuration-integrity", result: "FAIL", detail: "Real Kiro settings or agents changed; inspect them before another run", prompts: 0 })
+    // Do not persist wire frames, account output or stderr.
     writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n", { mode: 0o600, flag: "wx" })
     table(report)
     console.log(`JSON report: ${options.report}`)
@@ -132,6 +116,10 @@ exec "$KIRO_LIVE_REAL" "$@"
     killGroup()
     process.removeListener("SIGINT", signal); process.removeListener("SIGTERM", signal)
     rmSync(scratch, { recursive: true, force: true })
+    if (snapshotConfiguration(home) !== before) {
+      console.error("Real Kiro settings or agents changed; no automatic restore was attempted")
+      process.exitCode = 1
+    }
   }
 }
 

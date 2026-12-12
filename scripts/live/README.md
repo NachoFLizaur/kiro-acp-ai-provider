@@ -78,15 +78,33 @@ engine, model, effort, CLI version and budget. By default it is written to a new
 `live-report-<timestamp>.json` in the current directory. Existing report files are
 never overwritten. Reports contain no raw wire frames or account output.
 
-Each run creates a private scratch project, home, XDG directories and temporary
-directory. It copies the local Kiro credential database (including its WAL) from
-the legacy home, macOS Application Support and XDG data locations, plus the AWS
-SSO cache. Copies use regular files, not symlinks. The original home is only read;
-settings, agents, logs and session records are never written there by the runner
-or its CLI children. If the isolated `kiro-cli whoami` cannot confirm the copied
-login, the run stops without prompting. Log in normally first, outside this tool.
-Credential snapshots can fail if a login refresh races the copy; retry preflight
-after the refresh finishes. No credential copies survive normal cleanup.
+The runner never copies a login database, WAL file or AWS SSO cache. Copying a
+refresh token can break the real login: Kiro may rotate the token in the copy,
+then cleanup deletes the only new token. Instead, the CLI uses the real login
+in place, with the original HOME and USERPROFILE. A preflight `kiro-cli whoami`
+must confirm an existing login before any ACP process starts. A logged-out or
+inconclusive answer stops the run. Log in normally outside the runner; it never
+attempts login or refresh recovery. A normal CLI refresh, if needed, updates the
+original store rather than a disposable copy.
+
+The SDK gets a scratch project, XDG data/config/cache/state directories and
+TMPDIR. Its session mappings stay under the scratch XDG_DATA_HOME, even though
+HOME is unchanged. The PATH wrapper restores the original XDG paths for CLI
+children so Linux also uses its real login store. On macOS the CLI database is
+under HOME/Library/Application Support/kiro-cli and ignores XDG_DATA_HOME; HOME
+is never replaced. Kiro can still read and update its real account state, so do
+not run these checks during another login or account change.
+
+Before whoami and after the worker, the parent hashes `~/.kiro/settings/*.json`
+and the `~/.kiro/agents` tree. Any difference fails the run. It does not restore
+or overwrite real files. Inspect a reported change before another run. These
+checks detect configuration changes; they do not sandbox the CLI's account.
+
+At live startup, leftover `kiro-live-*` regular directories under the temporary
+directory are removed. Symlink roots and other prefixes are left alone, nested
+links are not followed, and an active owner PID is preserved. Dry runs do not
+perform cleanup. Normal exit and interrupts remove the current scratch directory;
+SIGKILL can leave it for the next live startup. No login copies are created.
 
 The PATH guard permits only ACP, version and whoami commands and refuses all
 settings commands, login, logout and updates. It does not change permissions or
@@ -103,5 +121,5 @@ The v3 deletion check reloads while the file is missing; v2 checks restoration
 on restart, since it selects its agent through process arguments. A deletion
 that fails closed before prompting saves one prompt.
 The runner is deliberately separate from the package: only `dist` is published,
-TypeScript includes only `src`, build entries are explicit, and these files do
-not match Bun's test filenames. No package scripts or CI steps invoke it.
+package build entries are explicit, and the live scripts are separately
+typechecked. These files do not match Bun's test filenames. No package scripts or CI steps invoke it.

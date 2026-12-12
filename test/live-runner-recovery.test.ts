@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { copyLogin, parse } from "../scripts/live/run"
+import { parse } from "../scripts/live/run"
 import { Harness } from "../scripts/live/harness"
 import { cases } from "../scripts/live/cases"
 import { KiroModeError } from "../src/kiro-engine"
@@ -10,22 +10,6 @@ import { KiroModeError } from "../src/kiro-engine"
 const cleanup: Array<() => void> = []
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn() })
 function directory() { const cwd = mkdtempSync(join(tmpdir(), "live-runner-")); cleanup.push(() => rmSync(cwd, { recursive: true, force: true })); return cwd }
-
-test.each(["legacy", "macos", "xdg"])("login snapshots include regular platform database and WAL files (%s)", (kind) => {
-  const root = directory(), home = join(root, "home"), target = join(root, "target"), data = join(root, "data"), originalData = join(root, "original-data")
-  const old = process.env.XDG_DATA_HOME
-  process.env.XDG_DATA_HOME = originalData
-  cleanup.push(() => { if (old === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = old })
-  const from = kind === "macos" ? join(home, "Library", "Application Support", "kiro-cli") : kind === "xdg" ? join(originalData, "kiro-cli") : join(home, ".kiro")
-  const to = kind === "macos" ? join(target, "Library", "Application Support", "kiro-cli") : kind === "xdg" ? join(data, "kiro-cli") : join(target, ".kiro")
-  mkdirSync(from, { recursive: true })
-  for (const suffix of ["", "-wal"]) writeFileSync(join(from, `data.sqlite3${suffix}`), `snapshot${suffix}`)
-  copyLogin(home, target, data)
-  for (const suffix of ["", "-wal"]) {
-    expect(existsSync(join(to, `data.sqlite3${suffix}`))).toBe(true)
-    expect(readFileSync(join(from, `data.sqlite3${suffix}`), "utf8")).toBe(`snapshot${suffix}`)
-  }
-})
 
 test("the default prompt cap covers both full engine runs with margin", () => {
   expect(parse(["--engine", "v2"]).maxPrompts).toBe(18)

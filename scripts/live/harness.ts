@@ -281,9 +281,8 @@ export async function runChecks(options: Options, selected: Case[]): Promise<voi
   const sdk: typeof import("../../src/index") = await import(new URL("../../dist/index.js", import.meta.url).href)
   const harness = new Harness(options, sdk)
   try {
-    const auth = await sdk.verifyAuthAsync({ fresh: true })
-    harness.report.version = auth.version
-    check(auth.installed && auth.authenticated && !auth.inconclusive, "Kiro login required; isolated whoami did not confirm an account")
+    check(process.env.KIRO_LIVE_AUTHENTICATED === "1", "Real-home whoami preflight is required")
+    harness.report.version = process.env.KIRO_LIVE_VERSION
     for (const item of selected) {
       harness.active = true; harness.casePrompts = 0; harness.caseLimit = item.prompts; harness.signal = new AbortController()
       const context = { active: true, abort: harness.signal }
@@ -305,7 +304,7 @@ export async function runChecks(options: Options, selected: Case[]): Promise<voi
       } finally { context.active = false; harness.active = false; harness.save() }
     }
   } catch {
-    harness.report.cases.push({ name: "preflight", result: "FAIL", detail: "Build or login unavailable; isolated kiro-cli whoami must confirm a logged-in account", prompts: 0 })
+    harness.report.cases.push({ name: "preflight", result: "FAIL", detail: "Build or login unavailable; real-home kiro-cli whoami must confirm a logged-in account", prompts: 0 })
   } finally {
     await harness.close().catch(() => { harness.report.cases.push({ name: "cleanup", result: "FAIL", detail: "Cleanup did not settle", prompts: 0 }) })
     harness.save()
