@@ -428,6 +428,20 @@ export class ACPClient {
 
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
+    try {
+      return await this.startProcess(toolsFilePath, true)
+    } catch (error) {
+      if (!(error instanceof KiroACPConnectionError) ||
+        !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize") ||
+        !/unexpected argument ['"]--agent-engine['"]/.test(this.stderrBuffer)) throw error
+      const toolless = this.startedToolless
+      await this.stop()
+      this.startedToolless = toolless
+      return this.startProcess(toolsFilePath, false)
+    }
+  }
+
+  private async startProcess(toolsFilePath: string | undefined, pinEngine: boolean): Promise<InitializeResult> {
     this.stderrBuffer = ""
 
     // Validate cwd is an absolute path to an existing directory
@@ -452,7 +466,7 @@ export class ACPClient {
     // Windows resolves the .exe; elsewhere it is a no-op default.
     const isWin = process.platform === "win32"
 
-    const args = ["acp"]
+    const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
     if (this.options.agent) {
       args.push("--agent", this.uniqueAgentName)
     }

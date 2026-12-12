@@ -166,6 +166,8 @@ kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's op
 
 ## Utilities
 
+The default engine is pinned with `kiro-cli acp --agent-engine v2`, independently of the client name. An older CLI is retried once without the flag only when it rejects that argument before initialization.
+
 Standalone functions that don't require a running provider:
 
 ```typescript
