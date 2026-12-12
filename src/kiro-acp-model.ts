@@ -117,6 +117,7 @@ type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; 
 const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
 const MAX_RETIRED_CALL_IDS = 1_000
+const supersededConfiguredSessions = new WeakMap<ACPClient, Set<string>>()
 
 interface TurnCarry {
   events: CarriedEvent[]
@@ -953,6 +954,19 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     })
   }
 
+  private configuredSession(affinityId?: string): string | undefined {
+    const id = this.config.sessionId
+    if (!id || !engineFor(this.client).scopedTools || !affinityId) return id
+    return supersededConfiguredSessions.get(this.client)?.has(JSON.stringify([affinityId, id])) ? undefined : id
+  }
+
+  private supersedeConfiguredSession(sessionId: string, affinityId?: string): void {
+    if (!affinityId || sessionId !== this.config.sessionId) return
+    const sessions = supersededConfiguredSessions.get(this.client) ?? new Set<string>()
+    sessions.add(JSON.stringify([affinityId, sessionId]))
+    supersededConfiguredSessions.set(this.client, sessions)
+  }
+
   /**
    * Create a new ACP session for this doStream() call.
    *
@@ -967,13 +981,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     signal?: AbortSignal,
   ): Promise<{ session: ACPSession; created: boolean }> {
     signal?.throwIfAborted()
+    const configuredId = this.configuredSession(affinityId)
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined
     let toolNames = ""
     const generation = engineFor(this.client).scopedTools ? randomBytes(16).toString("hex") : undefined
     const previousSessionId = engineFor(this.client).scopedTools && !reset && affinityId
-      ? this.config.sessionId ?? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
+      ? configuredId ?? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
     const previousToolsPath = previousSessionId ? this.client.getSessionToolsFilePath(previousSessionId) : undefined
     const checkCancellation = (): void => {
       if (!signal?.aborted) return
@@ -982,6 +997,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     const abandon = async (sessionId: string): Promise<void> => {
       const oldPath = this.client.getSessionToolsFilePath(sessionId)
+      this.supersedeConfiguredSession(sessionId, affinityId)
       await this.client.abandonSession(sessionId)
       this.sessionToolsFiles.delete(sessionId)
       if (oldPath && oldPath === toolsFilePath) {
@@ -1020,11 +1036,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // re-read from `this.currentAffinityId` after an await: another concurrent
     // doStream() on the same model instance may have overwritten that field.
     if (affinityId && !reset) {
-      if (this.config.sessionId) {
+      if (configuredId) {
         try {
-          const loaded = (engineFor(this.client).scopedTools ? this.client.getResidentSession(this.config.sessionId) : undefined) ?? await this.client.loadSession(this.config.sessionId, toolsFilePath)
+          const loaded = (engineFor(this.client).scopedTools ? this.client.getResidentSession(configuredId) : undefined) ?? await this.client.loadSession(configuredId, toolsFilePath)
           checkCancellation()
-          const sessionId = loaded.sessionId || this.config.sessionId
+          const sessionId = loaded.sessionId || configuredId
           if (engineFor(this.client).scopedTools) toolsFilePath = this.client.getSessionToolsFilePath(sessionId) ?? toolsFilePath
           if (!loaded.sessionId) loaded.sessionId = sessionId
           await this.ensureSessionMode(loaded)
@@ -1035,8 +1051,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           return { session: loaded, created: false }
         } catch (err) {
           if (err instanceof KiroModeError) throw err
-          if (engineFor(this.client).scopedTools && !this.client.canRecoverSessionLoad(err, this.config.sessionId)) throw err
-          if (engineFor(this.client).scopedTools) await abandon(this.config.sessionId)
+          if (engineFor(this.client).scopedTools && !this.client.canRecoverSessionLoad(err, configuredId)) throw err
+          if (engineFor(this.client).scopedTools) await abandon(configuredId)
           // Fall through to persisted session or create new
         }
       }
@@ -2753,8 +2769,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options,
       recoverPrompt: !created && engineFor(this.client).scopedTools ? async (error) => {
         if (!this.client.canRecoverSessionPrompt(error)) return undefined
-        const replacement = await this.startFreshPrompt(options, true, promptAbort)
+        this.supersedeConfiguredSession(sessionId, sessionAffinity)
+        await this.client.abandonSession(sessionId)
         this.cleanupSessionToolsFile(sessionId)
+        const replacement = await this.startFreshPrompt(options, true, promptAbort)
         return replacement.stream
       } : undefined,
       savePendingTurn: (state) => {
