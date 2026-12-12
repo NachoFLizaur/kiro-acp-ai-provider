@@ -1048,8 +1048,9 @@ export class ACPClient {
   }
 
   private recordSessionMode(sessionId: string, modeId: unknown): boolean {
-    if (this.restoreFailures.has(sessionId)) return false
     const restoration = this.modeRestorations.get(sessionId)
+    const failure = this.restoreFailures.get(sessionId)
+    if (failure && failure !== restoration?.previousRestore) return false
     if (restoration) {
       restoration.modeId = modeId
       for (const listener of this.configListeners.get(sessionId) ?? []) listener()
