@@ -61,6 +61,7 @@ export interface IPCServerOptions {
 export interface IPCServer {
   /** @internal */
   onLaneDisconnect?(listener: (laneId: string, generation?: string) => void): () => void
+  /** Cancel pending calls for a disconnected bridge lane. */
   cancelLane?(laneId: string): void
   start(): Promise<number>
   stop(): Promise<void>

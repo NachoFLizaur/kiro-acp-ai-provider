@@ -6,5 +6,5 @@
   },
   "include": ["../../scripts/**/*.ts"],
   "exclude": [],
-  "files": ["permission-request.typecheck.ts", "steering-config.typecheck.ts", "cancel-turn.typecheck.ts", "auth-env.typecheck.ts", "initialize.typecheck.ts", "policy-reasons.typecheck.ts", "session-config.typecheck.ts"]
+  "files": ["permission-request.typecheck.ts", "steering-config.typecheck.ts", "cancel-turn.typecheck.ts", "auth-env.typecheck.ts", "initialize.typecheck.ts", "policy-reasons.typecheck.ts", "session-config.typecheck.ts", "ipc-cancel-lane.typecheck.ts"]
 }
