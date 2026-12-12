@@ -16,3 +16,6 @@ export const KIRO_MODE_REASON = "agent-mode-not-confirmed" as const
 export const KIRO_SESSION_RESTORE_REASON = "session-mode-not-restored" as const
 /** The session's own bridge failed. @since 3.4.0 */
 export const KIRO_BRIDGE_REASON = "session-bridge-failed" as const
+
+/** The requested session was closed or replaced. @since 3.4.0 */
+export const KIRO_SESSION_CLOSED_REASON = "session-closed" as const

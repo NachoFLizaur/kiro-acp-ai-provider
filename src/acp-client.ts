@@ -19,8 +19,8 @@ import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
 import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
-import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
-export { KiroACPError, KiroACPConnectionError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON } from "./acp-errors"
+import { KiroACPError, KiroACPConnectionError, KIRO_SESSION_CLOSED_REASON } from "./acp-errors"
+export { KiroACPError, KiroACPConnectionError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON, KIRO_SESSION_CLOSED_REASON } from "./acp-errors"
 
 function appendDebugRecord(record: Record<string, unknown>): void {
   const path = process.env.KIRO_ACP_DEBUG_FILE
@@ -1060,7 +1060,7 @@ export class ACPClient {
     if (this.toolsFilePath === path) this.toolsFilePath = null
     if (path) this.removeSessionToolsFile(path)
     this.sessionBridgePaths.delete(sessionId)
-    this.rejectSessionPrompts(sessionId, new KiroModeError())
+    this.rejectSessionPrompts(sessionId, new KiroACPError("Kiro session was closed", -1, { reason: KIRO_SESSION_CLOSED_REASON }))
     this.promptCallbacks.delete(sessionId)
     this.promptTokens.delete(sessionId)
     this.metadata.delete(sessionId)

@@ -8,6 +8,7 @@ export {
   KIRO_MODE_REASON,
   KIRO_SESSION_RESTORE_REASON,
   KIRO_BRIDGE_REASON,
+  KIRO_SESSION_CLOSED_REASON,
   isKiroNotLoggedInError,
   type ACPClientOptions,
   type ACPSession,
