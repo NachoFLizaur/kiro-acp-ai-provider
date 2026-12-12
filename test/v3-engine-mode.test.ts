@@ -84,6 +84,23 @@ test("mode failures on either load path never create a replacement session", asy
   expect(create).not.toHaveBeenCalled()
 })
 
+for (const ongoing of [false, true]) test(`not_found after load blocks prompting with ongoing turn ${ongoing}`, async () => {
+  const h = harness()
+  h.handle((m, p) => {
+    if (m.method === "session/load") {
+      p.reply(m.id, { modes: { currentModeId: h.client.getAgentName() } })
+      return true
+    }
+    return m.method === "session/prompt"
+  })
+  await h.client.start()
+  await h.client.loadSession("loaded")
+  const pending = ongoing ? h.client.prompt({ sessionId: "loaded", prompt: [], onUpdate() {} }).catch((error) => error) : undefined
+  h.processes[0]!.notify("_kiro/customAgent/not_found", { sessionId: "loaded", requestedAgent: h.client.getAgentName(), fallbackAgent: "vibe" })
+  if (pending) expect(await pending).toBeInstanceOf(KiroModeError)
+  await expect(h.client.prompt({ sessionId: "loaded", prompt: [], onUpdate() {} })).rejects.toBeInstanceOf(KiroModeError)
+})
+
 test("clones retain v3 and isolate their agent mode", async () => {
   const h = harness()
   const clone = h.client.clone()

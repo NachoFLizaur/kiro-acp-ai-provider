@@ -23,6 +23,7 @@ export {
   type CommandResult,
   type EffortOptionsResult,
   type SessionMetadata,
+  type SessionConfigOption,
   type PromptOptions,
 } from "./acp-client"
 

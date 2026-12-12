@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync
 import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
 import { getMcpServerName, mcpServerEntry, writeAgentConfig, writeV3AgentConfig, removeAgentConfig } from "./agent-config"
-import { v2Engine, v3Engine, KiroModeError, type KiroEngine } from "./kiro-engine"
+import { v2Engine, v3Engine, bindEngine, KiroModeError, type KiroEngine } from "./kiro-engine"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
@@ -50,6 +50,19 @@ export interface ACPSession {
   sessionId: string
   modes: { currentModeId: string; availableModes: Mode[] }
   models: { currentModelId: string; availableModels: Model[] }
+  configOptions?: SessionConfigOption[]
+}
+
+/** Runtime selector values and metadata supplied by Kiro. @since 3.4.0 */
+export interface SessionConfigOption {
+  id: string
+  currentValue: string
+  options: Array<{
+    value: string
+    name: string
+    description?: string
+    _meta?: { kiro?: { hasEffort?: boolean; effortLevels?: string[]; defaultEffortLevel?: string } }
+  }>
 }
 
 export interface SessionUpdate {
@@ -320,6 +333,7 @@ interface PendingRequest {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000 // 5 minutes (prompts can be long)
+const V3_CONFIG_WAIT_MS = 2000
 const INITIALIZE_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 10_000
 const PROCESS_CLOSE_TIMEOUT_MS = 1_000
@@ -345,6 +359,11 @@ export class ACPClient {
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly modeErrors = new Map<string, KiroModeError>()
+  private readonly sessions = new Map<string, ACPSession>()
+  private readonly configUpdates = new Map<string, SessionConfigOption[]>()
+  private readonly configListeners = new Map<string, Set<() => void>>()
+  private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
+  private readonly loadingSessions = new Set<string>()
   private readonly instructionDelivery = new InstructionDeliveryLedger()
   private readonly promptCallbacks = new Map<string, (update: SessionUpdate) => void>()
   private readonly promptTokens = new Map<string, symbol>()
@@ -414,6 +433,7 @@ export class ACPClient {
     this.options = options
     observeEnvironment(this, () => this.options.env)
     this.engine = options.engine === "v3" ? v3Engine : v2Engine
+    bindEngine(this, this.engine)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
   }
 
@@ -642,6 +662,12 @@ export class ACPClient {
     forgetLostPrompts(this)
     this.metadata.clear()
     this.modeErrors.clear()
+    this.sessions.clear()
+    for (const listeners of this.configListeners.values()) for (const listener of listeners) listener()
+    this.configListeners.clear()
+    this.configUpdates.clear()
+    this.sessionUsage.clear()
+    this.loadingSessions.clear()
     this.promptCallbacks.clear()
     this.promptTokens.clear()
     this.toolsReadyListeners.clear()
@@ -706,6 +732,7 @@ export class ACPClient {
     }
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
     this.validateSessionMode(session)
+    this.cacheSession(session)
     return session
   }
 
@@ -714,11 +741,14 @@ export class ACPClient {
     const mcpServers: AcpStdioMcpServer[] = toolsFilePath
       ? this.mcpEntriesForToolsFile(toolsFilePath)
       : (this.sessionMcpEntries.get(sessionId) ?? [])
-    const result = await this.sendRequest("session/load", {
-      sessionId,
-      cwd: this.options.cwd,
-      mcpServers,
-    })
+    this.loadingSessions.add(sessionId)
+    this.configUpdates.delete(sessionId)
+    let result: unknown
+    try {
+      result = await this.sendRequest("session/load", { sessionId, cwd: this.options.cwd, mcpServers })
+    } finally {
+      this.loadingSessions.delete(sessionId)
+    }
     const session = result as ACPSession
     if (!session || typeof session !== "object") {
       throw new KiroACPError("Invalid response from session/load: expected object", -1)
@@ -726,7 +756,46 @@ export class ACPClient {
     if (!session.sessionId) session.sessionId = sessionId
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
     this.validateSessionMode(session)
+    this.cacheSession(session)
     return session
+  }
+
+  private cacheSession(session: ACPSession): void {
+    if (!this.engine.scopedTools) return
+    if (this.engine.config) {
+      const mode = session.configOptions?.find((option) => option.id === "mode")
+      if (mode && !this.recordSessionMode(session.sessionId, mode.currentValue)) this.assertSessionMode(session.sessionId)
+    }
+    const options = this.configUpdates.get(session.sessionId)
+    if (options) session.configOptions = options
+    this.engine.config?.updateSession(session)
+    this.sessions.set(session.sessionId, session)
+  }
+
+  private recordSessionMode(sessionId: string, modeId: unknown): boolean {
+    if (this.options.agent && modeId !== this.getAgentName()) {
+      this.failSessionMode(sessionId)
+      return false
+    }
+    if (this.modeErrors.has(sessionId)) return false
+    const session = this.sessions.get(sessionId)
+    if (session && typeof modeId === "string") session.modes.currentModeId = modeId
+    return true
+  }
+
+  private failSessionMode(sessionId: string): void {
+    const error = new KiroModeError()
+    this.modeErrors.set(sessionId, error)
+    if (this.sessionMcpEntries.has(sessionId)) {
+      this.sendNotification("session/cancel", { sessionId })
+      for (const [id, pending] of this.pending) {
+        if (pending.method !== "session/prompt" || pending.sessionId !== sessionId) continue
+        this.pending.delete(id)
+        clearTimeout(pending.timer ?? undefined)
+        pending.reject(error)
+      }
+    }
+    for (const listener of this.configListeners.get(sessionId) ?? []) listener()
   }
 
   private validateSessionMode(session: ACPSession): void {
@@ -741,8 +810,29 @@ export class ACPClient {
 
   /** @internal */
   assertSessionMode(sessionId: string): void {
-    const error = this.modeErrors.get(sessionId)
+    const error = this.sessionError(sessionId)
     if (error) throw error
+  }
+
+  private sessionError(sessionId: string): Error | undefined { return this.modeErrors.get(sessionId) }
+
+  private async waitForSession(sessionId: string, ready: () => boolean, timeoutMs = V3_CONFIG_WAIT_MS): Promise<void> {
+    const done = () => ready() || !this.running || this.sessionError(sessionId) !== undefined
+    if (done()) return
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(timer)
+        listeners.delete(changed)
+        if (!listeners.size) this.configListeners.delete(sessionId)
+        resolve()
+      }
+      const changed = () => { if (done()) finish() }
+      const listeners = this.configListeners.get(sessionId) ?? new Set<() => void>()
+      const timer = setTimeout(finish, timeoutMs)
+      listeners.add(changed)
+      this.configListeners.set(sessionId, listeners)
+      changed()
+    })
   }
 
   // -------------------------------------------------------------------------
@@ -793,6 +883,10 @@ export class ACPClient {
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
     this.assertSessionMode(sessionId)
+    if (this.engine.id === "v3") {
+      const previous = this.metadata.get(sessionId)
+      this.metadata.set(sessionId, { sessionId, contextUsagePercentage: previous?.contextUsagePercentage })
+    }
 
     const token = Symbol()
     this.promptTokens.set(sessionId, token)
@@ -850,22 +944,98 @@ export class ACPClient {
   // -------------------------------------------------------------------------
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
+    if (this.engine.config) {
+      await this.waitForModelOption(sessionId)
+      await this.setConfigOption(sessionId, "model", modelId)
+      return
+    }
     await this.executeCommand(sessionId, "model", { value: modelId })
   }
 
+  /** @internal */
+  async waitForModelOption(sessionId: string): Promise<void> {
+    if (!this.engine.config) return
+    const catalogReady = (): boolean => {
+      const options = this.sessions.get(sessionId)?.configOptions
+      const model = options?.find(option => option.id === "model")
+      if (!model) return false
+      // One bare model is a bootstrap placeholder, not a settled catalog.
+      // Runtime metadata, effort options, or additional choices end that wait.
+      const values = Array.isArray(model.options) ? model.options.filter(option => option && typeof option.value === "string" && option.value.length > 0) : []
+      const sole = values.length === 1 ? values[0] : undefined
+      const meta = sole?._meta?.kiro
+      return !sole || (typeof sole.description === "string" && sole.description.trim().length > 0) ||
+        (typeof meta === "object" && meta !== null && !Array.isArray(meta)) ||
+        options!.some(option => option.id === "effortLevel")
+    }
+    await this.waitForSession(sessionId, () => catalogReady() || !this.sessions.has(sessionId))
+    this.assertSessionMode(sessionId)
+    if (!this.running) throw new KiroACPConnectionError("Client is not running")
+    if (!catalogReady()) throw new KiroACPError(`Model options did not become available within ${V3_CONFIG_WAIT_MS}ms`, -1)
+  }
+
   async setEffort(sessionId: string, level: KiroEffort): Promise<CommandResult> {
+    if (this.engine.config) {
+      this.assertSessionMode(sessionId)
+      await this.waitForEffortOption(sessionId)
+      this.assertSessionMode(sessionId)
+      const session = this.sessions.get(sessionId)
+      const effort = session?.configOptions?.find((option) => option.id === "effortLevel")
+      if (effort) {
+        if (effort.currentValue !== level) await this.setConfigOption(sessionId, "effortLevel", level)
+      } else if (session && this.engine.config.supportsEffort(session) !== false) {
+        return { success: false, message: `Effort options did not become available within ${V3_CONFIG_WAIT_MS}ms` }
+      }
+      return { success: true, message: "" }
+    }
     return this.executeCommand(sessionId, "effort", { value: level })
+  }
+
+  private async waitForEffortOption(sessionId: string): Promise<void> {
+    // Cold catalogs can omit both effort metadata and the effort option.
+    const ready = (): boolean => {
+      const session = this.sessions.get(sessionId)
+      return !session || this.modeErrors.has(sessionId) ||
+        session.configOptions?.some((option) => option.id === "effortLevel") === true ||
+        this.engine.config!.supportsEffort(session) === false
+    }
+    await this.waitForSession(sessionId, ready)
   }
 
   async requestEffortOptions(
     sessionId: string,
   ): Promise<EffortOptionsResult | undefined> {
+    if (this.engine.config) {
+      const session = this.sessions.get(sessionId)
+      return session ? this.engine.config.effortOptions(session) : undefined
+    }
     const result = await this.sendRequest("_kiro.dev/commands/options", {
       sessionId,
       command: "effort",
       partial: "",
     })
     return parseEffortOptions(result)
+  }
+
+  private async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
+    const previous = this.configUpdates.get(sessionId)
+    const result = await this.sendRequest("session/set_config_option", { sessionId, configId, value }) as { configOptions?: SessionConfigOption[] } | undefined
+    this.assertSessionMode(sessionId)
+    if (!Array.isArray(result?.configOptions)) {
+      throw new KiroACPError("Invalid response from session/set_config_option: missing configOptions", -1)
+    }
+    const reportedMode = result.configOptions.find((option) => option.id === "mode")
+    if (reportedMode && !this.recordSessionMode(sessionId, reportedMode.currentValue)) this.assertSessionMode(sessionId)
+    const session = this.sessions.get(sessionId)
+    if (session) {
+      const updated = this.configUpdates.get(sessionId)
+      const options = updated && updated !== previous ? updated : result.configOptions
+      const mode = options.find((option) => option.id === "mode")
+      if (mode && !this.recordSessionMode(sessionId, mode.currentValue)) this.assertSessionMode(sessionId)
+      session.configOptions = options
+      this.engine.config!.updateSession(session)
+      for (const listener of this.configListeners.get(sessionId) ?? []) listener()
+    }
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
@@ -915,6 +1085,13 @@ export class ACPClient {
   }
 
   getAllMetadata(): SessionMetadata[] {
+    if (this.engine.id === "v3") {
+      const ids = new Set([...this.metadata.keys(), ...this.sessionUsage.keys()])
+      return [...ids].map((sessionId) => ({
+        ...this.metadata.get(sessionId), sessionId,
+        ...(this.sessionUsage.has(sessionId) ? { meteringUsage: this.sessionUsage.get(sessionId) } : {}),
+      }))
+    }
     return [...this.metadata.values()]
   }
 
@@ -1089,16 +1266,23 @@ export class ACPClient {
   waitForToolsReady(options?: {
     timeoutMs?: number
     expectedTools?: string[]
+    sessionId?: string
   }): Promise<AvailableTool[]> {
-    const { timeoutMs = 5000, expectedTools } = options ?? {}
+    const { timeoutMs = 5000, expectedTools, sessionId } = options ?? {}
+    const scoped = this.engine.id === "v3"
+    if (scoped && !sessionId) return Promise.resolve([])
+    const current = (): AvailableTool[] => scoped ? this.sessionTools.get(sessionId!) ?? [] : this.availableTools
+    const ready = (tools: AvailableTool[]): boolean => !expectedTools || expectedTools.every((name) => tools.some((tool) => tool.name === name))
+    if (scoped && this.sessionTools.has(sessionId!) && ready(current())) return Promise.resolve(current())
 
     return new Promise<AvailableTool[]>((resolve) => {
       const timer = setTimeout(() => {
         this.removeToolsReadyListener(handler)
-        resolve(this.availableTools)
+        resolve(current())
       }, timeoutMs)
 
-      const handler = (tools: AvailableTool[]): void => {
+      const handler = (tools: AvailableTool[], toolsSessionId?: string): void => {
+        if (scoped && toolsSessionId !== sessionId) return
         if (!expectedTools) {
           clearTimeout(timer)
           this.removeToolsReadyListener(handler)
@@ -1145,7 +1329,7 @@ export class ACPClient {
     timeoutMs = 5000,
   ): Promise<boolean> {
     // Assumes the length limit applies after stripping; a wrong guess only falls back to the timeout.
-    const reportedExpectedTools = [...new Set(expectedTools
+    const reportedExpectedTools = this.engine.id === "v3" ? [...new Set(expectedTools)] : [...new Set(expectedTools
       .map((name) => name.replace(/[^A-Za-z0-9_-]/g, ""))
       .filter((name) => name.length > 0 && name.length <= 64))]
     if (reportedExpectedTools.length === 0) return Promise.resolve(true)
@@ -1541,29 +1725,50 @@ export class ACPClient {
 
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
+    const mapped = this.engine.mapNotification?.(msg.method, params)
+    if (mapped) {
+      const sessionId = mapped.sessionId
+      if (mapped.kind === "modeNotFound") {
+        if (!this.options.agent) return
+        this.failSessionMode(sessionId)
+        return
+      }
+      if (mapped.kind === "config") {
+        const mode = mapped.configOptions.find((option) => option.id === "mode")
+        if (mode && !this.recordSessionMode(sessionId, mode.currentValue)) return
+        if (this.modeErrors.has(sessionId)) return
+        this.configUpdates.set(sessionId, mapped.configOptions)
+        const session = this.sessions.get(sessionId)
+        if (session) {
+          session.configOptions = mapped.configOptions
+          this.engine.config!.updateSession(session)
+        }
+        for (const listener of this.configListeners.get(sessionId) ?? []) listener()
+      }
+      if (mapped.kind === "mode" && !this.recordSessionMode(sessionId, mapped.modeId)) return
+      if (mapped.kind === "tools") {
+        this.sessionTools.set(sessionId, mapped.tools)
+        this.availableTools = [...this.sessionTools.values()].flat()
+        for (const listener of this.toolsReadyListeners) listener(mapped.tools, sessionId)
+        return
+      }
+      if (mapped.kind === "usage") {
+        if (mapped.metering) this.sessionUsage.set(sessionId, mapped.metering)
+      } else if (mapped.kind === "context") {
+        this.instructionDelivery.recordUsage(sessionId, mapped.percentage)
+        this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, contextUsagePercentage: mapped.percentage })
+      } else if (mapped.kind === "turn" && !mapped.replay && !this.loadingSessions.has(sessionId) && this.promptTokens.has(sessionId)) {
+        this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, ...mapped.metadata })
+      }
+    }
 
     switch (msg.method) {
-      case "_kiro/customAgent/not_found": {
-        if (this.engine.id !== "v3" || !this.options.agent || typeof params.sessionId !== "string") break
-        const error = new KiroModeError()
-        this.modeErrors.set(params.sessionId, error)
-        if (this.sessionMcpEntries.has(params.sessionId)) {
-          this.sendNotification("session/cancel", { sessionId: params.sessionId })
-          for (const [id, pending] of this.pending) {
-            if (pending.method !== "session/prompt" || pending.sessionId !== params.sessionId) continue
-            this.pending.delete(id)
-            clearTimeout(pending.timer ?? undefined)
-            pending.reject(error)
-          }
-        }
-        break
-      }
       case "session/update":
         this.handleSessionUpdate(params)
         break
 
       case "_kiro.dev/metadata":
-        this.handleMetadata(params)
+        if (this.engine.id === "v2") this.handleMetadata(params)
         break
 
       case "_kiro.dev/session/update":
@@ -1577,6 +1782,7 @@ export class ACPClient {
         break
 
       case "_kiro.dev/commands/available": {
+        if (this.engine.id === "v3") break
         const tools = (Array.isArray(params.tools) ? params.tools : []) as AvailableTool[]
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined
         this.availableTools = tools
@@ -1618,6 +1824,7 @@ export class ACPClient {
 
     if (!update) return
     if (sessionId && this.modeErrors.has(sessionId)) return
+    if (this.engine.isInternalToolCall?.(update)) return
 
     const injected = steeringInjectedContent(update)
     if (sessionId && injected !== undefined) {

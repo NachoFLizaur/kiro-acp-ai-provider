@@ -7,6 +7,19 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { ACPClient, type ACPClientOptions } from "../src/acp-client"
 
+export function v3ConfigOptions(model = "claude-haiku-5.5", effort = "medium") {
+  return [
+    { type: "select", id: "model", name: "Model", category: "model", currentValue: model, options: [
+      { value: "claude-haiku-5.5", name: "claude-haiku-5.5", description: "Claude Haiku 5.5 model with 1M context window",
+        _meta: { kiro: { rateMultiplier: 0.06, hasEffort: true, effortLevels: ["low", "medium", "high", "xhigh", "max"], defaultEffortLevel: "medium" } } },
+      { value: "claude-haiku-4.5", name: "claude-haiku-4.5", _meta: { kiro: { hasEffort: false } } },
+    ] },
+    ...(model === "claude-haiku-4.5" ? [] : [{ type: "select", id: "effortLevel", name: "Effort", category: "thought_level", currentValue: effort,
+      options: ["low", "medium", "high", "xhigh", "max"].map((value) => ({ value, name: value })),
+    }]),
+  ]
+}
+
 export class FakeACPProcess extends EventEmitter {
   stdin = new PassThrough()
   stdout = new PassThrough()
@@ -44,7 +57,7 @@ export function v3Harness(options: Partial<ACPClientOptions> = {}) {
         case "session/new": proc.reply(message.id, {
           sessionId: `session-${processes.length}-${proc.messages.filter((m) => m.method === "session/new").length}`,
           modes: { currentModeId: message.params._meta?.kiro?.modeId ?? "vibe", availableModes: [] },
-          models: { currentModelId: "claude-haiku-5.5", availableModels: [] },
+          configOptions: v3ConfigOptions(),
         }); break
         case "session/prompt": proc.reply(message.id, { stopReason: "end_turn" }); break
         case "_kiro.dev/commands/execute": proc.reply(message.id, { success: true, message: "selected" }); break

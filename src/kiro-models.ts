@@ -1,5 +1,6 @@
 import { ACPClient, type Model } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
+import { v3Engine } from "./kiro-engine"
 
 export interface ListModelsOptions {
   cwd?: string
@@ -26,6 +27,10 @@ export async function listModels(options?: ListModelsOptions): Promise<ModelWith
     await client.start()
     const session = await client.createSession()
     sessionId = session.sessionId
+    if (options?.engine === "v3") {
+      await client.waitForModelOption(sessionId)
+      return v3Engine.config!.listModels(session)
+    }
     originalModelId = session.models.currentModelId
 
     const models: ModelWithEfforts[] = []

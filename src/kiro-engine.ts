@@ -1,9 +1,10 @@
-import type { ACPClientOptions, InitializeResult, ACPSession, PermissionRequest } from "./acp-client"
+import type { ACPClient, ACPClientOptions, ACPSession, PermissionRequest, EffortOptionsResult, Model, AvailableTool, SessionMetadata, SessionUpdate, SessionConfigOption } from "./acp-client"
 import { generateToollessAgentConfig } from "./agent-config"
 import { KiroACPError, KIRO_MODE_REASON } from "./acp-errors"
 
 export interface KiroEngine {
   readonly id: "v2" | "v3"
+  readonly scopedTools: boolean
   launchArgs(options: ACPClientOptions, agentName?: string, pinEngine?: boolean): string[]
   checkInitialize(result: unknown): string | undefined
   logDir(result: unknown): string | undefined
@@ -11,6 +12,32 @@ export interface KiroEngine {
   newSessionParams(cwd: string, mcpServers: unknown[], agentName?: string): Record<string, unknown>
   checkSessionMode(session: ACPSession, agentName?: string): void
   permissionServerName(request: PermissionRequest): unknown
+  config?: {
+    updateSession(session: ACPSession): void
+    effortOptions(session: ACPSession): EffortOptionsResult | undefined
+    supportsEffort(session: ACPSession): boolean | undefined
+    listModels(session: ACPSession): Array<Model & EffortOptionsResult>
+  }
+  mapNotification?(method: string, params: Record<string, unknown>): EngineNotification | undefined
+  isInternalToolCall?(update: SessionUpdate): boolean
+}
+
+type EngineNotification =
+  | { kind: "tools"; sessionId: string; tools: AvailableTool[] }
+  | { kind: "modeNotFound"; sessionId: string }
+  | { kind: "turn"; sessionId: string; metadata: Partial<SessionMetadata>; replay: boolean }
+  | { kind: "usage"; sessionId: string; metering: SessionMetadata["meteringUsage"] }
+  | { kind: "context"; sessionId: string; percentage: number }
+  | { kind: "config"; sessionId: string; configOptions: SessionConfigOption[] }
+  | { kind: "mode"; sessionId: string; modeId: unknown }
+
+function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
+  if (!Array.isArray(value)) return undefined
+  const entries = value.filter((entry) => entry?.unit === "credit" &&
+    typeof entry.usage === "number" && Number.isFinite(entry.usage) && entry.usage >= 0)
+  if (entries.length === 0) return undefined
+  const total = entries.reduce((sum, entry) => sum + entry.usage, 0)
+  return Number.isFinite(total) ? [{ unit: "credit", unitPlural: "credits", value: total }] : undefined
 }
 
 export class KiroModeError extends KiroACPError {
@@ -21,6 +48,7 @@ interface V3InitializeResult { agentCapabilities: Record<string, unknown> }
 
 export const v2Engine: KiroEngine = {
   id: "v2",
+  scopedTools: false,
   launchArgs(options, agentName, pinEngine = true) {
     const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
     if (agentName) args.push("--agent", agentName)
@@ -42,6 +70,7 @@ export const v2Engine: KiroEngine = {
 export const v3Engine: KiroEngine = {
   ...v2Engine,
   id: "v3",
+  scopedTools: true,
   launchArgs() { return ["acp", "--agent-engine", "v3"] },
   checkInitialize(result) {
     const capabilities = (result as V3InitializeResult | null)?.agentCapabilities
@@ -68,4 +97,94 @@ export const v3Engine: KiroEngine = {
     const kiro = request?._meta?.kiro as { mcpTool?: { identity?: { serverName?: unknown } } } | undefined
     return kiro?.mcpTool?.identity?.serverName
   },
+  config: {
+    updateSession(session) {
+      const model = session.configOptions?.find((option) => option.id === "model")
+      session.models = {
+        currentModelId: model?.currentValue ?? "",
+        availableModels: (model?.options ?? []).map((option) => ({
+          modelId: option.value, name: option.name,
+          ...(option.description === undefined ? {} : { description: option.description }),
+        })),
+      }
+    },
+    effortOptions(session) {
+      const effort = session.configOptions?.find((option) => option.id === "effortLevel")
+      if (!effort) return undefined
+      const runtimeEfforts = [...new Set(effort.options.map((option) => option.value).filter((value) => typeof value === "string" && value.length > 0))]
+      return { runtimeEfforts, ...(runtimeEfforts.includes(effort.currentValue) ? { baselineEffort: effort.currentValue } : {}) }
+    },
+    supportsEffort(session) {
+      const model = session.configOptions?.find((option) => option.id === "model")
+      const value = model?.options.find((option) => option.value === model.currentValue)
+      return value?._meta?.kiro?.hasEffort
+    },
+    listModels(session) {
+      const model = session.configOptions?.find((option) => option.id === "model")
+      return (model?.options ?? []).map((option) => {
+        const meta = option._meta?.kiro
+        const runtimeEfforts = meta?.hasEffort === true && Array.isArray(meta.effortLevels)
+          ? [...new Set(meta.effortLevels.filter((value) => typeof value === "string" && value.length > 0))] : []
+        const baseline = meta?.defaultEffortLevel
+        return {
+          modelId: option.value, name: option.name,
+          ...(option.description === undefined ? {} : { description: option.description }),
+          runtimeEfforts,
+          ...(baseline !== undefined && runtimeEfforts.includes(baseline) ? { baselineEffort: baseline } : {}),
+        }
+      })
+    },
+  },
+  mapNotification(method, params) {
+    const sessionId = params.sessionId
+    if (typeof sessionId !== "string") return undefined
+    if (method === "_kiro/customAgent/not_found") return { kind: "modeNotFound", sessionId }
+    if (method === "_kiro/tools/didChange") {
+      const tools: AvailableTool[] = []
+      for (const entry of Array.isArray(params.tags) ? params.tags : []) {
+        const tag = typeof entry === "string" ? entry : entry?.tag
+        const match = typeof tag === "string" ? /^@([^/]+)\/(.+)$/.exec(tag) : null
+        if (match) tools.push({ name: match[2]!, source: `mcp:${match[1]}`,
+          ...(typeof entry?.description === "string" ? { description: entry.description } : {}),
+        })
+      }
+      return { kind: "tools", sessionId, tools }
+    }
+    if (method !== "session/update" && method !== "_kiro.dev/session/update") return undefined
+    const update = params.update as SessionUpdate | undefined
+    if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+      return { kind: "config", sessionId, configOptions: update.configOptions as SessionConfigOption[] }
+    }
+    if (update?.sessionUpdate === "current_mode_update" && "currentModeId" in update) {
+      return { kind: "mode", sessionId, modeId: update.currentModeId }
+    }
+    if (update?.sessionUpdate !== "session_info_update") return undefined
+    const kiro = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
+    if (!kiro) return undefined
+    if (kiro.kind === "turn_completion") {
+      const elapsed = kiro.elapsedTime
+      return { kind: "turn", sessionId, replay: kiro.replay === true, metadata: {
+        meteringUsage: creditMetering(kiro.promptTurnSummaries),
+        turnDurationMs: typeof elapsed === "number" && Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : undefined,
+      } }
+    }
+    if (kiro.kind === "session_usage") return { kind: "usage", sessionId, metering: creditMetering(kiro.credits) }
+    if (kiro.kind === "context_usage") {
+      const usage = (kiro.contextUsage as { usagePercentage?: unknown } | undefined)?.usagePercentage ?? kiro.usagePercentage
+      if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0) return { kind: "context", sessionId, percentage: usage }
+    }
+  },
+  isInternalToolCall(update) {
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return false
+    const kiro = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
+    if (kiro && "serverName" in kiro) return false
+    const input = update.rawInput
+    return typeof input === "object" && input !== null && !Array.isArray(input) &&
+      Object.keys(input).length === 1 && typeof (input as { id?: unknown }).id === "string" &&
+      (input as { id: string }).id.startsWith("tool::")
+  },
 }
+
+const clientEngines = new WeakMap<ACPClient, KiroEngine>()
+export function bindEngine(client: ACPClient, engine: KiroEngine): void { clientEngines.set(client, engine) }
+export function engineFor(client: ACPClient): KiroEngine { return clientEngines.get(client) ?? v2Engine }

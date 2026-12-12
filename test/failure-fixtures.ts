@@ -27,7 +27,10 @@ export function failureFixture(options: Partial<ACPClientOptions> = {}) {
       const m = JSON.parse(chunk.toString()); p.messages.push(m)
       if (handler(m, p)) return
       if (m.method === "initialize") p.reply(m.id, { agentInfo: { name: "kiro-cli", version: "3.10.2" }, agentCapabilities: {} })
-      if (m.method === "session/new") p.reply(m.id, { sessionId: `session-${++sessions}`, modes: { currentModeId: argv![argv!.indexOf("--agent") + 1], availableModes: [] }, models: { currentModelId: "model", availableModels: [] } })
+      if (m.method === "session/new") p.reply(m.id, { sessionId: `session-${++sessions}`,
+        modes: { currentModeId: options.engine === "v3" ? m.params._meta.kiro.modeId : argv![argv!.indexOf("--agent") + 1], availableModes: [] },
+        models: { currentModelId: "model", availableModels: [] },
+        ...(options.engine === "v3" ? { configOptions: [{ id: "model", currentValue: "model", options: [] }] } : {}) })
       if (m.method === "session/prompt") p.reply(m.id, { stopReason: "end_turn" })
     })
     processes.push(p); return p
