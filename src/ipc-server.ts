@@ -56,6 +56,9 @@ export interface ToolExecuteResponse {
 export interface IPCServerOptions {
   host?: string
   callMs?: number
+  /** Recheck call ownership before success settlement and the held response write; false/throw cancels.
+   * Omit to preserve legacy admission. */
+  canDeliverResult?: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => boolean
 }
 
 export interface IPCServer {
@@ -140,6 +143,7 @@ class IPCServerImpl implements IPCServer {
   private port: number | null = null
   private readonly host: string
   private readonly callMs: number
+  private readonly canDeliverResult: IPCServerOptions["canDeliverResult"]
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
   private readonly retiredCallIds = new Set<string>()
@@ -149,6 +153,7 @@ class IPCServerImpl implements IPCServer {
   constructor(options: IPCServerOptions = {}) {
     this.host = options.host ?? "127.0.0.1"
     this.callMs = options.callMs ?? deriveToolTimeLimits().callMs
+    this.canDeliverResult = options.canDeliverResult
     this.secret = randomBytes(32).toString("hex")
   }
 
@@ -247,6 +252,10 @@ class IPCServerImpl implements IPCServer {
     const { callId, result, isError, content } = request
     const pending = this.pendingCalls.get(callId)
     if (!pending) return
+    if (!isError && !this.resultAllowed(callId, pending)) {
+      this.cancelToolCall(callId)
+      return
+    }
 
     clearTimeout(pending.timer)
     this.pendingCalls.delete(callId)
@@ -257,6 +266,12 @@ class IPCServerImpl implements IPCServer {
       ...(isError ? { error: result } : { result }),
       ...(content ? { content } : {}),
     })
+  }
+
+  private resultAllowed(callId: string, pending: PendingCallEntry): boolean {
+    if (!this.canDeliverResult) return true
+    try { return this.canDeliverResult({ callId, laneId: pending.laneId, laneGeneration: pending.laneGeneration }) === true }
+    catch { return false }
   }
 
   // -------------------------------------------------------------------------
@@ -401,7 +416,12 @@ class IPCServerImpl implements IPCServer {
 
     const result = await resultPromise
     res.off("close", release)
-    if (!res.destroyed && !req.socket.destroyed) respond(res, 200, result)
+    if (!res.destroyed && !req.socket.destroyed) {
+      if (result.status === "success" && !this.resultAllowed(callId, entry)) {
+        this.retireCall(callId)
+        respond(res, 200, { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
+      } else respond(res, 200, result)
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -444,15 +464,7 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
-    clearTimeout(pending.timer)
-    this.pendingCalls.delete(body.callId)
-    this.laneRouter.withdraw(body.callId)
-
-    pending.resolve({
-      status: body.isError ? "error" : "success",
-      ...(body.isError ? { error: body.result } : { result: body.result }),
-      ...(body.content ? { content: body.content } : {}),
-    })
+    this.resolveToolResult(body)
 
     respond(res, 200, { status: "ok" })
   }

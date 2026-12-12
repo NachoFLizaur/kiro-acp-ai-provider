@@ -517,7 +517,12 @@ export class ACPClient {
     }
 
     // IPC server must start BEFORE setupAgentConfig so we have the port
-    this.ipcServer = createIPCServer({ callMs: this.limits.callMs })
+    this.ipcServer = createIPCServer({ callMs: this.limits.callMs,
+      ...(this.engine.scopedTools ? { canDeliverResult: ({ laneId }: { laneId?: string }) => {
+        const sessionId = [...this.sessionBridgePaths].find(([, path]) => path === laneId)?.[0]
+        return sessionId !== undefined && this.sessionUsable(sessionId, "tool")
+      } } : {}),
+    })
     this.ipcPort = await this.ipcServer.start()
     if (this.engine.scopedTools) this.ipcServer.onLaneDisconnect?.((path, generation) => {
       for (const [sessionId, owned] of this.sessionBridgePaths) {
