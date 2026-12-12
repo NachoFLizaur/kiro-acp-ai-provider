@@ -22,17 +22,17 @@ async function finishUsage(engine: "v2" | "v3", percentage?: number, contextWind
   return usage
 }
 
-for (const [percentage, window, total] of [[12.3456, 100000, 12346], [12.3456, undefined, 24691], [0, 100000, 0], [undefined, 100000, undefined]] as const) test(`v3 exposes noCache for percentage ${String(percentage)} and window ${String(window)}`, async () => {
+for (const [percentage, window, total] of [[12.3456, 100000, 12345], [12.3456, undefined, 24690], [0, 100000, 0], [undefined, 100000, undefined]] as const) test(`v3 exposes noCache for percentage ${String(percentage)} and window ${String(window)}`, async () => {
   const usage = await finishUsage("v3", percentage, window)
   expect(usage.inputTokens).toEqual({ total, noCache: total, cacheRead: undefined, cacheWrite: undefined })
   expect(usage.inputTokens.noCache ?? 0).toBe(total ?? 0)
 })
 
-test("v3 uses v2's input token shape without changing the v3 total", async () => {
+test("v3 and v2 exclude estimated output from the same context total", async () => {
   const v2 = await finishUsage("v2", 1, 100000)
   const v3 = await finishUsage("v3", 1, 100000)
   expect(v2.inputTokens).toEqual({ total: 999, noCache: 999, cacheRead: undefined, cacheWrite: undefined })
-  expect(v3.inputTokens).toEqual({ ...v2.inputTokens, total: 1000, noCache: 1000 })
+  expect(v3.inputTokens).toEqual(v2.inputTokens)
 })
 
 test("v3 tool-step finish also reports non-cached input", async () => {
