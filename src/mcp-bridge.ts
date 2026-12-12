@@ -13,6 +13,7 @@ import { createInterface } from "node:readline"
 import * as fs from "node:fs"
 import * as http from "node:http"
 import { randomBytes } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { basename, dirname } from "node:path"
 import { ToolResultPager, PAGE_CHARS } from "./tool-result-pager"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
@@ -296,7 +297,7 @@ class MCPBridgeServer {
       const raw = fs.readFileSync(this.toolsPath, "utf-8")
       const parsed = JSON.parse(raw) as MCPToolsFile
       if (Array.isArray(parsed.tools)) {
-        this.tools = parsed.tools
+        this.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
       }
       if (parsed.ipcPort !== undefined) {
         this.ipcPort = parsed.ipcPort
@@ -357,6 +358,7 @@ class MCPBridgeServer {
   }
 
   updateTools(tools: MCPToolDefinition[], ipcPort?: number, ipcSecret?: string): void {
+    const changed = !isDeepStrictEqual(this.tools, tools)
     this.tools = tools
     if (ipcPort !== undefined) {
       this.ipcPort = ipcPort
@@ -365,7 +367,7 @@ class MCPBridgeServer {
       this.ipcSecret = ipcSecret
     }
     log("info", `Updated tool list: ${tools.length} tool(s)${ipcPort ? ` (ipcPort: ${ipcPort})` : ""}`)
-    sendNotification("notifications/tools/list_changed", {})
+    if (changed) sendNotification("notifications/tools/list_changed", {})
   }
 
   // -------------------------------------------------------------------------
