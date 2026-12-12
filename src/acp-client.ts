@@ -5,7 +5,7 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
-import { existsSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { getXdgDataHome } from "./session-storage"
 import { getMcpServerName, mcpServerEntry, writeAgentConfig, writeV3AgentConfig, removeAgentConfig } from "./agent-config"
@@ -422,6 +422,7 @@ export class ACPClient {
   }
 
   private resolvedBridgePath?: string
+  private extractedBridgeDirectory?: string
 
   private readonly sessionToolsFiles = new Set<string>()
 
@@ -1857,6 +1858,21 @@ export class ACPClient {
     return undefined
   }
 
+  private trustedExtractionDirectory(dataDir: string): string {
+    const bridgeDir = join(dataDir, "kiro-acp-ai-provider")
+    /* Recheck root and leaf before writes or cached reuse; unsafe ownership, permissions or links refuse extraction.
+       Windows retains directory/link checks but has no meaningful POSIX uid or mode oracle. */
+    for (const path of [dataDir, bridgeDir]) {
+      if (!lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { recursive: true, mode: 0o700 })
+      const info = lstatSync(path)
+      if (!info.isDirectory() || info.isSymbolicLink() || (process.platform !== "win32" &&
+        (info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0))) {
+        throw new KiroACPConnectionError("Unsafe MCP bridge extraction directory")
+      }
+    }
+    return bridgeDir
+  }
+
   /**
    * Resolve the MCP bridge script to a real filesystem path.
    *
@@ -1865,7 +1881,10 @@ export class ACPClient {
    * XDG extraction for compiled binaries.
    */
   private resolveBridgePath(): string {
-    if (this.resolvedBridgePath) return this.resolvedBridgePath
+    if (this.resolvedBridgePath) {
+      if (this.extractedBridgeDirectory) this.trustedExtractionDirectory(dirname(this.extractedBridgeDirectory))
+      return this.resolvedBridgePath
+    }
 
     // Strategy 1: Direct path next to this module (dev with file: symlink)
     try {
@@ -1936,7 +1955,8 @@ export class ACPClient {
     // Strategy 5: Extract embedded bridge to XDG data directory (compiled binary)
     if (MCP_BRIDGE_SOURCE) {
       const dataDir = getXdgDataHome()
-      const bridgeDir = join(dataDir, "kiro-acp-ai-provider")
+      const bridgeDir = this.trustedExtractionDirectory(dataDir)
+      this.extractedBridgeDirectory = bridgeDir
       const digest = createHash("sha256").update(MCP_BRIDGE_SOURCE).digest("hex")
       const bridgePath = join(bridgeDir, `mcp-bridge-${digest}.mjs`)
 
