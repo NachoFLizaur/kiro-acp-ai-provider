@@ -86,7 +86,10 @@ function fixture(cwd: string, rounds = [["call1"]]) {
     }),
     steer: mock(async (_session: string, text: string) => { events.push(`steer:${text}`); return true }),
     clearSteers: mock(async (_session: string) => {}),
-    onSteeringInjected: mock((fn: (sessionId: string, text: string) => void) => { injectionListeners.add(fn) }),
+    onSteeringInjected: mock((fn: (sessionId: string, text: string) => void) => {
+      injectionListeners.add(fn)
+      return () => { injectionListeners.delete(fn) }
+    }),
     needsInstructions: instructions.needsInstructions.bind(instructions),
     openInstructionDelivery: instructions.open.bind(instructions),
     acknowledgeInstructionDelivery: instructions.acknowledge.bind(instructions),
@@ -101,10 +104,10 @@ function fixture(cwd: string, rounds = [["call1"]]) {
     getOrCreateToolsFilePath: mock(() => join(cwd, "tools.json")),
     createSessionToolsFilePath: mock(() => join(cwd, "session-tools.json")), removeSessionToolsFile: mock(() => {}),
   }
-  const ledger = new SteeringLedger()
   const affinityPrompts = new Map<string, string[]>()
-  const config = { client: client as unknown as ACPClient, affinityPrompts, steeringLedger: ledger, stall: { afterMs: 0 } }
+  const config = { client: client as unknown as ACPClient, affinityPrompts, stall: { afterMs: 0 } }
   const model = new KiroACPLanguageModel("test-model", config)
+  const ledger = Reflect.get(model, "steeringLedger") as SteeringLedger
   const send = async (prompt: Prompt, target = model, headers: Options["headers"] = {}) => {
     const response = await target.doStream({ prompt, tools, headers: { "x-session-affinity": "conversation", ...headers } })
     const parts = await collect(response.stream)

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { ACPClient } from "../src/acp-client"
 import { SteeringLedger } from "../src/steering-ledger"
 import { createKiroAcp } from "../src/kiro-acp-provider"
+import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 
 test("bounds the number of conversations and entries retained", () => {
   const ledger = new SteeringLedger()
@@ -40,7 +41,6 @@ test("matches wrapped text only at the same index without substring matches", ()
 test("tracks exact injection text even when no prompt callback is installed", () => {
   const client = new ACPClient({ cwd: "." })
   const ledger = new SteeringLedger()
-  ledger.watch(client)
   const first = ledger.record("conversation", { index: 1, text: "continue", textOnly: true }, client, "session", "steered")
   const second = ledger.record("conversation", { index: 2, text: "continue", textOnly: true }, client, "session", "steered")
   const notify = (content: string) => (client as any).handleLine(JSON.stringify({ jsonrpc: "2.0",
@@ -51,6 +51,32 @@ test("tracks exact injection text even when no prompt callback is installed", ()
   notify("continue")
   expect(first.state).toBe("injected")
   expect(second.state).toBe("steered")
+  expect(Reflect.get(client, "steeringListeners").size).toBe(1)
   notify("continue")
   expect(second.state).toBe("injected")
+  expect(Reflect.get(client, "steeringListeners").size).toBe(0)
+})
+
+test("models share client-owned steering state without installing idle listeners", () => {
+  const client = new ACPClient({ cwd: "." })
+  const first = new KiroACPLanguageModel("first", { client })
+  for (let index = 0; index < 128; index++) {
+    const model = new KiroACPLanguageModel("other", { client })
+    expect(Reflect.get(model, "steeringLedger")).toBe(Reflect.get(first, "steeringLedger"))
+  }
+  expect(Reflect.get(client, "steeringListeners").size).toBe(0)
+})
+
+test("releases injection subscriptions after reconciliation and reset", async () => {
+  const client = new ACPClient({ cwd: "." })
+  const ledger = new SteeringLedger()
+  const message = { index: 1, text: "continue", textOnly: true }
+  ledger.record("conversation", message, client, "session", "steered")
+  expect(Reflect.get(client, "steeringListeners").size).toBe(1)
+  await ledger.reconcile("conversation")
+  expect(Reflect.get(client, "steeringListeners").size).toBe(0)
+  ledger.record("other", message, client, "session", "steered")
+  expect(Reflect.get(client, "steeringListeners").size).toBe(1)
+  ledger.reset("other")
+  expect(Reflect.get(client, "steeringListeners").size).toBe(0)
 })

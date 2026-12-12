@@ -809,8 +809,9 @@ export class ACPClient {
     await this.sendRequest("_session/steer/clear", { sessionId }, 10_000)
   }
 
-  onSteeringInjected(listener: (sessionId: string, text: string) => void): void {
+  onSteeringInjected(listener: (sessionId: string, text: string) => void): () => void {
     this.steeringListeners.add(listener)
+    return () => { this.steeringListeners.delete(listener) }
   }
 
   // -------------------------------------------------------------------------

@@ -39,6 +39,17 @@ describe("steering requests", () => {
 })
 
 describe("steering notifications", () => {
+  test("can unsubscribe an injection listener", () => {
+    const listener = mock(() => {})
+    const client = new ACPClient({ cwd: "." })
+    const unsubscribe = client.onSteeringInjected(listener)
+    expect(typeof unsubscribe).toBe("function")
+    unsubscribe()
+    ;(client as any).handleLine(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: "session", update: { sessionUpdate: "AgentExecutionSteeringInjected", content: "continue" } } }))
+    expect(listener).not.toHaveBeenCalled()
+  })
+
   for (const [method, updates] of [
     ["_kiro.dev/session/update", [
       { sessionUpdate: "AgentExecutionUserMessageQueued", messageId: "m1", content: "exact text" },

@@ -25,7 +25,7 @@ import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
-import { SteeringLedger } from "./steering-ledger"
+import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -187,7 +187,6 @@ export interface KiroACPModelConfig {
    */
   affinityPrompts?: Map<string, string[]>
   affinityStore?: AffinityHashStore
-  steeringLedger?: SteeringLedger
 }
 
 // ---------------------------------------------------------------------------
@@ -861,8 +860,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.modelId = modelId
     this.client = config.client
     this.config = config
-    this.steeringLedger = config.steeringLedger ?? new SteeringLedger()
-    this.steeringLedger.watch(this.client)
+    this.steeringLedger = steeringLedgerFor(this.client)
   }
 
   // -------------------------------------------------------------------------
@@ -1511,7 +1509,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const ephemeralClient = this.config.getEphemeralClient!()
       this.ephemeralModel = new KiroACPLanguageModel(this.modelId, {
         client: ephemeralClient,
-        steeringLedger: this.steeringLedger,
         contextWindow: this.config.contextWindow,
         // Propagate the provider default so ephemeral turns inherit it.
         effort: this.config.effort,
@@ -1554,7 +1551,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const client = this.client.clone()
       const model = new KiroACPLanguageModel(this.modelId, {
         client,
-        steeringLedger: this.steeringLedger,
         contextWindow: this.config.contextWindow,
         // Propagate the provider default so subagent turns inherit it.
         effort: this.config.effort,

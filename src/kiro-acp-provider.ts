@@ -2,7 +2,6 @@ import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { ACPClient, type ACPClientOptions, type PermissionRequest, type PermissionDecision } from "./acp-client"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-model"
 import type { KiroEffort } from "./kiro-effort"
-import { SteeringLedger } from "./steering-ledger"
 import type { AffinityHashStore } from "./session-affinity"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "./session-storage"
 
@@ -118,7 +117,6 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   // cross-model continuation within one session is detected correctly —
   // one shared map per provider, never per model.
   const affinityPrompts = new Map<string, string[]>()
-  const steeringLedger = new SteeringLedger()
   const affinityStore: AffinityHashStore = {
     load: (key) => settings.sessionId || loadPersistedSession(clientOptions.cwd, key)
       ? loadPromptHashes(clientOptions.cwd, key) ?? undefined
@@ -147,7 +145,6 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       getEphemeralClient,
       affinityPrompts,
       affinityStore,
-      steeringLedger,
     })
     lastModel = model
     return model

@@ -20,23 +20,32 @@ function sameMessage(entry: DeliveryEntry, message: UserMessage): boolean {
 /** Track mid-run user input across model instances and session replays. */
 export class SteeringLedger {
   private conversations = new Map<string, DeliveryEntry[]>()
-  private watched = new WeakSet<ACPClient>()
+  private watched = new Map<ACPClient, () => void>()
   private unsupported = new WeakSet<ACPClient>()
 
-  watch(client: ACPClient): void {
+  private watch(client: ACPClient): void {
     if (this.watched.has(client)) return
-    this.watched.add(client)
-    client.onSteeringInjected((sessionId, text) => {
+    const unsubscribe = client.onSteeringInjected((sessionId, text) => {
       for (const entries of this.conversations.values()) {
         const entry = entries.find(entry => entry.client === client && entry.sessionId === sessionId
           && entry.state === "steered" && entry.text === text)
-        if (entry) { entry.state = "injected"; return }
+        if (entry) { entry.state = "injected"; this.unwatchSettledClients(); return }
       }
     })
+    this.watched.set(client, unsubscribe)
+  }
+
+  private unwatchSettledClients(): void {
+    for (const [client, unsubscribe] of this.watched) {
+      if ([...this.conversations.values()].some(entries => entries.some(entry => entry.client === client && entry.state === "steered"))) continue
+      unsubscribe()
+      this.watched.delete(client)
+    }
   }
 
   reset(key: string): void {
     this.conversations.delete(key)
+    this.unwatchSettledClients()
   }
 
   entries(key: string): readonly DeliveryEntry[] {
@@ -52,13 +61,20 @@ export class SteeringLedger {
     if (!entries) {
       entries = []
       this.conversations.set(key, entries)
-      if (this.conversations.size > 128) this.conversations.delete(this.conversations.keys().next().value!)
+      if (this.conversations.size > 128) {
+        this.conversations.delete(this.conversations.keys().next().value!)
+        this.unwatchSettledClients()
+      }
     }
     const existing = entries.find(entry => sameMessage(entry, message))
     if (existing) return existing
     const entry = { index: message.index, text: message.text, state, client, sessionId }
     entries.push(entry)
-    if (entries.length > 256) entries.shift()
+    if (state === "steered") this.watch(client)
+    if (entries.length > 256) {
+      entries.shift()
+      this.unwatchSettledClients()
+    }
     return entry
   }
 
@@ -83,6 +99,7 @@ export class SteeringLedger {
       }
       if (carry && entry.state === "steered") entry.state = "carried"
     }
+    this.unwatchSettledClients()
   }
 
   async reconcile(key: string): Promise<readonly DeliveryEntry[]> {
@@ -97,6 +114,7 @@ export class SteeringLedger {
     for (const entry of this.entries(key)) {
       if (entry.state === "steered") entry.state = "carried"
     }
+    this.unwatchSettledClients()
     return this.entries(key)
   }
 
@@ -110,4 +128,16 @@ export class SteeringLedger {
     try { appendFileSync(file, JSON.stringify({ ts: new Date().toISOString(), operation, sessionId,
       steeringError: error instanceof Error ? error.message : String(error) }) + "\n") } catch {}
   }
+}
+
+const clientLedgers = new WeakMap<ACPClient, SteeringLedger>()
+
+/** Share steering state without retaining discarded model instances. */
+export function steeringLedgerFor(client: ACPClient): SteeringLedger {
+  let ledger = clientLedgers.get(client)
+  if (!ledger) {
+    ledger = new SteeringLedger()
+    clientLedgers.set(client, ledger)
+  }
+  return ledger
 }
