@@ -15,7 +15,7 @@ test("missing v3 profiles are restored without depending on a not-found notifica
     const session = await h.client.createSession()
     const path = join(h.cwd, ".kiro", "agents", `${h.client.getAgentName()}.json`)
     unlinkSync(path)
-    expect(h.client.sessionUsable(session.sessionId, "prompt")).toBe(true)
+    expect(h.client.sessionUsable(session.sessionId, "prompt")).toBe(false)
     const creating = h.client.createSession()
     queueMicrotask(() => h.processes[0]!.notify("_kiro/policy/changed", {}))
     await creating

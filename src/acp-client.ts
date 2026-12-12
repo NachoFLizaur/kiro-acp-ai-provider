@@ -375,7 +375,7 @@ export class ACPClient {
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
-  private readonly sessionSafety = new Map<string, { confirmation?: boolean; pending?: { modeId?: unknown; loading?: boolean }; error?: Error; closing?: boolean }>()
+  private readonly sessionSafety = new Map<string, { revision: number; confirmation?: boolean; pending?: { modeId?: unknown; loading?: boolean }; error?: Error; closing?: boolean }>()
   private readonly sessions = new Map<string, ACPSession>()
   private readonly newSessionNotifications = new Map<string, JsonRpcNotification[] | null>()
   private readonly forgottenSessionIds = new Set<string>()
@@ -429,6 +429,7 @@ export class ACPClient {
   private agentConfigPath: string | null = null
   private profileReload?: Promise<void>
   private profileReloaded?: () => void
+  private profileRevision = 0
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
@@ -788,6 +789,7 @@ export class ACPClient {
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = [], toolsFilePath?: string, retry = this.engine.scopedTools && !!this.options.agent): Promise<ACPSession> {
     const reload = this.prepareAgentProfile()
     if (reload) await reload
+    const revision = this.profileRevision
     const creation = Symbol()
     const tools = retry && toolsFilePath && existsSync(toolsFilePath) ? readFileSync(toolsFilePath) : undefined
     let registering: string | undefined
@@ -809,7 +811,7 @@ export class ACPClient {
         /* A unique new-session response belongs to this creation even when its mode is refused.
            Bind cleanup resources before callbacks; ownership alone does not admit prompts or permissions. */
         this.ownedSessions.add(registering)
-        this.sessionSafety.set(registering, { pending: {} })
+        this.sessionSafety.set(registering, { revision, pending: {} })
         if (toolsFilePath && mcpServers.length) this.sessionBridgePaths.set(registering, toolsFilePath)
       }
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
@@ -872,7 +874,7 @@ export class ACPClient {
       : (this.sessionMcpEntries.get(sessionId) ?? [])
     this.loadingSessions.add(sessionId)
     this.configUpdates.delete(sessionId)
-    const safety = this.engine.scopedTools ? { pending: { loading: true } } : undefined
+    const safety = this.engine.scopedTools ? { revision: this.profileRevision, pending: { loading: true } } : undefined
     if (safety) {
       this.sessionSafety.set(sessionId, safety)
       this.sessionMcpEntries.set(sessionId, mcpServers)
@@ -907,14 +909,16 @@ export class ACPClient {
   }
 
   private async confirmSessionMode(session: ACPSession, modeId: string): Promise<void> {
+    const reload = this.prepareAgentProfile()
+    if (reload) await reload
     const sessionId = session.sessionId
     const state = this.sessionSafety.get(sessionId)
-    if (!state || state.error || state.closing) throw state?.error ?? new KiroModeError()
+    if (!state || state.revision !== this.profileRevision || state.error || state.closing) throw state?.error ?? new KiroModeError()
     const pending = state.pending = state.pending ?? {}
     const deadline = Date.now() + V3_CONFIG_WAIT_MS
     state.confirmation = undefined
     const assertPending = () => {
-      if (this.sessionSafety.get(sessionId) !== state || state.pending !== pending || state.error || state.closing) throw state.error ?? new KiroModeError()
+      if (this.sessionSafety.get(sessionId) !== state || state.revision !== this.profileRevision || state.pending !== pending || state.error || state.closing) throw state.error ?? new KiroModeError()
     }
     try {
       pending.loading = false
@@ -1038,7 +1042,7 @@ export class ACPClient {
   private validateSessionMode(session: ACPSession): void {
     if (!this.engine.scopedTools) return
     const state = this.sessionSafety.get(session.sessionId)
-    if (!state || state.error || state.closing) throw state?.error ?? new KiroModeError()
+    if (!state || state.revision !== this.profileRevision || state.error || state.closing) throw state?.error ?? new KiroModeError()
     this.validateSessionTools(session.sessionId)
     this.engine.checkSessionMode(session, this.getAgentName())
     state.pending = undefined
@@ -1108,12 +1112,13 @@ export class ACPClient {
     if (!this.sessionUsable(sessionId, "prompt")) throw this.sessionError(sessionId) ?? new KiroModeError()
   }
 
-  /** @internal Read registered mode/tool confirmation before each action; unsafe v3 actions refuse.
+  /** @internal Check confirmation and closed profile semantics before prompt/approval; repairs refuse that action.
    * Tool use requires an agent; v2 bypasses this check. */
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!this.engine.scopedTools) return true
+    if (this.options.agent && action !== "tool") { try { this.prepareAgentProfile() } catch { return false } }
     const state = this.sessionSafety.get(sessionId)
-    return !!(this.running && this.sessions.has(sessionId) && state?.confirmation && !state.pending && !state.error && !state.closing &&
+    return !!(this.running && this.sessions.has(sessionId) && state?.confirmation && state.revision === this.profileRevision && !state.pending && !state.error && !state.closing &&
       (action === "prompt" || this.options.agent))
   }
 
@@ -1375,8 +1380,6 @@ export class ACPClient {
     }
     if (this.engine.id === "v3" && this.options.agent) {
       if (modeId !== this.getAgentName()) throw new KiroModeError()
-      const reload = this.prepareAgentProfile()
-      if (reload) await reload
       this.assertSessionIdle(sessionId)
       const session = this.sessions.get(sessionId)
       if (!session) throw new KiroModeError()
@@ -1793,14 +1796,18 @@ export class ACPClient {
     this.agentConfigPath = write(this.options.cwd, this.options.agent!, config, this.instanceId)
   }
 
-  /* Compare owned fields only at Kiro read boundaries; rewrites invalidate confirmation and await reload.
-     Kiro-managed fields are ignored; v2, agentless and stopped clients bypass this preparation. */
+  /* Check closed profile semantics at reads and prompt/approval; changes invalidate sessions before rewriting.
+     Upgrade metadata and exact migration rules are allowed; v2, agentless and stopped clients bypass. */
   private prepareAgentProfile(): Promise<void> | undefined {
     if (!this.engine.scopedTools || !this.options.agent || !this.running) return
     const expected = this.engine.agentConfig({ name: this.uniqueAgentName, prompt: this.options.agentPrompt })
     let actual: Record<string, unknown> | undefined
     try { actual = JSON.parse(readFileSync(this.agentConfigPath!, "utf8")) } catch {}
-    if (["name", "prompt", "model", "tools", "allowedTools", "includeMcpJson", "mcpServers"].every(key => isDeepStrictEqual(actual?.[key], expected[key]))) return this.profileReload
+    const migration = { rules: [{ capability: "fs_read", match: ["./**"], effect: "allow" }] }
+    if (actual && Object.keys(actual).every(key => Object.hasOwn(expected, key) || key === "kiroUpgrade") &&
+      ["name", "prompt", "model", "tools", "allowedTools", "includeMcpJson", "mcpServers"].every(key => isDeepStrictEqual(actual?.[key], expected[key])) &&
+      [expected.permissions, migration].some(value => isDeepStrictEqual(actual?.permissions, value))) return this.profileReload
+    this.profileRevision++
     for (const sessionId of this.sessionSafety.keys()) this.failSessionMode(sessionId)
     const reload = this.waitForProfileReload()
     this.setupAgentConfig()
