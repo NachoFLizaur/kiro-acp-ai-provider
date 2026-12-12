@@ -15,7 +15,7 @@ import type {
 } from "@ai-sdk/provider"
 import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
-import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
+import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, KIRO_SESSION_CLOSED_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { KiroModeError, KiroSessionRestoreError, KiroBridgeError, engineFor } from "./kiro-engine"
 import { verifyAuth } from "./kiro-auth"
@@ -418,6 +418,7 @@ function formatReasonSuffix(reason: string | undefined): string {
 
 function buildStreamError(err: unknown, env?: Record<string, string>): Error {
   if (err instanceof KiroModeError || err instanceof KiroSessionRestoreError || err instanceof KiroBridgeError) return err
+  if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_SESSION_CLOSED_REASON) return err
   if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) {
     return new KiroACPError(NOT_LOGGED_IN_MESSAGE, err.code, err.data)
   }
