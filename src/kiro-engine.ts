@@ -1,4 +1,4 @@
-import type { ACPClient, ACPClientOptions, ACPSession, PermissionRequest, EffortOptionsResult, Model, AvailableTool, SessionMetadata, SessionUpdate, SessionConfigOption } from "./acp-client"
+import type { ACPClient, ACPClientOptions, ACPSession, PermissionRequest, PermissionOption, EffortOptionsResult, Model, AvailableTool, SessionMetadata, SessionUpdate, SessionConfigOption } from "./acp-client"
 import { generateToollessAgentConfig } from "./agent-config"
 import { KiroACPError, KIRO_MODE_REASON, KIRO_SESSION_RESTORE_REASON, KIRO_BRIDGE_REASON } from "./acp-errors"
 import { isAbsolute, join } from "node:path"
@@ -19,6 +19,7 @@ export interface KiroEngine {
   stallLog(logDir?: string): { path: string; format: "text" | "jsonl" } | undefined
   checkSessionMode(session: ACPSession, agentName?: string): void
   permissionServerName(request: PermissionRequest): unknown
+  permissionOptionAllowed(option: PermissionOption): boolean
   config?: {
     updateSession(session: ACPSession): void
     effortOptions(session: ACPSession): EffortOptionsResult | undefined
@@ -31,7 +32,7 @@ export interface KiroEngine {
 }
 
 type EngineNotification =
-  | { kind: "tools"; sessionId: string; tools: AvailableTool[] }
+  | { kind: "tools"; sessionId: string; tools: AvailableTool[]; tags: unknown[] }
   | { kind: "modeNotFound"; sessionId: string; requestedAgent: unknown }
   | { kind: "turn"; sessionId: string; metadata: Partial<SessionMetadata>; replay: boolean }
   | { kind: "usage"; sessionId: string; metering: SessionMetadata["meteringUsage"] }
@@ -46,6 +47,16 @@ function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
   if (entries.length === 0) return undefined
   const total = entries.reduce((sum, entry) => sum + entry.usage, 0)
   return Number.isFinite(total) ? [{ unit: "credit", unitPlural: "credits", value: total }] : undefined
+}
+
+function configOption(session: ACPSession, id: string): SessionConfigOption | undefined {
+  return Array.isArray(session.configOptions) ? session.configOptions.find((option) => option?.id === id) : undefined
+}
+
+function configValues(session: ACPSession, id: string): SessionConfigOption["options"] {
+  const options = configOption(session, id)?.options
+  return Array.isArray(options) ? options.filter((option) => option && typeof option === "object" &&
+    typeof option.value === "string" && option.value.length > 0) : []
 }
 
 export class KiroModeError extends KiroACPError {
@@ -85,6 +96,7 @@ export const v2Engine: KiroEngine = {
   stallLog() { return { path: kiroChatLogPath(), format: "text" } },
   checkSessionMode() {},
   permissionServerName(request) { return request?._meta?.mcpToolIdentity?.serverName },
+  permissionOptionAllowed() { return true },
 }
 
 export const v3Engine: KiroEngine = {
@@ -136,38 +148,42 @@ export const v3Engine: KiroEngine = {
     const kiro = request?._meta?.kiro as { mcpTool?: { identity?: { serverName?: unknown } } } | undefined
     return kiro?.mcpTool?.identity?.serverName
   },
+  permissionOptionAllowed(option) {
+    const id = option.optionId ?? option.id
+    return id !== "always-accept" && id !== "allow_always" && option.kind !== "allow_always"
+  },
   config: {
     updateSession(session) {
-      const model = session.configOptions?.find((option) => option.id === "model")
+      const model = configOption(session, "model")
       session.models = {
-        currentModelId: model?.currentValue ?? "",
-        availableModels: (model?.options ?? []).map((option) => ({
-          modelId: option.value, name: option.name,
-          ...(option.description === undefined ? {} : { description: option.description }),
+        currentModelId: typeof model?.currentValue === "string" ? model.currentValue : "",
+        availableModels: configValues(session, "model").map((option) => ({
+          modelId: option.value, name: typeof option.name === "string" ? option.name : option.value,
+          ...(typeof option.description === "string" ? { description: option.description } : {}),
         })),
       }
     },
     effortOptions(session) {
-      const effort = session.configOptions?.find((option) => option.id === "effortLevel")
+      const effort = configOption(session, "effortLevel")
       if (!effort) return undefined
-      const runtimeEfforts = [...new Set(effort.options.map((option) => option.value).filter((value) => typeof value === "string" && value.length > 0))]
+      const runtimeEfforts = [...new Set(configValues(session, "effortLevel").map((option) => option.value))]
       return { runtimeEfforts, ...(runtimeEfforts.includes(effort.currentValue) ? { baselineEffort: effort.currentValue } : {}) }
     },
     supportsEffort(session) {
-      const model = session.configOptions?.find((option) => option.id === "model")
-      const value = model?.options.find((option) => option.value === model.currentValue)
-      return value?._meta?.kiro?.hasEffort
+      const model = configOption(session, "model")
+      const value = configValues(session, "model").find((option) => option.value === model?.currentValue)
+      const supports = value?._meta?.kiro?.hasEffort
+      return typeof supports === "boolean" ? supports : undefined
     },
     listModels(session) {
-      const model = session.configOptions?.find((option) => option.id === "model")
-      return (model?.options ?? []).map((option) => {
+      return configValues(session, "model").map((option) => {
         const meta = option._meta?.kiro
         const runtimeEfforts = meta?.hasEffort === true && Array.isArray(meta.effortLevels)
           ? [...new Set(meta.effortLevels.filter((value) => typeof value === "string" && value.length > 0))] : []
         const baseline = meta?.defaultEffortLevel
         return {
-          modelId: option.value, name: option.name,
-          ...(option.description === undefined ? {} : { description: option.description }),
+          modelId: option.value, name: typeof option.name === "string" ? option.name : option.value,
+          ...(typeof option.description === "string" ? { description: option.description } : {}),
           runtimeEfforts,
           ...(baseline !== undefined && runtimeEfforts.includes(baseline) ? { baselineEffort: baseline } : {}),
         }
@@ -187,7 +203,7 @@ export const v3Engine: KiroEngine = {
           ...(typeof entry?.description === "string" ? { description: entry.description } : {}),
         })
       }
-      return { kind: "tools", sessionId, tools }
+      return { kind: "tools", sessionId, tools, tags: Array.isArray(params.tags) ? params.tags : [] }
     }
     if (method !== "session/update" && method !== "_kiro.dev/session/update") return undefined
     const update = params.update as SessionUpdate | undefined
@@ -221,7 +237,7 @@ export const v3Engine: KiroEngine = {
   isInternalToolCall(update) {
     if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return false
     const kiro = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
-    if (kiro && "serverName" in kiro) return false
+    if (kiro && typeof kiro === "object" && "serverName" in kiro) return false
     const input = update.rawInput
     return typeof input === "object" && input !== null && !Array.isArray(input) &&
       Object.keys(input).length === 1 && typeof (input as { id?: unknown }).id === "string" &&

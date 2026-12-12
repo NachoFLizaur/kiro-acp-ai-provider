@@ -59,7 +59,7 @@ export interface SessionConfigOption {
   currentValue: string
   options: Array<{
     value: string
-    name: string
+    name?: string
     description?: string
     _meta?: { kiro?: { hasEffort?: boolean; effortLevels?: string[]; defaultEffortLevel?: string } }
   }>
@@ -383,6 +383,7 @@ export class ACPClient {
   private ipcPort: number | null = null
   private availableTools: AvailableTool[] = []
   private readonly sessionTools = new Map<string, AvailableTool[]>()
+  private readonly sessionToolTags = new Map<string, unknown[]>()
   private toolsReadyListeners = new Set<(tools: AvailableTool[], sessionId?: string) => void>()
   private steeringListeners = new Set<(sessionId: string, text: string) => void>()
 
@@ -703,6 +704,7 @@ export class ACPClient {
     this.toolsReadyListeners.clear()
     this.availableTools = []
     this.sessionTools.clear()
+    this.sessionToolTags.clear()
     this.sessionMcpEntries.clear()
     this.sessionBridgePaths.clear()
     this.startedToolless = false
@@ -811,6 +813,7 @@ export class ACPClient {
         this.assertSessionMode(sessionId)
       } else this.validateSessionMode(session)
       this.cacheSession(session)
+      this.validateSessionMode(session)
       if (effectivePath && mcpServers.length) this.sessionBridgePaths.set(session.sessionId, effectivePath)
       return session
     } catch (error) {
@@ -888,6 +891,7 @@ export class ACPClient {
       state.modeId,
     ]
     if (reportedModes[0] !== agent || reportedModes.some((mode) => mode !== undefined && mode !== agent)) {
+      this.sessionToolTags.delete(sessionId)
       state.modeId = undefined
       try {
         const result = await this.sendRequest("session/set_mode", { sessionId, modeId: agent }, V3_CONFIG_WAIT_MS) as {
@@ -978,6 +982,7 @@ export class ACPClient {
   }
 
   private validateSessionMode(session: ACPSession): void {
+    this.validateSessionTools(session.sessionId)
     this.assertSessionMode(session.sessionId)
     try {
       this.engine.checkSessionMode(session, this.getAgentName())
@@ -1001,6 +1006,7 @@ export class ACPClient {
     this.ownedSessions.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
     this.sessionTools.delete(sessionId)
+    this.sessionToolTags.delete(sessionId)
     this.configUpdates.delete(sessionId)
     this.sessionUsage.delete(sessionId)
     this.modeRestorations.delete(sessionId)
@@ -1024,6 +1030,21 @@ export class ACPClient {
       clearTimeout(pending.timer ?? undefined)
       pending.reject(error)
     }
+  }
+
+  private validateSessionTools(sessionId: string): boolean {
+    if (this.engine.id !== "v3" || !this.options.agent || !this.sessionMcpEntries.has(sessionId)) return true
+    const entries = this.sessionMcpEntries.get(sessionId)!
+    for (const item of this.sessionToolTags.get(sessionId) ?? []) {
+      const tag = typeof item === "string" ? item : (item as { tag?: unknown } | null)?.tag
+      const source = typeof item === "object" && item !== null ? (item as { source?: unknown }).source : undefined
+      if ((tag === "load_resource" || tag === "tool_call") && source === "builtin") continue
+      const match = typeof tag === "string" ? /^@([^/]+)\/.+$/.exec(tag) : null
+      if (match && (source === undefined || source === "mcp") && entries.some((entry) => entry.name === match[1])) continue
+      this.failSessionMode(sessionId)
+      return false
+    }
+    return true
   }
 
   /** @internal */
@@ -1258,6 +1279,7 @@ export class ACPClient {
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
+    if (this.engine.id === "v3" && this.options.agent && modeId !== this.getAgentName()) throw new KiroModeError()
     await this.sendRequest("session/set_mode", { sessionId, modeId })
   }
 
@@ -1871,6 +1893,8 @@ export class ACPClient {
       return
     }
 
+    if (this.engine.scopedTools && (typeof msg !== "object" || msg === null || Array.isArray(msg))) return
+
     const hasId = "id" in msg && msg.id !== undefined
     const hasMethod = "method" in msg && typeof (msg as { method?: unknown }).method === "string"
 
@@ -1913,14 +1937,48 @@ export class ACPClient {
         this.handlePermissionRequest(msg.id, msg.params as PermissionRequest)
         break
       default:
-        this.sendResponse(msg.id, null)
+        if (this.engine.id === "v3") {
+          if (this.running && this.process?.stdin?.writable) this.process.stdin.write(JSON.stringify({
+            jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" },
+          }) + "\n")
+        } else this.sendResponse(msg.id, null)
         break
     }
   }
 
   private handlePermissionRequest(id: number, request: PermissionRequest): void {
+    const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
+    const ids = new Set<string>()
+    const options = Array.isArray(request?.options) && request.options.every(option => {
+      if (!record(option)) return false
+      const optionId = option.optionId ?? option.id
+      if (typeof optionId !== "string" || !optionId || ids.has(optionId) ||
+        (option.kind !== undefined && typeof option.kind !== "string")) return false
+      ids.add(optionId)
+      return true
+    }) ? request.options : undefined
+    if (this.engine.id === "v3" && (!record(request) || !options)) {
+      this.sendResponse(id, { outcome: { outcome: "cancelled" } })
+      return
+    }
+    const intervention = request?._meta?.kiro as { userInputReason?: unknown; toolId?: unknown } | undefined
+    // A question marker cannot grant authority to a foreign request.
+    if (this.engine.id === "v3" && intervention?.userInputReason === "failure-intervention") {
+      const meta = request._meta!
+      const noIdentity = ![meta, intervention].some(value => "mcpTool" in value || "mcpToolIdentity" in value || "serverName" in value)
+      const sessionId = request.sessionId
+      const own = typeof sessionId === "string" && this.ownedSessions.has(sessionId) && this.sessions.has(sessionId) &&
+        !this.modeErrors.has(sessionId) && !this.restoreFailures.has(sessionId) && !this.bridgeErrors.has(sessionId)
+      const exact = record(intervention) && intervention.toolId === "user_input" && noIdentity && own &&
+        record(request.toolCall) && typeof request.toolCall.toolCallId === "string"
+      const cancel = exact ? options!.find(option => (option.optionId ?? option.id) === "cancel" &&
+        (option.kind === undefined || option.kind === "reject_once" || option.kind === "reject_always")) : undefined
+      this.sendResponse(id, cancel ? { outcome: { outcome: "selected", optionId: "cancel" } } : { outcome: { outcome: "cancelled" } })
+      if (exact) this.sendNotification("session/cancel", { sessionId })
+      return
+    }
     if (request?.sessionId && this.modeErrors.has(request.sessionId)) {
-      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "reject_once"))
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "reject_once", this.engine.permissionOptionAllowed))
       return
     }
     // Match CLI identity to the recorded session binding before handler dispatch.
@@ -1931,7 +1989,7 @@ export class ACPClient {
       typeof serverName === "string" &&
       this.sessionMcpEntries.get(request.sessionId)?.some((entry) => entry.name === serverName)
     ) {
-      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "allow_once"))
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "allow_once", this.engine.permissionOptionAllowed))
       return
     }
 
@@ -1939,15 +1997,16 @@ export class ACPClient {
       const decision = this.options.onPermission(request)
       if (this.engine.id === "v3" && decision.outcome.outcome === "selected") {
         const optionId = decision.outcome.optionId
-        const offered = request.options?.find((option) => (option.optionId ?? option.id) === optionId)
+        const offered = options!.find((option) => (option.optionId ?? option.id) === optionId)
         const kind = offered?.kind ?? offered?.optionId ?? offered?.id
-        this.sendResponse(id, kind === "allow_once" || kind === "reject_once" ? decision : { outcome: { outcome: "cancelled" } })
+        this.sendResponse(id, offered && this.engine.permissionOptionAllowed(offered) && (kind === "allow_once" || kind === "reject_once")
+          ? decision : { outcome: { outcome: "cancelled" } })
       } else {
         this.sendResponse(id, decision)
       }
     } else {
       const desiredKind = this.options.agent || this.engine.id === "v3" ? "reject_once" : "allow_once"
-      this.sendResponse(id, ACPClient.selectPermissionDecision(request, desiredKind))
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, desiredKind, this.engine.permissionOptionAllowed))
     }
   }
 
@@ -1955,6 +2014,7 @@ export class ACPClient {
   private static selectPermissionDecision(
     request: unknown,
     desiredKind: "allow_once" | "reject_once",
+    allowed: (option: PermissionOption) => boolean,
   ): PermissionDecision {
     if (typeof request === "object" && request !== null && !Array.isArray(request)) {
       const options = (request as { options?: unknown }).options
@@ -1964,7 +2024,7 @@ export class ACPClient {
           const optionId = option.optionId ?? option.id
           if (typeof optionId !== "string") continue
           const kind = option.kind !== undefined ? option.kind : optionId
-          if (kind === desiredKind) {
+          if (kind === desiredKind && allowed(option)) {
             return { outcome: { outcome: "selected", optionId } }
           }
         }
@@ -2003,6 +2063,8 @@ export class ACPClient {
       }
       if (mapped.kind === "mode" && !this.recordSessionMode(sessionId, mapped.modeId)) return
       if (mapped.kind === "tools") {
+        this.sessionToolTags.set(sessionId, mapped.tags)
+        if (!this.modeRestorations.has(sessionId) && !this.validateSessionTools(sessionId)) return
         this.sessionTools.set(sessionId, mapped.tools)
         this.availableTools = [...this.sessionTools.values()].flat()
         for (const listener of this.toolsReadyListeners) listener(mapped.tools, sessionId)
