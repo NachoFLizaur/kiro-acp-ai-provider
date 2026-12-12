@@ -1,4 +1,4 @@
-import { describe, test, expect, afterEach } from "bun:test"
+import { describe, test, expect, afterEach, jest } from "bun:test"
 import { LaneRouter } from "../src/lane-router"
 import type { PendingToolCall } from "../src/ipc-server"
 
@@ -24,6 +24,44 @@ describe("LaneRouter", () => {
 
   afterEach(() => {
     router?.clear()
+  })
+
+  test("bounds cancelled lanes by evicting the oldest keys", () => {
+    router = new LaneRouter()
+    for (let i = 0; i < 1_100; i++) router.cancel(`lane-${i}`)
+
+    const cancelled = router["cancelledLanes"]
+    expect(cancelled.size).toBe(1_000)
+    expect(cancelled.has("lane-0")).toBe(false)
+    expect(cancelled.has("lane-99")).toBe(false)
+    expect(cancelled.has("lane-100")).toBe(true)
+    expect(cancelled.has("lane-1099")).toBe(true)
+  })
+
+  test("rejects late calls from evicted cancelled lanes instead of using another lane", () => {
+    const rejected: PendingToolCall[] = []
+    const delivered: PendingToolCall[] = []
+    router = new LaneRouter(call => rejected.push(call))
+    router.register("old-session", call => delivered.push(call), "lane-0")
+    for (let i = 0; i < 1_100; i++) router.cancel(`lane-${i}`)
+    router.register("live-session", call => delivered.push(call), "live-lane")
+    const old = { ...makeCall({ callId: "old-call" }), laneId: "lane-0" }
+    const recent = { ...makeCall({ callId: "recent-call" }), laneId: "lane-1099" }
+
+    jest.useFakeTimers()
+    try {
+      router.route(old)
+      router.route(recent)
+      expect(rejected).toEqual([recent])
+      expect(router.getBufferedCallCount()).toBe(1)
+      router.register("other-session", call => delivered.push(call), "other-lane")
+      jest.advanceTimersByTime(2_000)
+      expect(rejected).toEqual([recent, old])
+      expect(delivered).toHaveLength(0)
+      expect(router.getBufferedCallCount()).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   // -------------------------------------------------------------------------

@@ -30,6 +30,7 @@ export { KiroACPLanguageModel, type KiroACPModelConfig } from "./kiro-acp-model"
 export { interceptSessionAffinity, hashPromptMessages, diverged } from "./session-affinity"
 
 // Provider
+export type { CancelTurnOptions, TurnRegistry } from "./turn-registry"
 export {
   createKiroAcp,
   type KiroACPProvider,

@@ -350,6 +350,7 @@ export class ACPClient {
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly instructionDelivery = new InstructionDeliveryLedger()
   private readonly promptCallbacks = new Map<string, (update: SessionUpdate) => void>()
+  private readonly promptTokens = new Map<string, symbol>()
   private running = false
   startedToolless = false
   private stderrBuffer = ""
@@ -605,6 +606,7 @@ export class ACPClient {
     this.pending.clear()
     this.metadata.clear()
     this.promptCallbacks.clear()
+    this.promptTokens.clear()
     this.toolsReadyListeners.clear()
     this.availableTools = []
     this.sessionTools.clear()
@@ -738,6 +740,8 @@ export class ACPClient {
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
 
+    const token = Symbol()
+    this.promptTokens.set(sessionId, token)
     this.promptCallbacks.set(sessionId, onUpdate)
 
     let abortHandler: (() => void) | undefined
@@ -747,6 +751,7 @@ export class ACPClient {
       }
       if (signal.aborted) {
         this.promptCallbacks.delete(sessionId)
+        this.promptTokens.delete(sessionId)
         throw new KiroACPError("Prompt aborted before sending", -1)
       }
       signal.addEventListener("abort", abortHandler, { once: true })
@@ -766,7 +771,11 @@ export class ACPClient {
       }
       return promptResult
     } finally {
-      this.promptCallbacks.delete(sessionId)
+      // Only the current prompt may clear its handler; callback swaps keep this token.
+      if (this.promptTokens.get(sessionId) === token) {
+        this.promptTokens.delete(sessionId)
+        this.promptCallbacks.delete(sessionId)
+      }
       if (signal && abortHandler) {
         signal.removeEventListener("abort", abortHandler)
       }

@@ -2,6 +2,7 @@ import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { ACPClient, type ACPClientOptions, type PermissionRequest, type PermissionDecision } from "./acp-client"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-model"
 import type { KiroEffort } from "./kiro-effort"
+import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "./session-storage"
 
@@ -68,6 +69,8 @@ export interface KiroACPProvider {
   getSessionId(): string | null
   injectContext(summary: string): Promise<void>
   getTotalCredits(): number
+  /** Cancel open or held turns by x-opencode-session-id; return true if any local cancel was issued. */
+  cancelTurn(options: CancelTurnOptions): boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -117,6 +120,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   // cross-model continuation within one session is detected correctly —
   // one shared map per provider, never per model.
   const affinityPrompts = new Map<string, string[]>()
+  const turns = new TurnRegistry()
   const affinityStore: AffinityHashStore = {
     load: (key) => settings.sessionId || loadPersistedSession(clientOptions.cwd, key)
       ? loadPromptHashes(clientOptions.cwd, key) ?? undefined
@@ -145,6 +149,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       getEphemeralClient,
       affinityPrompts,
       affinityStore,
+      turns,
     })
     lastModel = model
     return model
@@ -155,6 +160,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   }) as KiroACPProvider
 
   provider.languageModel = createModel
+  provider.cancelTurn = (options) => turns.cancel(options)
 
   provider.shutdown = async (): Promise<void> => {
     await client.stop()

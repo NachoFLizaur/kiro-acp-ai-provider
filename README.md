@@ -93,6 +93,12 @@ Calls to the session's own recorded bridge are approved with an offered `allow_o
 
 When the provider receives an `x-parent-session-id` header (indicating a subagent/child session), it spawns a **separate kiro-cli process** for that session. This prevents tool definitions from leaking between parent and child sessions. Isolated processes are stopped 3 minutes after their last response stream finishes or is cancelled, or after the tool time limit plus one minute while a turn waits for tool results. A stream left unread for 3 minutes starts the cleanup countdown, but an active reader waiting for model output does not.
 
+### Cancelling a turn
+
+Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open or held turn for that id.
+
+This cancels held tool calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. With the same session affinity, the next request starts a new prompt on the same Kiro session.
+
 ### Session Reset (Revert / Fork)
 
 The `x-session-reset: true` header clears the persisted session and creates a fresh kiro session. Since ACP doesn't support native fork/truncate, both created and reset sessions replay earlier assistant/tool conversation history as `<context>` in message order, including earlier user messages (images and files as placeholders). The trailing user-message group after the last assistant/tool turn stays the query, with current-query images sent natively and multiple query messages separated by `---`. When joining mid-turn with no trailing user group, the last user message stays in its original place before the replies it produced, and the fresh session is asked to continue rather than start the task over. User-only prompts send all user messages without replay, with images sent natively. Successfully loaded sessions remain incremental unless explicitly reset. This enables revert-to-message and fork operations in consumers like [opencode](https://opencode.ai).
@@ -155,6 +161,7 @@ kiro.getClient()                             // Get underlying ACPClient
 kiro.getSessionId()                          // Get session ID for persistence
 await kiro.injectContext(summary)            // Rehydrate session context
 kiro.getTotalCredits()                       // Total credits consumed
+kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's open or held turn
 ```
 
 ## Utilities
