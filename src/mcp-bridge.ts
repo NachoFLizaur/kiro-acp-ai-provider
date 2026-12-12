@@ -366,8 +366,10 @@ class MCPBridgeServer {
     if (ipcSecret !== undefined) {
       this.ipcSecret = ipcSecret
     }
-    log("info", `Updated tool list: ${tools.length} tool(s)${ipcPort ? ` (ipcPort: ${ipcPort})` : ""}`)
-    if (changed) sendNotification("notifications/tools/list_changed", {})
+    if (changed) {
+      log("info", `Updated tool list: ${tools.length} tool(s)${ipcPort ? ` (ipcPort: ${ipcPort})` : ""}`)
+      sendNotification("notifications/tools/list_changed", {})
+    }
   }
 
   // -------------------------------------------------------------------------
