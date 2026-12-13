@@ -887,9 +887,13 @@ export class ACPClient {
       sessionId = session.sessionId
       const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, false, ticket) : undefined
       if (!scoped) this.verifySessionAgent(session)
-      engineFor(this).checkSessionMode(session, this.options)
       if (entry) this.v3Sessions.complete(entry, session)
+      else engineFor(this).checkSessionMode(session, this.options)
       this.sessionMcpEntries.set(sessionId, mcpServers)
+      if (entry) {
+        await this.v3Sessions.waitForReady(entry)
+        this.publishSessionTools(sessionId)
+      }
       return session
     } catch (error) {
       if (scoped && sessionId) {
@@ -918,9 +922,13 @@ export class ACPClient {
       if (!session.sessionId) session.sessionId = sessionId
       if (scoped && session.sessionId !== sessionId) throw new KiroModeError("registration-conflict")
       if (!scoped) this.verifySessionAgent(session)
-      engineFor(this).checkSessionMode(session, this.options)
       if (entry) this.v3Sessions.complete(entry, session)
+      else engineFor(this).checkSessionMode(session, this.options)
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
+      if (entry) {
+        await this.v3Sessions.waitForReady(entry)
+        this.publishSessionTools(sessionId)
+      }
       return session
     }
     catch (error) {
@@ -979,12 +987,18 @@ export class ACPClient {
   /** Read only cached startup and session state; v2 bypasses this gate and host work still requires a configured agent. */
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!engineFor(this).scopedTools) return true
-    return this.running && this.v3StartupReady && this.v3Sessions.isReady(sessionId) && (action === "prompt" || !!this.options.agent)
+    const entry = this.v3Sessions.get(sessionId)
+    return this.running && this.v3StartupReady && entry?.status.kind === "ready" &&
+      (action === "prompt" || (!!this.options.agent && !!entry.serverName))
   }
 
   /** Refuse an unusable session without repair, asynchronous work or filesystem access. */
   assertSessionMode(sessionId: string): void {
-    if (engineFor(this).scopedTools && !this.sessionUsable(sessionId, "prompt")) throw this.v3Sessions.error(sessionId)
+    if (engineFor(this).scopedTools && !this.sessionUsable(sessionId, "prompt")) {
+      if (!this.v3StartupReady) throw new KiroModeError("startup-incomplete")
+      if (!this.running) throw new KiroACPConnectionError("Client is not running")
+      throw this.v3Sessions.error(sessionId)
+    }
   }
 
   /** Capture the registered identity before an operation can wait. */
@@ -1038,6 +1052,14 @@ export class ACPClient {
     this.invalidateInstructions(sessionId)
     this.rejectSessionRequests(sessionId, this.v3Sessions.error(sessionId))
     void this.closeSession(sessionId)
+  }
+
+  private publishSessionTools(sessionId: string): void {
+    const tools = this.v3Sessions.get(sessionId)?.tools
+    if (!tools || !this.v3Sessions.isReady(sessionId)) return
+    this.sessionTools.set(sessionId, tools)
+    this.availableTools = [...this.sessionTools.values()].flat()
+    for (const listener of this.toolsReadyListeners) listener(tools, sessionId)
   }
 
   private sendSessionRequest(method: string, params: { sessionId: string; [key: string]: unknown }, timeoutMs?: number): Promise<unknown> {
@@ -1409,6 +1431,7 @@ export class ACPClient {
     timeoutMs?: number
     expectedTools?: string[]
   }): Promise<AvailableTool[]> {
+    if (engineFor(this).scopedTools) return Promise.reject(new KiroModeError("tools-unobserved"))
     const { timeoutMs = 5000, expectedTools } = options ?? {}
 
     return new Promise<AvailableTool[]>((resolve) => {
@@ -1463,8 +1486,9 @@ export class ACPClient {
     expectedTools: string[],
     timeoutMs = 5000,
   ): Promise<boolean> {
+    this.assertSessionMode(sessionId)
     // Assumes the length limit applies after stripping; a wrong guess only falls back to the timeout.
-    const reportedExpectedTools = [...new Set(expectedTools
+    const reportedExpectedTools = engineFor(this).scopedTools ? [...new Set(expectedTools)] : [...new Set(expectedTools
       .map((name) => name.replace(/[^A-Za-z0-9_-]/g, ""))
       .filter((name) => name.length > 0 && name.length <= 64))]
     if (reportedExpectedTools.length === 0) return Promise.resolve(true)
@@ -1478,14 +1502,19 @@ export class ACPClient {
 
     if (ready(this.sessionTools.get(sessionId))) return Promise.resolve(true)
 
-    return new Promise<boolean>((resolve) => {
+    return new Promise<boolean>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.removeToolsReadyListener(handler)
-        resolve(false)
+        if (engineFor(this).scopedTools) {
+          const error = new KiroModeError("readiness-timeout")
+          this.invalidateSession(sessionId, error.modeCause)
+          reject(error)
+        } else resolve(false)
       }, timeoutMs)
 
       const handler = (tools: AvailableTool[], toolsSessionId?: string): void => {
         if (toolsSessionId !== sessionId || !ready(tools)) return
+        if (engineFor(this).scopedTools && !this.sessionUsable(sessionId, "prompt")) return
         clearTimeout(timer)
         this.removeToolsReadyListener(handler)
         resolve(true)
@@ -1793,6 +1822,7 @@ export class ACPClient {
       if (event) {
         const cause = this.v3Sessions.observe(params.sessionId, event)
         if (cause) this.invalidateSession(params.sessionId, cause)
+        else if (event.kind === "tools") this.publishSessionTools(params.sessionId)
       }
     }
 
@@ -1819,6 +1849,7 @@ export class ACPClient {
         break
 
       case "_kiro.dev/commands/available": {
+        if (engineFor(this).scopedTools) break
         const tools = (Array.isArray(params.tools) ? params.tools : []) as AvailableTool[]
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined
         this.availableTools = tools
@@ -1860,6 +1891,7 @@ export class ACPClient {
 
     if (!update) return
     if (engineFor(this).scopedTools && (!sessionId || !this.sessionUsable(sessionId, "prompt"))) return
+    if (engineFor(this).isInternalToolCall?.(update)) return
 
     const injected = steeringInjectedContent(update)
     if (sessionId && injected !== undefined) {

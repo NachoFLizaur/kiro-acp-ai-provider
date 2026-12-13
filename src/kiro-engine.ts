@@ -1,7 +1,6 @@
-import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionRequest } from "./acp-client"
+import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionRequest, SessionUpdate } from "./acp-client"
 import { createHash } from "node:crypto"
-import { KiroACPError } from "./acp-errors"
-import { KiroModeError } from "./acp-errors"
+import { KiroACPError, KiroModeError } from "./acp-errors"
 import type { V3SessionEvent } from "./v3-session-registry"
 export { KiroModeError } from "./acp-errors"
 
@@ -14,6 +13,7 @@ export interface KiroEngine {
   checkSessionMode(session: ACPSession, options: ACPClientOptions): void
   permissionServerName(request: PermissionRequest): unknown
   sessionEvent?(method: string, params: Record<string, unknown>): V3SessionEvent | undefined
+  isInternalToolCall?(update: SessionUpdate): boolean
 }
 
 export const v2Engine: KiroEngine = {
@@ -61,6 +61,13 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
+/** Check both reply mode fields before storing session evidence; mismatch always refuses without repair. */
+export function checkInlineSessionMode(session: ACPSession, expected: string): void {
+  if (session.modes?.currentModeId !== expected) throw new KiroModeError("reply-mode-mismatch")
+  const modes = Array.isArray(session.configOptions) ? session.configOptions.filter(option => option?.id === "mode") : []
+  if (modes.length !== 1 || modes[0]?.currentValue !== expected) throw new KiroModeError("reply-config-mismatch")
+}
+
 export const v3Engine: KiroEngine = {
   id: "v3",
   scopedTools: true,
@@ -88,11 +95,7 @@ export const v3Engine: KiroEngine = {
     } } }
   },
   checkSessionMode(session, options) {
-    // Compare both reply modes with the stable identity before registration or prompting; mismatches refuse without repair.
-    const expected = inlineAgentId(options)
-    if (session.modes?.currentModeId !== expected) throw new KiroModeError("reply-mode-mismatch")
-    const modes = Array.isArray(session.configOptions) ? session.configOptions.filter(option => option?.id === "mode") : []
-    if (modes.length !== 1 || modes[0]?.currentValue !== expected) throw new KiroModeError("reply-config-mismatch")
+    checkInlineSessionMode(session, inlineAgentId(options))
   },
   permissionServerName(request) {
     const kiro = request?._meta?.kiro as { mcpTool?: { identity?: { serverName?: unknown } } } | undefined
@@ -100,6 +103,17 @@ export const v3Engine: KiroEngine = {
   },
   sessionEvent(method, params) {
     if (method === "_kiro/customAgent/not_found") return { kind: "failure", cause: "agent-not-found" }
+    if (method === "_kiro/tools/didChange") {
+      if (!Array.isArray(params.tags)) return { kind: "failure", cause: "malformed-tools" }
+      const tags: Array<{ tag: string; source?: string }> = []
+      for (const item of params.tags) {
+        if (typeof item === "string" && item.length) { tags.push({ tag: item }); continue }
+        if (!record(item) || typeof item.tag !== "string" || !item.tag) return { kind: "failure", cause: "malformed-tools" }
+        if (item.source !== undefined && typeof item.source !== "string") return { kind: "failure", cause: "unknown-tool-source" }
+        tags.push({ tag: item.tag, ...(typeof item.source === "string" ? { source: item.source } : {}) })
+      }
+      return { kind: "tools", tags }
+    }
     if (method !== "session/update" && method !== "_kiro.dev/session/update") return
     const update = params.update
     if (!record(update) || typeof update.sessionUpdate !== "string") return { kind: "failure", cause: "malformed-update" }
@@ -119,6 +133,14 @@ export const v3Engine: KiroEngine = {
       }
       return { kind: "mode", modeId: modes[0].currentValue }
     }
+  },
+  isInternalToolCall(update) {
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return false
+    const meta = record(update._meta) ? update._meta : undefined
+    const kiro = meta && record(meta.kiro) ? meta.kiro : undefined
+    if ((kiro && ("serverName" in kiro || "mcpTool" in kiro)) || (meta && "mcpToolIdentity" in meta)) return false
+    const input = update.rawInput
+    return record(input) && Object.keys(input).length === 1 && typeof input.id === "string" && input.id.startsWith("tool::")
   },
 }
 
