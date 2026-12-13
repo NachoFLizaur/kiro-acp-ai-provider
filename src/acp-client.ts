@@ -25,6 +25,7 @@ import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
+import { bindEngine, engineFor, v2Engine } from "./kiro-engine"
 export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 
 // ---------------------------------------------------------------------------
@@ -417,6 +418,7 @@ export class ACPClient {
 
   constructor(options: ACPClientOptions) {
     this.options = options
+    bindEngine(this, v2Engine)
     observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
   }
@@ -592,9 +594,8 @@ export class ACPClient {
     )
 
     const initResult = result as InitializeResult
-    if (!initResult || typeof initResult !== "object" || !("agentInfo" in initResult)) {
-      throw new KiroACPError("Invalid response from initialize: missing agentInfo", -1)
-    }
+    const initializeError = engineFor(this).checkInitialize(result)
+    if (initializeError) throw new KiroACPError(initializeError, -1)
     if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
     try { this.privateAgent?.verify() } catch (error) {
       throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
@@ -728,11 +729,12 @@ export class ACPClient {
     return this.sendNewSession()
   }
 
+  private sessionOptions(): ACPClientOptions {
+    return { ...this.options, cwd: this.privateSessionDirectory?.directory ?? this.options.cwd }
+  }
+
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
-    const result = await this.sendRequest("session/new", {
-      cwd: this.privateSessionDirectory?.directory ?? this.options.cwd,
-      mcpServers,
-    })
+    const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(this.sessionOptions(), mcpServers))
     const session = result as ACPSession
     if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
       throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
@@ -747,11 +749,7 @@ export class ACPClient {
     const mcpServers: AcpStdioMcpServer[] = toolsFilePath
       ? this.mcpEntriesForToolsFile(toolsFilePath)
       : (this.sessionMcpEntries.get(sessionId) ?? [])
-    const result = await this.sendRequest("session/load", {
-      sessionId,
-      cwd: this.privateSessionDirectory?.directory ?? this.options.cwd,
-      mcpServers,
-    })
+    const result = await this.sendRequest("session/load", engineFor(this).loadParams(sessionId, this.sessionOptions(), mcpServers))
     const session = result as ACPSession
     if (!session || typeof session !== "object") {
       throw new KiroACPError("Invalid response from session/load: expected object", -1)
@@ -1478,7 +1476,7 @@ export class ACPClient {
   private handlePermissionRequest(id: number, request: PermissionRequest): void {
     // Match CLI identity to the recorded session binding before handler dispatch.
     // Only an offered allow_once approves that bridge; a missing option cancels.
-    const serverName = request?._meta?.mcpToolIdentity?.serverName
+    const serverName = engineFor(this).permissionServerName(request)
     if (
       typeof request?.sessionId === "string" &&
       typeof serverName === "string" &&
