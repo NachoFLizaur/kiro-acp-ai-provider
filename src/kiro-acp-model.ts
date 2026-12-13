@@ -33,6 +33,7 @@ import { consumeLostPrompt, hasLostProcess } from "./client-failure"
 import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
+import { withConversationLock } from "./conversation-lock"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -1512,6 +1513,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * the rewritten headers unchanged.
    */
   private async doStreamInner(
+    options: LanguageModelV3CallOptions,
+  ): Promise<LanguageModelV3StreamResult> {
+    if (!engineFor(this.client).scopedTools) return this.doStreamUnlocked(options)
+    const host = hostSessionFromOptions(options), affinity = affinityFromOptions(options)
+    const key = host ? `host:${host}` : affinity ? `affinity:${affinity}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
+    try { return await withConversationLock(this.client, key, options.abortSignal, () => this.doStreamUnlocked(options)) }
+    catch (error) { if (options.abortSignal?.aborted) return this.cancelledStreamResult(); throw error }
+  }
+
+  private async doStreamUnlocked(
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
     const affinityId = affinityFromOptions(options)
