@@ -5,7 +5,7 @@ import { ACPFrameReader } from "./acp-frame-reader"
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
-import { existsSync, mkdirSync, chmodSync, readFileSync, statSync, lstatSync } from "node:fs"
+import { existsSync, mkdirSync, chmodSync, readFileSync, statSync, lstatSync, appendFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { extractBridge } from "./bridge-extraction"
 import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from "./agent-config"
@@ -774,7 +774,7 @@ export class ACPClient {
       }
     })
 
-    const reader = this.readline = new ACPFrameReader(proc.stdout!, line => { if (this.process === proc) this.handleLine(line) }, error => { if (this.process === proc) this.failInputTransport(error) })
+    const reader = this.readline = new ACPFrameReader(proc.stdout!, line => { if (this.process === proc) this.handleLine(line) }, error => { if (this.process === proc) this.failInputTransport(error) }, undefined, 64)
     let readerClosed = false
     this.readlineClosed = false
     reader.once("close", () => { readerClosed = true; if (this.process === proc) this.readlineClosed = true })
@@ -2136,6 +2136,8 @@ export class ACPClient {
   // Internal: message dispatch
   // -------------------------------------------------------------------------
 
+  private invalidFrameCount = 0
+
   private handleLine(line: string): void {
     const trimmed = line.trim()
     if (!trimmed) return
@@ -2144,6 +2146,9 @@ export class ACPClient {
     try {
       msg = JSON.parse(trimmed) as JsonRpcMessage
     } catch {
+      this.invalidFrameCount++
+      const debugFile = process.env.KIRO_ACP_DEBUG_FILE
+      if (debugFile) try { appendFileSync(debugFile, JSON.stringify({ event: "acp-invalid-json", count: this.invalidFrameCount, bytes: Buffer.byteLength(trimmed) }) + "\n") } catch {}
       return
     }
 

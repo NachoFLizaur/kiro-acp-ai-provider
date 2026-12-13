@@ -4,14 +4,26 @@ import { KiroACPFrameError } from "./acp-errors"
 
 /** Each ACP input frame is limited to 8 MiB of UTF-8 bytes, excluding LF and including an optional CR. */
 export const ACP_MAX_FRAME_BYTES = 8 * 1024 * 1024
+const MAX_QUEUED_BYTES = 4 * ACP_MAX_FRAME_BYTES
 
+/** Charge whole queued buffers before retention; overflow closes the transport and discards queued state.
+ * The head stays charged until released; neither pause behavior nor batch mode disables this bound. */
 export class ACPFrameReader extends EventEmitter {
   private buffer = Buffer.alloc(0)
   private length = 0
   private closed = false
+  private frames = 0
+  private frameBytes = 0
+  private pending?: ReturnType<typeof setImmediate>
+  private ending = false
+  private readonly chunks: Buffer[] = []
+  private offset = 0
+  private consuming = false
+  private queuedBytes = 0
 
   constructor(private readonly input: Readable, private readonly onLine: (line: string) => void,
-    private readonly onFailure: (error: KiroACPFrameError) => void, private readonly limit = ACP_MAX_FRAME_BYTES) {
+    private readonly onFailure: (error: KiroACPFrameError) => void, private readonly limit = ACP_MAX_FRAME_BYTES,
+    private readonly batchSize = Infinity) {
     super()
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("ACP frame limit must be a positive integer")
     input.on("data", this.read)
@@ -25,11 +37,22 @@ export class ACPFrameReader extends EventEmitter {
   private readonly read = (value: Buffer | string): void => {
     if (this.closed) return
     const chunk = typeof value === "string" ? Buffer.from(value) : value
-    let start = 0
-    while (start < chunk.length && !this.closed) {
-      const newline = chunk.indexOf(10, start)
+    if (this.queuedBytes + chunk.length > MAX_QUEUED_BYTES) { this.finish(new KiroACPFrameError(MAX_QUEUED_BYTES)); return }
+    this.queuedBytes += chunk.length
+    this.chunks.push(chunk)
+    this.consume()
+  }
+
+  private consume(): void {
+    if (this.closed || this.consuming || this.pending) return
+    this.consuming = true
+    this.frames = 0
+    this.frameBytes = 0
+    while (this.chunks.length && !this.closed) {
+      const chunk = this.chunks[0]!
+      const newline = chunk.indexOf(10, this.offset)
       const end = newline === -1 ? chunk.length : newline
-      const length = end - start
+      const length = end - this.offset
       // Check raw byte length before allocation or decoding; excess bytes terminate the transport, never skip a line.
       if (this.length + length > this.limit) { this.finish(new KiroACPFrameError(this.limit)); return }
       const needed = this.length + length
@@ -38,25 +61,42 @@ export class ACPFrameReader extends EventEmitter {
         this.buffer.copy(next, 0, 0, this.length)
         this.buffer = next
       }
-      chunk.copy(this.buffer, this.length, start, end)
+      chunk.copy(this.buffer, this.length, this.offset, end)
       this.length = needed
-      if (newline === -1) return
-      start = end + 1
+      this.offset = newline === -1 ? end : end + 1
+      if (this.offset === chunk.length) { this.chunks.shift(); this.queuedBytes -= chunk.length; this.offset = 0 }
+      if (newline === -1) continue
       this.deliver()
+      if (!this.closed && (++this.frames >= this.batchSize || (this.batchSize !== Infinity && this.frameBytes >= 65536))) {
+        this.input.pause()
+        this.pending = setImmediate(() => {
+          this.pending = undefined
+          this.consume()
+        })
+        this.consuming = false
+        return
+      }
     }
+    this.consuming = false
+    if (this.closed) return
+    if (this.ending) {
+      if (this.length) this.deliver()
+      this.close()
+    } else this.input.resume()
   }
 
   private deliver(): void {
     const end = this.length > 0 && this.buffer[this.length - 1] === 13 ? this.length - 1 : this.length
     const line = this.buffer.toString("utf8", 0, end)
+    this.frameBytes += this.length
     this.length = 0
     this.onLine(line)
   }
 
   private readonly end = (): void => {
     if (this.closed) return
-    if (this.length) this.deliver()
-    this.close()
+    this.ending = true
+    this.consume()
   }
 
   close(): void { this.finish() }
@@ -64,8 +104,13 @@ export class ACPFrameReader extends EventEmitter {
   private finish(error?: KiroACPFrameError): void {
     if (this.closed) return
     this.closed = true
+    if (this.pending) clearImmediate(this.pending)
+    this.pending = undefined
     this.buffer = Buffer.alloc(0)
     this.length = 0
+    this.chunks.length = 0
+    this.queuedBytes = 0
+    this.offset = 0
     this.input.off("data", this.read)
     this.input.off("end", this.end)
     this.input.off("close", this.end)

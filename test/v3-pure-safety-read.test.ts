@@ -24,6 +24,7 @@ test("500 streamed chunks perform zero filesystem reads or writes during cached 
     for (let i = 0; i < 500; i++) h.processes[0]!.notify("session/update", {
       sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: String(i) } },
     })
+    for (let i = 0; i < 100 && chunks < 500; i++) await new Promise<void>(resolve => setImmediate(resolve))
     const calls = spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0)
     for (const spy of spies.splice(0)) spy.mockRestore()
     expect(calls).toBe(0)

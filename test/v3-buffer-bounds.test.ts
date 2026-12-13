@@ -51,6 +51,7 @@ for (const budget of ["per-session entries", "per-session bytes", "global entrie
 
 for (const evidence of ["not_found", "foreign mode", "foreign tag"]) test(`a buffered ${evidence}, distinct-id flood and valid reply cannot admit`, async () => {
   const h = v3Harness()
+  let beforeOverflow = 0, sending: Promise<void> = Promise.resolve()
   try {
     await h.client.start()
     h.handle((m, p) => {
@@ -61,13 +62,18 @@ for (const evidence of ["not_found", "foreign mode", "foreign tag"]) test(`a buf
       if (evidence === "foreign tag") p.notify("_kiro/tools/didChange", { sessionId, tags: [{ tag: "@foreign/echo", source: "mcp" }] })
       for (let i = 0; i < V3_NOTIFICATION_LIMITS.entries - 1; i++) p.notify("session/update", { sessionId: `foreign-${i}`, update: { sessionUpdate: "current_mode_update", currentModeId: mode } })
       const registry = Reflect.get(h.client, "v3Sessions") as V3SessionRegistry
-      expect(registry.bufferMeasurements().entries).toBe(V3_NOTIFICATION_LIMITS.entries)
-      p.notify("session/update", { sessionId: "overflow", update: { sessionUpdate: "current_mode_update", currentModeId: mode } })
-      p.notify("_kiro/tools/didChange", { sessionId, tags: [] })
-      p.reply(m.id, { sessionId, modes: { currentModeId: mode }, configOptions: [{ id: "mode", currentValue: mode }] })
+      sending = (async () => {
+        for (let i = 0; i < 100 && registry.bufferMeasurements().entries < V3_NOTIFICATION_LIMITS.entries; i++) await new Promise<void>(resolve => setImmediate(resolve))
+        beforeOverflow = registry.bufferMeasurements().entries
+        p.notify("session/update", { sessionId: "overflow", update: { sessionUpdate: "current_mode_update", currentModeId: mode } })
+        p.notify("_kiro/tools/didChange", { sessionId, tags: [] })
+        p.reply(m.id, { sessionId, modes: { currentModeId: mode }, configOptions: [{ id: "mode", currentValue: mode }] })
+      })()
       return true
     })
     await expect(h.client.createSession()).rejects.toThrow("registration notification overflow")
+    await sending
+    expect(beforeOverflow).toBe(V3_NOTIFICATION_LIMITS.entries)
     empty(Reflect.get(h.client, "v3Sessions"))
     expect(h.client.sessionUsable("creating", "prompt")).toBe(false)
     expect(h.processes[0]!.messages.filter(m => m.method === "session/prompt")).toEqual([])

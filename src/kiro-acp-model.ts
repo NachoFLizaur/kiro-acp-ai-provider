@@ -913,6 +913,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   private readonly oneShotSessions = new Set<string>()
+  private readonly outputBudgets = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, { parts: number; bytes: number; peakParts: number; peakBytes: number }>()
 
   constructor(modelId: string, config: KiroACPModelConfig) {
     this.modelId = modelId
@@ -2138,7 +2139,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       },
       cancel: callId => { deliveryIPC?.retireCall(callId); deliveryIPC?.cancelToolCall(callId) },
     }
-    const { readable, writable } = new TransformStream<{ part: LanguageModelV3StreamPart; delivery?: ModelDelivery }, LanguageModelV3StreamPart>({
+    const { readable, writable } = new TransformStream<{ part: LanguageModelV3StreamPart; delivery?: ModelDelivery; bytes: number }, LanguageModelV3StreamPart>({
       transform: ({ part, delivery }, controller) => {
         if (engineFor(this.client).scopedTools) {
           const callId = part.type === "tool-call" ? part.toolCallId :
@@ -2161,17 +2162,82 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
         controller.enqueue(part)
       },
-    })
+    }, { highWaterMark: 256 * 1024, size: value => value?.bytes ?? 0 })
     const writer = writable.getWriter()
     modelDeliveries.set(readable, () => currentDelivery)
     void writer.closed.finally(() => { modelDeliveries.delete(readable) }).catch(() => {})
 
-    // Chain writes sequentially to respect backpressure and preserve ordering
+    const outputBudget = { parts: 0, bytes: 0, toolBytes: 0, peakParts: 0, peakBytes: 0, peakToolBytes: 0 }
+    this.outputBudgets.set(readable, outputBudget)
+    let outputFailed = false
+    const outputQueue: Array<{ part: LanguageModelV3StreamPart; delivery?: ModelDelivery; bytes: number; toolPayload: boolean } | undefined> = []
+    let outputIndex = 0
+    let pumping = false, writing = 0, resolveWrites: (() => void) | undefined
     let writeChain = Promise.resolve()
-    const writePart = (part: LanguageModelV3StreamPart) => {
-      if (streamClosed) return
-      const delivery = currentDelivery
-      writeChain = writeChain.then(() => writer.write({ part, delivery })).catch(() => { streamClosed = true })
+    const releaseOutput = (value: { bytes: number; toolPayload: boolean }): void => {
+      outputBudget.parts--
+      if (value.toolPayload) outputBudget.toolBytes -= value.bytes
+      else outputBudget.bytes -= value.bytes
+    }
+    const finishWrites = (): void => {
+      if (!pumping && !writing && outputIndex === outputQueue.length) { resolveWrites?.(); resolveWrites = undefined }
+    }
+    const abortOutput = (error: unknown): void => {
+      if (outputFailed) return
+      outputFailed = true
+      streamClosed = true
+      for (let i = outputIndex; i < outputQueue.length; i++) if (outputQueue[i]) releaseOutput(outputQueue[i]!)
+      outputQueue.length = 0
+      outputIndex = 0
+      if (this.promptAborts.get(sessionId) !== promptAbort) { void writer.abort(error).catch(() => {}); return }
+      promptAbort.abort(error)
+      clearStallTimer()
+      if (debounceTimer) clearTimeout(debounceTimer)
+      removeAbortListener()
+      laneRouter?.unregister(sessionId, onToolCall)
+      const pending = this.pendingTurns.get(sessionId)
+      if (pending?.promptAbort === promptAbort) this.pendingTurns.delete(sessionId)
+      this.config.turns?.release(promptAbort)
+      this.cleanupAfterStream(sessionId, affinityId)
+      void writer.abort(error).catch(() => {})
+    }
+    void writer.closed.catch(error => abortOutput(error))
+    const pumpOutput = async (): Promise<void> => {
+      pumping = true
+      try {
+        while (outputIndex < outputQueue.length && !outputFailed) {
+          await writer.ready
+          if (outputFailed) break
+          const value = outputQueue[outputIndex]!
+          outputQueue[outputIndex++] = undefined
+          if (outputIndex >= 1024 && outputIndex * 2 >= outputQueue.length) { outputQueue.splice(0, outputIndex); outputIndex = 0 }
+          writing++
+          void writer.write(value).catch(error => abortOutput(error)).finally(() => { releaseOutput(value); writing--; finishWrites() })
+        }
+      } catch (error) { abortOutput(error) }
+      finally { pumping = false; finishWrites() }
+    }
+    // Each session stops feeding its byte-sized writable at high water; the shared ACP pipe keeps control traffic flowing.
+    // Hard unread-byte caps reject before retention, including stopped readers; tool ownership is still checked at the actual read.
+    const writePart = (part: LanguageModelV3StreamPart, closing = false) => {
+      if (outputFailed || (streamClosed && !closing)) return
+      let bytes: number
+      try { bytes = Buffer.byteLength(JSON.stringify(part)) }
+      catch (error) { abortOutput(error); return }
+      const toolPayload = part.type === "tool-call" || part.type === "tool-input-delta"
+      if (toolPayload ? outputBudget.toolBytes + bytes > 256 * 1024 * 1024 : outputBudget.bytes + bytes > 16 * 1024 * 1024) {
+        abortOutput(new KiroACPError("Stream output budget exceeded", -1, { reason: "stream-output-overflow" }))
+        return
+      }
+      outputBudget.parts++
+      if (toolPayload) outputBudget.toolBytes += bytes
+      else outputBudget.bytes += bytes
+      outputBudget.peakParts = Math.max(outputBudget.peakParts, outputBudget.parts)
+      outputBudget.peakBytes = Math.max(outputBudget.peakBytes, outputBudget.bytes)
+      outputBudget.peakToolBytes = Math.max(outputBudget.peakToolBytes, outputBudget.toolBytes)
+      outputQueue.push({ part, delivery: currentDelivery, bytes, toolPayload })
+      if (!resolveWrites) writeChain = new Promise<void>(resolve => { resolveWrites = resolve })
+      if (!pumping) void pumpOutput()
     }
 
     // `stream-start` is emitted exactly once per stream, by whichever block
@@ -2503,7 +2569,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       streamClosed = true
       bufferedToolCalls = []
       await writeChain
-      await writer.close()
+      await writer.close().catch(error => abortOutput(error))
     }
 
     const announcedHostCalls = new Set<string>()
@@ -2513,7 +2579,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (!boundaryCalls || bufferedToolCalls.length < boundaryCalls || streamClosed) return
       if (debounceTimer) clearTimeout(debounceTimer)
       debounceTimer = null
-      queueMicrotask(() => { void flushToolCalls() })
+      queueMicrotask(() => { void flushToolCalls().catch(error => abortOutput(error)) })
     }
 
     const onToolCall = (pendingCall: PendingToolCall): void => {
@@ -2534,7 +2600,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (debounceTimer) clearTimeout(debounceTimer)
       debounceTimer = setTimeout(() => {
         debounceTimer = null
-        void flushToolCalls()
+        void flushToolCalls().catch(error => abortOutput(error))
       }, engineFor(this.client).toolDebounceMs)
       flushAtBoundary()
     }
@@ -2623,7 +2689,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (event.type === "tool") {
           if (!initialSettled) onToolCall(event.call)
         } else {
-          if (bufferedToolCalls.length > 0) void flushToolCalls()
+          if (bufferedToolCalls.length > 0) void flushToolCalls().catch(error => abortOutput(error))
           onUpdate(event.update)
         }
       }

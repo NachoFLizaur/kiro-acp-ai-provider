@@ -1,5 +1,9 @@
 {
   "files": [
+    "test/stream-output-backlog.test.ts",
+    "test/output-delivery-backpressure.test.ts",
+    "test/acp-real-pipe.test.ts",
+    "test/slow-output-reader.test.ts",
     "test/matrix/default-selection.test.ts",
     "test/default-engine-v3.test.ts",
     "test/default-fallback-crash-marker.test.ts",
@@ -43,7 +47,9 @@
     "test/tool-result-pager-bounds.test.ts",
     "test/typecheck-config.test.ts",
     "test/engine-status-types-compile.test.ts",
-    "test/replay-tool-calls.test.ts"
+    "test/replay-tool-calls.test.ts",
+    "test/output-backlog-gaps.test.ts",
+    "test/frame-reader-batch-end.test.ts"
   ],
   "exclusions": {
     "test/bridge-workspace-config.test.ts": "Bridge runtime configuration checks run in the full suite.",
