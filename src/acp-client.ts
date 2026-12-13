@@ -27,7 +27,7 @@ import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./deli
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
 import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback } from "./engine-selection"
-import { V3SessionRegistry } from "./v3-session-registry"
+import { V3SessionRegistry, type V3SessionEntry } from "./v3-session-registry"
 import type { V3SessionCause } from "./acp-errors"
 import { inlineAgentId } from "./kiro-engine"
 export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
@@ -200,6 +200,10 @@ interface JsonRpcServerRequest {
 }
 
 type JsonRpcMessage = JsonRpcResponse | JsonRpcNotification | JsonRpcServerRequest
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
 
 function parseEffortOptions(result: unknown): EffortOptionsResult | undefined {
   if (typeof result !== "object" || result === null || Array.isArray(result)) {
@@ -878,6 +882,7 @@ export class ACPClient {
     const scoped = engineFor(this).scopedTools
     const ticket = scoped ? this.v3Sessions.beginCreation() : undefined
     let sessionId: string | undefined
+    let registration: V3SessionEntry | undefined
     try {
       const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(this.sessionOptions(), mcpServers))
       const session = result as ACPSession
@@ -887,6 +892,7 @@ export class ACPClient {
       sessionId = session.sessionId
       const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, false, ticket) : undefined
       if (!scoped) this.verifySessionAgent(session)
+      registration = entry
       if (entry) this.v3Sessions.complete(entry, session)
       else engineFor(this).checkSessionMode(session, this.options)
       this.sessionMcpEntries.set(sessionId, mcpServers)
@@ -896,7 +902,7 @@ export class ACPClient {
       }
       return session
     } catch (error) {
-      if (scoped && sessionId) {
+      if (scoped && sessionId && registration && this.v3Sessions.get(sessionId) === registration) {
         if (error instanceof KiroModeError) this.v3Sessions.fail(sessionId, error.modeCause)
         await this.closeSession(sessionId)
       }
@@ -932,7 +938,7 @@ export class ACPClient {
       return session
     }
     catch (error) {
-      if (scoped) {
+      if (scoped && entry && this.v3Sessions.get(sessionId) === entry) {
         if (error instanceof KiroModeError) this.v3Sessions.fail(sessionId, error.modeCause)
         await this.closeSession(sessionId)
       }
@@ -1720,15 +1726,21 @@ export class ACPClient {
       return
     }
 
-    const hasId = "id" in msg && msg.id !== undefined
-    const hasMethod = "method" in msg && typeof (msg as { method?: unknown }).method === "string"
+    if (engineFor(this).scopedTools && !isRecord(msg)) return
 
-    if (hasId && !hasMethod) {
-      this.handleResponse(msg as JsonRpcResponse)
-    } else if (hasId && hasMethod) {
-      this.handleServerRequest(msg as JsonRpcServerRequest)
-    } else if (hasMethod) {
-      this.handleNotification(msg as JsonRpcNotification)
+    try {
+      const hasId = "id" in msg && msg.id !== undefined
+      const hasMethod = "method" in msg && typeof (msg as { method?: unknown }).method === "string"
+      if (hasId && !hasMethod) this.handleResponse(msg as JsonRpcResponse)
+      else if (hasId && hasMethod) this.handleServerRequest(msg as JsonRpcServerRequest)
+      else if (hasMethod) this.handleNotification(msg as JsonRpcNotification)
+    } catch (error) {
+      if (!engineFor(this).scopedTools) throw error
+      const notification = msg as JsonRpcNotification
+      const params = notification.params
+      if (!isRecord(params) || typeof params.sessionId !== "string" || !this.v3Sessions.get(params.sessionId)) return
+      const security = engineFor(this).sessionEvent?.(notification.method, params)
+      if (security || notification.method === "_kiro/mcp/status") this.invalidateSession(params.sessionId, "malformed-notification")
     }
   }
 
@@ -1762,7 +1774,11 @@ export class ACPClient {
         this.handlePermissionRequest(msg.id, msg.params as PermissionRequest)
         break
       default:
-        this.sendResponse(msg.id, null)
+        if (engineFor(this).scopedTools) {
+          if (this.running && this.process?.stdin?.writable) this.process.stdin.write(JSON.stringify({
+            jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" },
+          }) + "\n")
+        } else this.sendResponse(msg.id, null)
         break
     }
   }
@@ -1816,13 +1832,43 @@ export class ACPClient {
 
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
+    if (engineFor(this).scopedTools && !isRecord(params)) return
     this.compatibilityObserver?.(msg.method, params)
-    if (engineFor(this).scopedTools && typeof params.sessionId === "string") {
+    if (engineFor(this).scopedTools) {
+      const sessionId = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined
+      if (!sessionId) {
+        this.options.onExtension?.(msg.method, params)
+        return
+      }
       const event = engineFor(this).sessionEvent?.(msg.method, params)
+      const entry = this.v3Sessions.get(sessionId)
+      if (!entry) {
+        if (event) this.v3Sessions.observe(sessionId, event)
+        return
+      }
+      if (entry.status.kind === "failed" || entry.status.kind === "closing") return
+      const update = isRecord(params.update) ? params.update : undefined
+      const meta = update && isRecord(update._meta) && isRecord(update._meta.kiro) ? update._meta.kiro : undefined
+      if (["_kiro/policy/changed", "_kiro/sessions/changed", "_kiro/display_error"].includes(msg.method) ||
+        (update?.sessionUpdate === "session_info_update" && meta?.kind === "display_error")) {
+        this.options.onExtension?.(msg.method, params)
+        return
+      }
+      if (msg.method === "_kiro/mcp/status") {
+        const names = new Set((this.sessionMcpEntries.get(sessionId) ?? []).map(server => server.name))
+        if (!Array.isArray(params.servers)) {
+          this.invalidateSession(sessionId, "malformed-bridge-status")
+          return
+        }
+        const own = params.servers.filter(server => isRecord(server) && typeof server.name === "string" && names.has(server.name))
+        if (own.some(server => typeof server.status !== "string")) this.invalidateSession(sessionId, "malformed-bridge-status")
+        else this.options.onExtension?.(msg.method, { ...params, servers: own })
+        return
+      }
       if (event) {
-        const cause = this.v3Sessions.observe(params.sessionId, event)
-        if (cause) this.invalidateSession(params.sessionId, cause)
-        else if (event.kind === "tools") this.publishSessionTools(params.sessionId)
+        const cause = this.v3Sessions.observe(sessionId, event)
+        if (cause) { this.invalidateSession(sessionId, cause); return }
+        if (event.kind === "tools") this.publishSessionTools(sessionId)
       }
     }
 

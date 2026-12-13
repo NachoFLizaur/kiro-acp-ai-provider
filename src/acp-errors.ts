@@ -26,6 +26,8 @@ export const V3_SESSION_CAUSES = {
   "malformed-mode": "malformed mode notification",
   "malformed-config": "malformed config notification",
   "malformed-update": "malformed session update",
+  "malformed-notification": "malformed security notification",
+  "malformed-bridge-status": "malformed own bridge status",
   "malformed-tools": "malformed tools notification",
   "foreign-tool": "foreign tool tag",
   "unknown-tool-source": "unknown tool tag source",
