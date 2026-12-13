@@ -38,6 +38,7 @@
     "build": "tsup --config tsup.bridge.config.ts && tsup",
     "dev": "tsup --config tsup.bridge.config.ts && tsup --watch",
     "test": "bun test",
+    "test:engines": "bun scripts/test-engines.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p test/types/tsconfig.json",
     "prepublishOnly": "bun run build"
   },
