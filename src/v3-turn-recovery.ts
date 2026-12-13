@@ -1,4 +1,4 @@
-import { KiroModeError } from "./acp-errors"
+import { KiroACPConnectionError, KiroACPError, KiroModeError } from "./acp-errors"
 import { clearPersistedSession, loadPersistedSession } from "./session-storage"
 import type { IPCServer } from "./ipc-server"
 import type { V3SessionRegistry } from "./v3-session-registry"
@@ -20,7 +20,8 @@ interface RetirementOwner {
 
 const owners = new WeakMap<object, RetirementOwner>()
 const mappings = new WeakMap<object, Map<string, Set<string>>>()
-const listeners = new WeakMap<object, Set<(sessionId: string, keepTurn: boolean) => void>>()
+type RetirementListener = (sessionId: string, keepTurn: boolean) => void
+const listeners = new WeakMap<object, Set<WeakRef<RetirementListener>>>()
 const closing = new WeakMap<object, Map<string, Promise<void>>>()
 
 /** Install transport/cache operations without exposing the client's private registry. */
@@ -39,13 +40,26 @@ export function rememberSessionMapping(owner: object, sessionId: string, affinit
 
 /** Observe retirement before prompt rejection; invalidation keeps a waiting tool turn unless explicitly discarded. */
 export function observeSessionRetirement(owner: object, listener: (sessionId: string, keepTurn: boolean) => void): () => void {
-  const set = listeners.get(owner) ?? new Set<(sessionId: string, keepTurn: boolean) => void>()
-  set.add(listener); listeners.set(owner, set)
-  return () => { set.delete(listener) }
+  const set = listeners.get(owner) ?? new Set<WeakRef<RetirementListener>>()
+  for (const reference of set) if (!reference.deref()) set.delete(reference)
+  const reference = new WeakRef(listener)
+  set.add(reference); listeners.set(owner, set)
+  return () => { set.delete(reference) }
 }
 
 /** Read cached retirement before loading; forgotten sessions are superseded, never native-load candidates. */
 export function sessionSuperseded(owner: object, sessionId: string): boolean { return owners.get(owner)?.registry.isForgotten(sessionId) === true }
+
+/** Read cached usability and explicit session-loss errors before retry; unrelated tool/model errors never trigger replay. */
+export function sessionNeedsRecovery(owner: object, sessionId: string, error: unknown): boolean {
+  const context = owners.get(owner)
+  if (!context?.enabled()) return false
+  if (!context.running() || !context.registry.isReady(sessionId) || error instanceof KiroACPConnectionError || error instanceof KiroModeError) return true
+  if (!(error instanceof KiroACPError)) return false
+  const type = (error.data as { errorType?: unknown } | undefined)?.errorType
+  return type === "SessionHeldElsewhereError" || type === "SessionNotFoundError" ||
+    error.code === -32000 && error.message.includes(sessionId) && /not found/i.test(error.message)
+}
 
 /** Retire one v3 session before replacement: clear matching mappings, cancel calls, drop its bridge/lane, close natively and forget even on failure. */
 export async function retireSession(owner: object, sessionId: string, options: { affinityId?: string; keepTurn?: boolean; probe?: boolean } = {}): Promise<void> {
@@ -66,7 +80,11 @@ export async function retireSession(owner: object, sessionId: string, options: {
   if (path) ipc?.cancelLane?.(path, entry?.bridgeGeneration)
   ipc?.getLaneRouter().unregister(sessionId)
   if (path) context.removeTools(path)
-  for (const listener of [...listeners.get(owner) ?? []]) { try { listener(sessionId, options.keepTurn !== false) } catch {} }
+  for (const reference of [...listeners.get(owner) ?? []]) {
+    const listener = reference.deref()
+    if (!listener) { listeners.get(owner)?.delete(reference); continue }
+    try { listener(sessionId, options.keepTurn !== false) } catch {}
+  }
   if (context.hasPrompt(sessionId)) context.notify("session/cancel", { sessionId })
   context.reject(sessionId, error)
   context.registry.forget(sessionId)

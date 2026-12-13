@@ -974,6 +974,7 @@ export class ACPClient {
   // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
     this.assertV3Started()
+    if (engineFor(this).scopedTools && this.v3Sessions.isForgotten(sessionId)) throw new KiroModeError("closed-session")
     this.assertSessionIdle(sessionId)
     const previousPath = engineFor(this).scopedTools ? this.sessionBridgePaths.get(sessionId) : undefined
     const effectivePath = previousPath ?? toolsFilePath
@@ -1568,6 +1569,7 @@ export class ACPClient {
   }
 
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
+    if (engineFor(this).scopedTools) return this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
     const previousLock = this.sessionCreationLock
     let releaseLock: () => void
     this.sessionCreationLock = new Promise<void>((resolve) => {

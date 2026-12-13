@@ -34,7 +34,7 @@ import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLock } from "./conversation-lock"
-import { observeSessionRetirement, rememberSessionMapping, retireSession, sessionSuperseded } from "./v3-turn-recovery"
+import { observeSessionRetirement, rememberSessionMapping, retireSession, sessionSuperseded, sessionNeedsRecovery } from "./v3-turn-recovery"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -121,6 +121,8 @@ type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; 
 const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
 const MAX_RETIRED_CALL_IDS = 1_000
+interface ModelDelivery { assertCurrent(callId: string): void; cancel(callId: string): void }
+const modelDeliveries = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, () => ModelDelivery | undefined>()
 
 interface TurnCarry {
   events: CarriedEvent[]
@@ -129,6 +131,8 @@ interface TurnCarry {
 }
 
 interface PendingTurnState {
+  sessionGeneration?: object
+  failure?: unknown
   sessionId: string
   promptPromise: Promise<{ stopReason: string }>
   pendingToolCalls: Map<string, PendingToolCall>
@@ -892,22 +896,25 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * with the main client used by tooled flows.
    */
   private ephemeralModel: KiroACPLanguageModel | null = null
+  private readonly onSessionRetired = (sessionId: string, keepTurn: boolean): void => {
+    this.sessionToolsFiles.delete(sessionId)
+    this.sideSessions.delete(sessionId)
+    this.promptAborts.delete(sessionId)
+    const turn = this.pendingTurns.get(sessionId)
+    if (keepTurn) {
+      if (turn) turn.failure ??= new KiroModeError("closed-session")
+    } else {
+      if (turn) { this.discardedTurns.add(turn.promptAbort); turn.promptAbort.abort(); this.config.turns?.release(turn.promptAbort) }
+      this.pendingTurns.delete(sessionId)
+    }
+  }
 
   constructor(modelId: string, config: KiroACPModelConfig) {
     this.modelId = modelId
     this.client = config.client
     this.config = config
     this.steeringLedger = steeringLedgerFor(this.client)
-    observeSessionRetirement(this.client, (sessionId, keepTurn) => {
-      this.sessionToolsFiles.delete(sessionId)
-      this.sideSessions.delete(sessionId)
-      this.promptAborts.delete(sessionId)
-      if (!keepTurn) {
-        const turn = this.pendingTurns.get(sessionId)
-        if (turn) { this.discardedTurns.add(turn.promptAbort); turn.promptAbort.abort(); this.config.turns?.release(turn.promptAbort) }
-        this.pendingTurns.delete(sessionId)
-      }
-    })
+    observeSessionRetirement(this.client, this.onSessionRetired)
   }
 
   // -------------------------------------------------------------------------
@@ -981,8 +988,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     tools?: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
     affinityId?: string,
     signal?: AbortSignal,
+    preferredSessionId?: string,
   ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
-    if (engineFor(this.client).scopedTools) return this.acquireV3Session(tools, affinityId, signal)
+    if (engineFor(this.client).scopedTools) return this.acquireV3Session(tools, affinityId, signal, preferredSessionId)
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined
@@ -1106,13 +1114,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (engineFor(this.client).scopedTools) rememberSessionMapping(this.client, sessionId, affinityId)
   }
 
-  private async acquireV3Session(tools: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool> | undefined, affinityId?: string, signal?: AbortSignal): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
+  private async acquireV3Session(tools: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool> | undefined, affinityId?: string, signal?: AbortSignal, preferredSessionId?: string): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
     signal?.throwIfAborted()
     const persisted = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     const compatible = persisted?.engine === "v3" && persisted.agentName === this.storedAgentName()
     const configured = this.config.sessionId && !sessionSuperseded(this.client, this.config.sessionId) && persisted?.supersededSessionId !== this.config.sessionId
       ? this.config.sessionId : undefined
-    const candidate = configured && (!persisted || compatible && persisted.kiroSessionId === configured) ? configured : compatible ? persisted.kiroSessionId : undefined
+    const candidate = preferredSessionId ?? (configured && (!persisted || compatible && persisted.kiroSessionId === configured) ? configured : compatible ? persisted.kiroSessionId : undefined)
     if (candidate) this.client.assertSessionIdle(candidate)
     let path = candidate ? this.client.getSessionToolsFilePath(candidate) : undefined
     const generation = randomBytes(16).toString("hex")
@@ -1584,7 +1592,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   ): Promise<LanguageModelV3StreamResult> {
     if (!engineFor(this.client).scopedTools) return this.doStreamUnlocked(options)
     const host = hostSessionFromOptions(options), affinity = affinityFromOptions(options)
-    const key = host ? `host:${host}` : affinity ? `affinity:${affinity}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
+    const key = affinity ? `affinity:${affinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
     try { return await withConversationLock(this.client, key, options.abortSignal, () => this.doStreamUnlocked(options)) }
     catch (error) { if (options.abortSignal?.aborted) return this.cancelledStreamResult(); throw error }
   }
@@ -1625,6 +1633,34 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (engineFor(this.client).scopedTools) {
+      const pending = this.findPendingTurnForResults(this.extractToolResults(options.prompt), options)
+      if (pending) {
+        const turn = pending.state
+        const usable = this.client.sessionUsable(pending.sessionId, "prompt") &&
+          turn.sessionGeneration === this.client.getSessionGeneration(pending.sessionId)
+        if (turn.failure || !usable) {
+          this.pendingTurns.delete(pending.sessionId)
+          await retireSession(this.client, pending.sessionId, { affinityId: turn.affinityId, keepTurn: false })
+          const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, turn.promptAbort.signal]) : turn.promptAbort.signal
+          try {
+            return await this.startFreshPrompt({ ...options, abortSignal: signal, headers: { ...options.headers, "x-session-affinity": turn.affinityId } }, true)
+          } catch (error) {
+            if (signal.aborted) return this.cancelledStreamResult()
+            throw error
+          } finally { this.config.turns?.release(turn.promptAbort) }
+        }
+        if (turn.settled) {
+          this.pendingTurns.delete(pending.sessionId)
+          this.config.turns?.release(turn.promptAbort)
+          if (turn.settled.stopReason !== "cancelled") {
+            for (const callId of turn.pendingToolCalls.keys()) this.client.getIPCServer()?.cancelToolCall(callId)
+            const last = options.prompt.at(-1)
+            const trailing = last?.role === "tool" || isToolMediaMessage(options.prompt, options.prompt.length - 1)
+            const next = trailing ? { ...options, prompt: [...options.prompt, { role: "user" as const, content: [{ type: "text" as const, text: "Continue after the completed tool call." }] }] } : options
+            return this.startFreshPrompt(this.withoutCancelledResults(next) ?? next, false, pending.sessionId)
+          }
+        }
+      }
       const filtered = this.withoutCancelledResults(options)
       if (!filtered) return this.finishLateToolResult()
       options = filtered
@@ -1874,6 +1910,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
   }
 
+  private trimSettledTurns(): void {
+    const settled = [...this.pendingTurns.values()].filter(turn => turn.settled)
+    for (const oldest of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_TURNS))) {
+      this.config.turns?.release(oldest.promptAbort)
+      this.pendingTurns.delete(oldest.sessionId)
+    }
+  }
+
   private findPendingTurnForResults(
     toolResults: Array<{ toolCallId: string }>,
     options: LanguageModelV3CallOptions,
@@ -1927,6 +1971,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     initialStall?: { stalledMs: number; hint: string | undefined; reason: string | undefined }
     initialCarry?: TurnCarry
     initialSettled?: PendingTurnState["settled"]
+    recoverPrompt?: (error: unknown) => Promise<LanguageModelV3StreamResult | undefined>
     /** Called when tool calls are flushed to save/update pending turn state. */
     savePendingTurn: (state: {
       pendingToolCalls: Map<string, PendingToolCall>
@@ -1997,14 +2042,55 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const textId = `txt-${streamSegment}`
     const reasoningId = `reasoning-${streamSegment}`
 
-    const { readable, writable } = new TransformStream<LanguageModelV3StreamPart>()
+    const deliveryIPC = engineFor(this.client).scopedTools ? this.client.getIPCServer() : undefined
+    const sessionGeneration = engineFor(this.client).scopedTools ? this.client.getSessionGeneration(sessionId) : undefined
+    const deliveryLane = this.sessionToolsFiles.get(sessionId)
+    let deliveryError: unknown
+    let currentDelivery: ModelDelivery | undefined = {
+      assertCurrent: callId => {
+        this.client.assertSessionAction(sessionId, sessionGeneration)
+        const lane = this.sessionToolsFiles.get(sessionId)
+        if (promptAbort.signal.aborted || this.discardedTurns.has(promptAbort) || this.promptAborts.get(sessionId) !== promptAbort ||
+          lane?.filePath !== deliveryLane?.filePath || lane?.generation !== deliveryLane?.generation || !deliveryIPC?.hasPendingCall(callId)) {
+          throw new Error("Tool turn is no longer active")
+        }
+      },
+      cancel: callId => { deliveryIPC?.retireCall(callId); deliveryIPC?.cancelToolCall(callId) },
+    }
+    const { readable, writable } = new TransformStream<{ part: LanguageModelV3StreamPart; delivery?: ModelDelivery }, LanguageModelV3StreamPart>({
+      transform: ({ part, delivery }, controller) => {
+        if (engineFor(this.client).scopedTools) {
+          const callId = part.type === "tool-call" ? part.toolCallId :
+            ["tool-input-start", "tool-input-delta", "tool-input-end"].includes(part.type) ? (part as { id: string }).id : undefined
+          if (callId !== undefined) {
+            /* Recheck the captured session/turn/lane/IPC owner only at readable delivery; missing or changed proof suppresses host execution. */
+            try {
+              if (!delivery) throw new Error("Tool delivery owner is unavailable")
+              delivery.assertCurrent(callId)
+            } catch (error) {
+              deliveryError ??= error
+              delivery?.cancel(callId)
+              return
+            }
+          }
+          if (part.type === "finish" && deliveryError !== undefined) {
+            controller.enqueue({ type: "error", error: deliveryError })
+            part = { ...part, finishReason: { unified: "error", raw: "session-unsafe" } }
+          }
+        }
+        controller.enqueue(part)
+      },
+    })
     const writer = writable.getWriter()
+    modelDeliveries.set(readable, () => currentDelivery)
+    void writer.closed.finally(() => { modelDeliveries.delete(readable) }).catch(() => {})
 
     // Chain writes sequentially to respect backpressure and preserve ordering
     let writeChain = Promise.resolve()
     const writePart = (part: LanguageModelV3StreamPart) => {
       if (streamClosed) return
-      writeChain = writeChain.then(() => writer.write(part)).catch(() => { streamClosed = true })
+      const delivery = currentDelivery
+      writeChain = writeChain.then(() => writer.write({ part, delivery })).catch(() => { streamClosed = true })
     }
 
     // `stream-start` is emitted exactly once per stream, by whichever block
@@ -2278,7 +2364,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const flushToolCalls = async (): Promise<void> => {
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       if (streamClosed || bufferedToolCalls.length === 0) return
-      bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
+      if (!engineFor(this.client).scopedTools) bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
       if (bufferedToolCalls.length === 0) return
 
       // A tool call is output: settle any stall window before closing the
@@ -2350,7 +2436,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onToolCall = (pendingCall: PendingToolCall): void => {
-      if (!this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
+      if (!engineFor(this.client).scopedTools && !this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       trackedTurn?.calls.add(pendingCall.callId)
       if (promptAbort.signal.aborted) {
         this.client.getIPCServer()?.cancelToolCall(pendingCall.callId)
@@ -2461,15 +2547,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             let retained = false
             if (turn?.carry === carry) {
               const ipc = this.client.getIPCServer()
-              if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id))) {
+              if (engineFor(this.client).scopedTools || [...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id))) {
                 turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
                 retained = true
                 laneRouter?.unregister(sessionId, onToolCall)
-                const settled = [...this.pendingTurns.values()].filter(value => value.settled)
-                for (const oldest of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_TURNS))) {
-                  this.config.turns?.release(oldest.promptAbort)
-                  this.pendingTurns.delete(oldest.sessionId)
-                }
+                this.trimSettledTurns()
               } else {
                 this.pendingTurns.delete(sessionId)
               }
@@ -2602,6 +2684,42 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           await writer.close()
         })
         .catch(async (err: unknown) => {
+          const waiting = this.pendingTurns.get(sessionId)
+          if (engineFor(this.client).scopedTools && streamClosed && waiting?.promptAbort === promptAbort &&
+            !promptAbort.signal.aborted && !this.discardedTurns.has(promptAbort) && sessionNeedsRecovery(this.client, sessionId, err)) {
+            await retireSession(this.client, sessionId, { affinityId: waiting.affinityId })
+            waiting.failure = err
+            waiting.settled = { stopReason: "error" }
+            this.trimSettledTurns()
+            clearStallTimer()
+            return
+          }
+          if (engineFor(this.client).scopedTools && (textStarted || reasoningStarted) && sessionNeedsRecovery(this.client, sessionId, err)) {
+            await retireSession(this.client, sessionId, { affinityId })
+          }
+          if (!streamClosed && params.recoverPrompt && !promptAbort.signal.aborted && !textStarted && !reasoningStarted) {
+            try {
+              const replacement = await params.recoverPrompt(err)
+              if (replacement) {
+                finishStallTracking(() => undefined)
+                if (debounceTimer) clearTimeout(debounceTimer)
+                removeAbortListener()
+                for await (const part of replacement.stream) {
+                  if (part.type === "stream-start") {
+                    if (streamStarted) continue
+                    streamStarted = true
+                  }
+                  currentDelivery = modelDeliveries.get(replacement.stream)?.()
+                  writePart(part)
+                }
+                this.config.turns?.release(promptAbort)
+                streamClosed = true
+                await writeChain
+                await writer.close()
+                return
+              }
+            } catch (recoveryError) { err = recoveryError }
+          }
           this.config.turns?.release(promptAbort)
           if (!streamClosed || this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) {
             this.pendingTurns.delete(sessionId)
@@ -2689,6 +2807,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private async startFreshPrompt(
     options: LanguageModelV3CallOptions,
     reset = false,
+    preferredSessionId?: string,
+    recoveryBudget = 1,
   ): Promise<LanguageModelV3StreamResult> {
     const restartingProcess = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
@@ -2703,12 +2823,25 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const sessionAffinity = affinityFromOptions(options)
-    const { session, created, replacedSessionId } = await this.acquireSession(options.tools, sessionAffinity, options.abortSignal)
+    let acquired: Awaited<ReturnType<KiroACPLanguageModel["acquireSession"]>> | undefined
+    try {
+      acquired = await this.acquireSession(options.tools, sessionAffinity, options.abortSignal, preferredSessionId)
+      await this.ensureModel(acquired.session)
+      await this.ensureEffort(acquired.session, this.resolveRequestedEffort(options))
+      const lane = this.sessionToolsFiles.get(acquired.session.sessionId)
+      if (engineFor(this.client).scopedTools && lane?.generation) this.client.bindBridgeGeneration(acquired.session.sessionId, lane.generation)
+    } catch (error) {
+      if (engineFor(this.client).scopedTools && (acquired ? sessionNeedsRecovery(this.client, acquired.session.sessionId, error) : error instanceof KiroModeError)) {
+        if (acquired) await retireSession(this.client, acquired.session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
+        if (options.abortSignal?.aborted) return this.cancelledStreamResult()
+        if (recoveryBudget > 0) return this.startFreshPrompt(options, true, undefined, recoveryBudget - 1)
+      }
+      throw error
+    }
+    const { session, created, replacedSessionId } = acquired
     const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) ||
       (!!replacedSessionId && consumeLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
     if (beside) this.sideSessions.add(session.sessionId)
-    await this.ensureModel(session)
-    await this.ensureEffort(session, this.resolveRequestedEffort(options))
     if (engineFor(this.client).scopedTools && options.abortSignal?.aborted) {
       await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
       return this.cancelledStreamResult()
@@ -2768,6 +2901,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const sessionId = session.sessionId
+    const sessionGeneration = engineFor(this.client).scopedTools ? this.client.getSessionGeneration(sessionId) : undefined
     const retained = this.pendingTurns.get(sessionId)
     if (retained?.settled) {
       this.config.turns?.release(retained.promptAbort)
@@ -2784,8 +2918,20 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialOutputCharCount: 0,
       streamSegment: 0,
       options,
+      recoverPrompt: engineFor(this.client).scopedTools ? async error => {
+        if (!sessionNeedsRecovery(this.client, sessionId, error)) return
+        await retireSession(this.client, sessionId, { affinityId: sessionAffinity })
+        if (recoveryBudget <= 0) return
+        const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, promptAbort.signal]) : promptAbort.signal
+        const host = hostSessionFromOptions(options)
+        const key = sessionAffinity ? `affinity:${sessionAffinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
+        try {
+          return await withConversationLock(this.client, key, signal, () => this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, recoveryBudget - 1))
+        } catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
+      } : undefined,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
+          sessionGeneration,
           sessionId,
           promptPromise,
           pendingToolCalls: state.pendingToolCalls,
@@ -2806,7 +2952,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const laneRouter = this.client.getLaneRouter()
     const lane = this.sessionToolsFiles.get(sessionId)
-    if (engineFor(this.client).scopedTools && lane?.generation) this.client.bindBridgeGeneration(sessionId, lane.generation)
     if (lane?.generation !== undefined) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation)
     else laneRouter?.register(sessionId, onToolCall, lane?.filePath)
 
@@ -2985,6 +3130,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
+          sessionGeneration: engineFor(this.client).scopedTools ? this.client.getSessionGeneration(sessionId) : undefined,
           sessionId,
           promptPromise: followUpPromise,
           pendingToolCalls: state.pendingToolCalls,
