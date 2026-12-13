@@ -991,11 +991,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     affinityId?: string,
     signal?: AbortSignal,
     preferredSessionId?: string,
+    preparedToolsPath?: string,
   ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
     if (engineFor(this.client).scopedTools) return this.acquireV3Session(tools, affinityId, signal, preferredSessionId)
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
-    let toolsFilePath: string | undefined
+    let toolsFilePath: string | undefined = preparedToolsPath
     let toolNames = ""
     const scoped = engineFor(this.client).scopedTools
     const generation = scoped ? randomBytes(16).toString("hex") : undefined
@@ -1003,9 +1004,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const previousId = scoped && affinityId && prior?.agentName === this.storedAgentName() ? this.config.sessionId ?? prior?.kiroSessionId : undefined
     if (previousId) this.client.assertSessionIdle(previousId)
     const previousPath = previousId ? this.client.getSessionToolsFilePath(previousId) : undefined
-    if ((tools && tools.length > 0) || previousPath) {
+    if ((tools && tools.length > 0) || previousPath || preparedToolsPath) {
       const streamId = randomBytes(4).toString("hex")
-      toolsFilePath = previousPath ?? this.client.createSessionToolsFilePath(streamId)
+      toolsFilePath = previousPath ?? preparedToolsPath ?? this.client.createSessionToolsFilePath(streamId)
       toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation)
     }
 
@@ -1057,7 +1058,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
     } else if (affinityId) {
       const persisted = loadPersistedSession(this.client.getCwd(), affinityId)
-      const compatible = (!persisted || (persisted.engine ?? "v2") === "v2") && (!agentName || persisted?.agentName === agentName)
+      const compatible = (!persisted || persisted.engine === undefined || persisted.engine === "v2") && (!agentName || persisted?.agentName === agentName)
       if (!compatible) replacedSessionId = persisted?.kiroSessionId
 
       if (persisted && compatible) {
@@ -1142,7 +1143,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       names = this.writeToolsToFile(path, tools ?? [], generation)
     }
     await this.ensureClient(path)
+    const legacy = !engineFor(this.client).scopedTools
+    if (legacy) this.client.startedToolless = !path
     if (signal?.aborted) { if (path) this.client.removeSessionToolsFile(path); signal.throwIfAborted() }
+    /* Startup can resolve to v2 before any conversation; reselect acquisition and reuse its prepared file before looking up a saved id. */
+    if (legacy) return this.acquireSession(tools, affinityId, signal, preferredSessionId, path)
     if (path) this.ensureIpcPortInToolsFile(path)
     let replacedSessionId = !compatible && persisted ? persisted.kiroSessionId : undefined
     if (candidate && !sessionSuperseded(this.client, candidate)) {
