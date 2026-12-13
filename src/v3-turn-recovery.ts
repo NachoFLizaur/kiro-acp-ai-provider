@@ -1,0 +1,83 @@
+import { KiroModeError } from "./acp-errors"
+import { clearPersistedSession, loadPersistedSession } from "./session-storage"
+import type { IPCServer } from "./ipc-server"
+import type { V3SessionRegistry } from "./v3-session-registry"
+
+interface RetirementOwner {
+  cwd: string
+  enabled(): boolean
+  registry: V3SessionRegistry
+  ipc(): IPCServer | null
+  bridgePath(sessionId: string): string | undefined
+  hasPrompt(sessionId: string): boolean
+  running(): boolean
+  request(method: string, params: { sessionId: string }): Promise<unknown>
+  notify(method: string, params: { sessionId: string }): void
+  reject(sessionId: string, error: Error): void
+  forget(sessionId: string): void
+  removeTools(path: string): void
+}
+
+const owners = new WeakMap<object, RetirementOwner>()
+const mappings = new WeakMap<object, Map<string, Set<string>>>()
+const listeners = new WeakMap<object, Set<(sessionId: string, keepTurn: boolean) => void>>()
+const closing = new WeakMap<object, Map<string, Promise<void>>>()
+
+/** Install transport/cache operations without exposing the client's private registry. */
+export function registerRetirementOwner(owner: object, operations: RetirementOwner): void { owners.set(owner, operations) }
+
+/** Track saved affinities so retirement clears only mappings still owned by that session. */
+export function rememberSessionMapping(owner: object, sessionId: string, affinityId: string): void {
+  const sessions = mappings.get(owner) ?? new Map<string, Set<string>>()
+  for (const [id, affinities] of sessions) {
+    affinities.delete(affinityId)
+    if (!affinities.size) sessions.delete(id)
+  }
+  const affinities = sessions.get(sessionId) ?? new Set<string>()
+  affinities.add(affinityId); sessions.set(sessionId, affinities); mappings.set(owner, sessions)
+}
+
+/** Observe retirement before prompt rejection; invalidation keeps a waiting tool turn unless explicitly discarded. */
+export function observeSessionRetirement(owner: object, listener: (sessionId: string, keepTurn: boolean) => void): () => void {
+  const set = listeners.get(owner) ?? new Set<(sessionId: string, keepTurn: boolean) => void>()
+  set.add(listener); listeners.set(owner, set)
+  return () => { set.delete(listener) }
+}
+
+/** Read cached retirement before loading; forgotten sessions are superseded, never native-load candidates. */
+export function sessionSuperseded(owner: object, sessionId: string): boolean { return owners.get(owner)?.registry.isForgotten(sessionId) === true }
+
+/** Retire one v3 session before replacement: clear matching mappings, cancel calls, drop its bridge/lane, close natively and forget even on failure. */
+export async function retireSession(owner: object, sessionId: string, options: { affinityId?: string; keepTurn?: boolean; probe?: boolean } = {}): Promise<void> {
+  const context = owners.get(owner)
+  if (!context?.enabled()) return
+  const affinities = new Set(mappings.get(owner)?.get(sessionId) ?? [])
+  if (options.affinityId) affinities.add(options.affinityId)
+  for (const affinity of affinities) {
+    if (loadPersistedSession(context.cwd, affinity)?.kiroSessionId === sessionId) clearPersistedSession(context.cwd, affinity)
+  }
+  mappings.get(owner)?.delete(sessionId)
+  const active = closing.get(owner)?.get(sessionId)
+  if (active) return active
+  const entry = context.registry.get(sessionId), path = context.bridgePath(sessionId)
+  const error = entry?.status.kind === "failed" ? context.registry.error(sessionId) : new KiroModeError("closed-session")
+  const native = entry !== undefined && context.registry.close(sessionId) || options.probe === true
+  const ipc = context.ipc()
+  if (path) ipc?.cancelLane?.(path, entry?.bridgeGeneration)
+  ipc?.getLaneRouter().unregister(sessionId)
+  if (path) context.removeTools(path)
+  for (const listener of [...listeners.get(owner) ?? []]) { try { listener(sessionId, options.keepTurn !== false) } catch {} }
+  if (context.hasPrompt(sessionId)) context.notify("session/cancel", { sessionId })
+  context.reject(sessionId, error)
+  context.registry.forget(sessionId)
+  context.forget(sessionId)
+  const work = (async () => { if (native && context.running()) {
+    try { await context.request("session/close", { sessionId }) } catch (error) { if (options.probe) throw error }
+  } })()
+  const sessions = closing.get(owner) ?? new Map<string, Promise<void>>()
+  sessions.set(sessionId, work); closing.set(owner, sessions)
+  try { await work } finally {
+    if (sessions.get(sessionId) === work) sessions.delete(sessionId)
+    if (!sessions.size) closing.delete(owner)
+  }
+}

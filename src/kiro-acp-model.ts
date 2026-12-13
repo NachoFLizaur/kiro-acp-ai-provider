@@ -34,6 +34,7 @@ import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLock } from "./conversation-lock"
+import { observeSessionRetirement, rememberSessionMapping, retireSession, sessionSuperseded } from "./v3-turn-recovery"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -897,6 +898,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.client = config.client
     this.config = config
     this.steeringLedger = steeringLedgerFor(this.client)
+    observeSessionRetirement(this.client, (sessionId, keepTurn) => {
+      this.sessionToolsFiles.delete(sessionId)
+      this.sideSessions.delete(sessionId)
+      this.promptAborts.delete(sessionId)
+      if (!keepTurn) {
+        const turn = this.pendingTurns.get(sessionId)
+        if (turn) { this.discardedTurns.add(turn.promptAbort); turn.promptAbort.abort(); this.config.turns?.release(turn.promptAbort) }
+        this.pendingTurns.delete(sessionId)
+      }
+    })
   }
 
   // -------------------------------------------------------------------------
@@ -969,7 +980,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private async acquireSession(
     tools?: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
     affinityId?: string,
+    signal?: AbortSignal,
   ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
+    if (engineFor(this.client).scopedTools) return this.acquireV3Session(tools, affinityId, signal)
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined
@@ -1015,7 +1028,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           toolsFilePath = (scoped ? this.client.getSessionToolsFilePath(sessionId) : undefined) ?? toolsFilePath
           this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, ...(generation !== undefined ? { generation } : {}) })
         }
-        persistSession(this.client.getCwd(), sessionId, affinityId, agentName)
+        if (affinityId) this.persistSessionBinding(sessionId, affinityId)
+        else persistSession(this.client.getCwd(), sessionId, undefined, agentName, engineFor(this.client).id)
         return { session: loaded, created: false }
       } catch (err) {
         // Only an isolation refusal permits replacing the explicit session.
@@ -1033,7 +1047,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
     } else if (affinityId) {
       const persisted = loadPersistedSession(this.client.getCwd(), affinityId)
-      const compatible = !agentName || persisted?.agentName === agentName
+      const compatible = (!persisted || (persisted.engine ?? "v2") === "v2") && (!agentName || persisted?.agentName === agentName)
       if (!compatible) replacedSessionId = persisted?.kiroSessionId
 
       if (persisted && compatible) {
@@ -1046,7 +1060,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               toolsFilePath = (scoped ? this.client.getSessionToolsFilePath(sessionId) : undefined) ?? toolsFilePath
               this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, ...(generation !== undefined ? { generation } : {}) })
             }
-            persistSession(this.client.getCwd(), sessionId, affinityId, agentName)
+            this.persistSessionBinding(sessionId, affinityId)
             return { session, created: false }
           }
         } catch (err: unknown) {
@@ -1075,7 +1089,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (affinityId) {
-      persistSession(this.client.getCwd(), session.sessionId, affinityId, this.storedAgentName())
+      this.persistSessionBinding(session.sessionId, affinityId)
     }
 
     return { session, created: true, replacedSessionId }
@@ -1086,9 +1100,62 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return engineFor(this.client).scopedTools ? inlineAgentId(this.client.getOptions()) : this.client.getAgentName()
   }
 
+  private persistSessionBinding(sessionId: string, affinityId: string): void {
+    const superseded = this.config.sessionId && this.config.sessionId !== sessionId ? this.config.sessionId : undefined
+    persistSession(this.client.getCwd(), sessionId, affinityId, this.storedAgentName(), engineFor(this.client).id, superseded)
+    if (engineFor(this.client).scopedTools) rememberSessionMapping(this.client, sessionId, affinityId)
+  }
+
+  private async acquireV3Session(tools: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool> | undefined, affinityId?: string, signal?: AbortSignal): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
+    signal?.throwIfAborted()
+    const persisted = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
+    const compatible = persisted?.engine === "v3" && persisted.agentName === this.storedAgentName()
+    const configured = this.config.sessionId && !sessionSuperseded(this.client, this.config.sessionId) && persisted?.supersededSessionId !== this.config.sessionId
+      ? this.config.sessionId : undefined
+    const candidate = configured && (!persisted || compatible && persisted.kiroSessionId === configured) ? configured : compatible ? persisted.kiroSessionId : undefined
+    if (candidate) this.client.assertSessionIdle(candidate)
+    let path = candidate ? this.client.getSessionToolsFilePath(candidate) : undefined
+    const generation = randomBytes(16).toString("hex")
+    let names = ""
+    if (tools?.length || path) {
+      path ??= this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
+      names = this.writeToolsToFile(path, tools ?? [], generation)
+    }
+    await this.ensureClient(path)
+    if (signal?.aborted) { if (path) this.client.removeSessionToolsFile(path); signal.throwIfAborted() }
+    if (path) this.ensureIpcPortInToolsFile(path)
+    let replacedSessionId = !compatible && persisted ? persisted.kiroSessionId : undefined
+    if (candidate && !sessionSuperseded(this.client, candidate)) {
+      try {
+        const session = this.client.getResidentSession(candidate) ?? await this.client.loadSession(candidate, path)
+        signal?.throwIfAborted()
+        await this.ensureSessionMode(session)
+        if (path) this.sessionToolsFiles.set(session.sessionId, { filePath: this.client.getSessionToolsFilePath(session.sessionId) ?? path, toolNames: names, generation })
+        if (affinityId) this.persistSessionBinding(session.sessionId, affinityId)
+        return { session, created: false }
+      } catch (error) {
+        await retireSession(this.client, candidate, { affinityId })
+        signal?.throwIfAborted()
+        replacedSessionId = candidate
+        if (!this.client.isRunning()) await this.ensureClient()
+        if (path) {
+          this.client.removeSessionToolsFile(path)
+          path = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
+          names = this.writeToolsToFile(path, tools ?? [], generation)
+        }
+      }
+    }
+    const session = path ? await this.client.createSessionWithToolsPath(path) : await this.client.createSession()
+    if (signal?.aborted) { await retireSession(this.client, session.sessionId, { affinityId, keepTurn: false }); signal.throwIfAborted() }
+    await this.ensureSessionMode(session)
+    if (path) this.sessionToolsFiles.set(session.sessionId, { filePath: path, toolNames: names, generation })
+    if (affinityId) this.persistSessionBinding(session.sessionId, affinityId)
+    return { session, created: true, replacedSessionId }
+  }
+
   private cleanupAfterStream(sessionId: string, affinityId: string | undefined): void {
     if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) {
-      persistSession(this.client.getCwd(), sessionId, affinityId, this.storedAgentName())
+      this.persistSessionBinding(sessionId, affinityId)
     } else {
       this.cleanupSessionToolsFile(sessionId)
     }
@@ -1585,8 +1652,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Session reset: clear persisted mapping so acquireSession() creates a fresh session
     const reset = options.headers?.["x-session-reset"] === "true"
     if (reset && affinityId) {
-      clearPersistedSession(this.client.getCwd(), affinityId)
+      const previous = loadPersistedSession(this.client.getCwd(), affinityId)
+      if (engineFor(this.client).scopedTools) {
+        if (previous) await retireSession(this.client, previous.kiroSessionId, { affinityId, keepTurn: false })
+      } else clearPersistedSession(this.client.getCwd(), affinityId)
     }
+    if (reset && engineFor(this.client).scopedTools && this.config.sessionId) await retireSession(this.client, this.config.sessionId, { affinityId, keepTurn: false })
 
     return this.startFreshPrompt(options, reset)
   }
@@ -2632,12 +2703,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const sessionAffinity = affinityFromOptions(options)
-    const { session, created, replacedSessionId } = await this.acquireSession(options.tools, sessionAffinity)
+    const { session, created, replacedSessionId } = await this.acquireSession(options.tools, sessionAffinity, options.abortSignal)
     const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) ||
       (!!replacedSessionId && consumeLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
     if (beside) this.sideSessions.add(session.sessionId)
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))
+    if (engineFor(this.client).scopedTools && options.abortSignal?.aborted) {
+      await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
+      return this.cancelledStreamResult()
+    }
     this.rememberReplayWindow({ sessionId: session.sessionId, contextWindow: this.client.getContextWindow?.(session.sessionId) })
     const replayWindow = { contextWindow: this.config.contextWindow, reportedContextWindow: this.reportedContextWindow }
 

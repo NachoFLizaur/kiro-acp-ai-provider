@@ -128,7 +128,7 @@ test("a refused saved-session load cannot lend its prepared bridge path to a rep
   let refusedPath = "", replacementPath = ""
   try {
     await h.client.start()
-    persistSession(h.cwd, "saved", "recover", inlineAgentId(h.client.getOptions()))
+    persistSession(h.cwd, "saved", "recover", inlineAgentId(h.client.getOptions()), "v3")
     h.handle((m, p) => {
       if (m.method === "session/load") {
         const bridge = m.params.mcpServers[0]

@@ -11,6 +11,8 @@ export interface PersistedSession {
   kiroSessionId: string
   lastUsed: number
   agentName?: string
+  engine?: "v2" | "v3"
+  supersededSessionId?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -53,7 +55,7 @@ export function getSessionFilePath(cwd: string, affinityId?: string): string {
 // ---------------------------------------------------------------------------
 
 /** Persist a session ID to disk (best-effort, failures silently ignored). */
-export function persistSession(cwd: string, sessionId: string, affinityId?: string, agentName?: string): void {
+export function persistSession(cwd: string, sessionId: string, affinityId?: string, agentName?: string, engine?: "v2" | "v3", supersededSessionId?: string): void {
   try {
     const filePath = getSessionFilePath(cwd, affinityId)
     const dir = join(filePath, "..")
@@ -62,6 +64,8 @@ export function persistSession(cwd: string, sessionId: string, affinityId?: stri
       kiroSessionId: sessionId,
       lastUsed: Date.now(),
       ...(agentName === undefined ? {} : { agentName }),
+      ...(engine === undefined ? {} : { engine }),
+      ...(supersededSessionId === undefined ? {} : { supersededSessionId }),
     }
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })

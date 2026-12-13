@@ -9,7 +9,7 @@ for (const agent of [undefined, "code"]) for (const load of [false, true]) {
     const h = v3Harness({ agent })
     const readiness = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
     try {
-      if (load) persistSession(h.cwd, "saved", "conversation", inlineAgentId(h.client.getOptions()))
+      if (load) persistSession(h.cwd, "saved", "conversation", inlineAgentId(h.client.getOptions()), "v3")
       const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
       const result = await model.doStream({ headers: { "x-session-affinity": "conversation" },
         prompt: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],

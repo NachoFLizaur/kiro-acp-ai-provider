@@ -12,6 +12,7 @@ import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from ".
 import { createPrivateAgent, type PrivateAgent } from "./private-agent"
 import { createSessionDirectory, type SessionDirectory } from "./session-directory"
 import { createPrivateProcessDirectory, type PrivateProcessDirectory } from "./private-process-directory"
+import { registerRetirementOwner, retireSession } from "./v3-turn-recovery"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
 import { kiroLaunch, resolveKiroExecutable } from "./kiro-command"
 import { externalAgentNames } from "./agent-inventory"
@@ -456,6 +457,13 @@ export class ACPClient {
     bindEngine(this, selectEngine(options.engine))
     observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
+    registerRetirementOwner(this, {
+      cwd: options.cwd, enabled: () => engineFor(this).scopedTools, registry: this.v3Sessions,
+      ipc: () => this.ipcServer, bridgePath: id => this.sessionBridgePaths.get(id), hasPrompt: id => this.promptTokens.has(id),
+      running: () => this.running, request: (method, params) => this.sendRequest(method, params, 5000),
+      notify: (method, params) => this.sendNotification(method, params), reject: (id, error) => this.rejectSessionRequests(id, error),
+      forget: id => this.forgetSession(id), removeTools: path => this.removeSessionToolsFile(path),
+    })
   }
 
   get toolTimeLimits(): Readonly<ToolTimeLimits> {
@@ -782,7 +790,7 @@ export class ACPClient {
     } finally {
       this.compatibilityObserver = undefined
       if (sessionId) {
-        try { await this.sendRequest("session/close", { sessionId }, 5000) }
+        try { await retireSession(this, sessionId, { probe: true }) }
         catch { throw new KiroV3CompatibilityError("probe cleanup failed") }
       }
     }
@@ -955,7 +963,7 @@ export class ACPClient {
     } catch (error) {
       if (scoped && sessionId && registration && this.v3Sessions.get(sessionId) === registration) {
         if (error instanceof KiroModeError) this.v3Sessions.fail(sessionId, error.modeCause)
-        await this.closeSession(sessionId)
+        await retireSession(this, sessionId)
       }
       throw error
     } finally {
@@ -998,7 +1006,7 @@ export class ACPClient {
     catch (error) {
       if (scoped && entry && this.v3Sessions.get(sessionId) === entry) {
         if (error instanceof KiroModeError) this.v3Sessions.fail(sessionId, error.modeCause)
-        await this.closeSession(sessionId)
+        await retireSession(this, sessionId)
       }
       throw error
     }
@@ -1121,17 +1129,10 @@ export class ACPClient {
 
   /** Close a registered v3 session and forget its local state, even when Kiro refuses the close. */
   async closeSession(sessionId: string): Promise<void> {
-    if (!engineFor(this).scopedTools || !this.v3Sessions.close(sessionId)) return
-    this.cancelSessionCalls(sessionId)
-    if (this.promptTokens.has(sessionId)) this.sendNotification("session/cancel", { sessionId })
-    this.rejectSessionRequests(sessionId, new KiroModeError("closed-session"))
-    try { if (this.running) await this.sendRequest("session/close", { sessionId }, 5000) }
-    catch {} finally { this.forgetSession(sessionId) }
+    await retireSession(this, sessionId)
   }
 
   private forgetSession(sessionId: string): void {
-    this.cancelSessionCalls(sessionId)
-    this.v3Sessions.forget(sessionId)
     this.instructionDelivery.forget(sessionId)
     this.promptCallbacks.delete(sessionId)
     this.promptTokens.delete(sessionId)
@@ -1157,8 +1158,7 @@ export class ACPClient {
     if (!entry || entry.status.kind === "closing") return
     this.v3Sessions.fail(sessionId, cause)
     this.invalidateInstructions(sessionId)
-    this.rejectSessionRequests(sessionId, this.v3Sessions.error(sessionId))
-    void this.closeSession(sessionId)
+    void retireSession(this, sessionId)
   }
 
   private publishSessionTools(sessionId: string): void {
