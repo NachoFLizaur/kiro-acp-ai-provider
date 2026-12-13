@@ -38,7 +38,7 @@ for (const source of [null, embeddedSource]) for (const location of ["cwd", "cac
       const [entry] = client.mcpEntriesForToolsFile("tools.json")
       expect(entry.command).toBe("node")
       expect(entryBridgePath(entry).startsWith(fs.realpathSync(data))).toBe(true)
-      expect(entry.args).toEqual(["--input-type=module", "-e", client.bridgeVerificationStub, "--", "-", client.resolveBridgePath(), "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
+      expect(entry.args).toEqual(["--input-type=module", "-e", client.bridgeVerificationStub, "--", "-", client.resolveBridgePath(), "--tools", "tools.json", "--cwd", client.getCwd(), "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
       expect(entry.args).not.toContain(path)
       expect(fs.readFileSync(entryBridgePath(entry), "utf8")).toBe(source)
     }
@@ -76,7 +76,7 @@ for (const format of ["esm", "cjs"] as const) {
     const stat = spyOn(format === "cjs" ? require("node:fs") : fs, "statSync")
     const lstat = spyOn(format === "cjs" ? require("node:fs") : fs, "lstatSync")
     restore.push(() => { stat.mockRestore(); lstat.mockRestore() })
-    const expected = [adjacent, "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)]
+    const expected = [adjacent, "--tools", "tools.json", "--cwd", client.getCwd(), "--timeout-ms", String(client.toolTimeLimits.bridgeMs)]
     expect(client.mcpEntriesForToolsFile("tools.json")[0].args).toEqual(expected)
     expect(client.mcpEntriesForToolsFile("tools.json")[0].args).toEqual(expected)
     expect(lstat.mock.calls.filter(([path]) => path === adjacent)).toHaveLength(1)
@@ -107,7 +107,7 @@ for (const kind of ["stricter-module", "shared-group", "different-group", "modul
     const entry = client.mcpEntriesForToolsFile("tools.json")[0]
     expect(entry.command).toBe("node")
     if (["shared-group", "module-owner", "current-owner", "root-owner"].includes(kind)) {
-      expect(entry.args).toEqual([adjacent, "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
+      expect(entry.args).toEqual([adjacent, "--tools", "tools.json", "--cwd", client.getCwd(), "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
     } else {
       const path = entry.args[entry.args.indexOf("--tools") - 1]
       expect(path).not.toBe(adjacent)

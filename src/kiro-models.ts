@@ -15,6 +15,7 @@ export interface ModelWithEfforts extends Model {
 export async function listModels(options?: ListModelsOptions): Promise<ModelWithEfforts[]> {
   const client = new ACPClient({
     cwd: options?.cwd ?? process.cwd(),
+    agent: "kiro-acp-model-catalog",
   })
   let sessionId: string | undefined
   let originalModelId: string | undefined

@@ -34,7 +34,7 @@ test("the verifier is a cached single-line template without double quotes", asyn
   expect(first.args[2]).not.toMatch(/["\r\n]/)
   expect(first.args[2]).toBe(next.args[2])
   expect(first.args[3]).toBe("--")
-  expect(first.args.slice(4)).toEqual(["-", entryBridgePath(first), "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
+  expect(first.args.slice(4)).toEqual(["-", entryBridgePath(first), "--tools", "tools.json", "--cwd", client.getCwd(), "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
   expect(first.args.filter((arg: string) => arg === "--tools")).toHaveLength(1)
   expect(parseBridgeOptions(first.args.slice(4), root)).toEqual({ toolsPath: "tools.json", cwd: root, timeoutMs: client.toolTimeLimits.bridgeMs })
 })

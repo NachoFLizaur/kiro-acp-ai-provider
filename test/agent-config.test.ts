@@ -1,7 +1,6 @@
 import { describe, test, expect, afterEach } from "bun:test"
 import {
   writeAgentConfig,
-  removeAgentConfig,
   agentConfigPath,
   generateAgentConfig,
   generateToollessAgentConfig,
@@ -225,8 +224,8 @@ describe("writeAgentConfig", () => {
     expect(stat.isDirectory()).toBe(true)
   })
 
-  describe("stale config sweep", () => {
-    test("removes only opencode-*.json files older than seven days", () => {
+  describe("compatibility writer preserves existing profiles", () => {
+    test("never removes other files based on name and age", () => {
       // Arrange
       const dir = makeTempDir()
       const agentsDir = join(dir, ".kiro", "agents")
@@ -253,8 +252,8 @@ describe("writeAgentConfig", () => {
       // Act
       const written = writeAgentConfig(dir, "opencode", { name: "opencode" }, "a1b2c3d4")
 
-      // Assert: the one stale match is gone; everything else survives
-      expect(existsSync(staleMatching)).toBe(false)
+      // Even an old matching filename is not proof of ownership.
+      expect(existsSync(staleMatching)).toBe(true)
       expect(existsSync(freshMatching)).toBe(true)
       expect(existsSync(justUnderCutoff)).toBe(true)
       expect(existsSync(staleCustomName)).toBe(true)
@@ -283,7 +282,7 @@ describe("writeAgentConfig", () => {
       expect(JSON.parse(readFileSync(c, "utf-8")).name).toBe("c")
     })
 
-    test("does not sweep under a custom agent name even when its own files are stale", () => {
+    test("preserves old custom agent files", () => {
       // Arrange
       const dir = makeTempDir()
       const agentsDir = join(dir, ".kiro", "agents")
@@ -320,10 +319,10 @@ describe("writeAgentConfig", () => {
 })
 
 // ---------------------------------------------------------------------------
-// removeAgentConfig / agentConfigPath
+// agentConfigPath
 // ---------------------------------------------------------------------------
 
-describe("removeAgentConfig", () => {
+describe("agentConfigPath", () => {
   const tempDirs: string[] = []
 
   function makeTempDir(): string {
@@ -335,29 +334,6 @@ describe("removeAgentConfig", () => {
   afterEach(() => {
     for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
     tempDirs.length = 0
-  })
-
-  test("deletes exactly the config written for the same name and instance id", () => {
-    // Arrange
-    const dir = makeTempDir()
-    const mine = writeAgentConfig(dir, "opencode", { name: "mine" }, "aaaaaaaa")
-    const other = writeAgentConfig(dir, "opencode", { name: "other" }, "bbbbbbbb")
-    const plain = writeAgentConfig(dir, "opencode", { name: "plain" })
-
-    // Act
-    removeAgentConfig(dir, "opencode", "aaaaaaaa")
-
-    // Assert
-    expect(existsSync(mine)).toBe(false)
-    expect(existsSync(other)).toBe(true)
-    expect(existsSync(plain)).toBe(true)
-  })
-
-  test("does not throw when the file is already gone", () => {
-    const dir = makeTempDir()
-
-    expect(() => removeAgentConfig(dir, "opencode", "deadbeef")).not.toThrow()
-    expect(() => removeAgentConfig(join(dir, "missing"), "opencode")).not.toThrow()
   })
 
   test("agentConfigPath matches the path writeAgentConfig returns, including name sanitizing", () => {

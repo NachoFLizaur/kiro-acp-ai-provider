@@ -1495,37 +1495,7 @@ describe("KiroACPLanguageModel", () => {
     })
   })
 
-  describe("mode switching — waitForToolsReady", () => {
-    test("calls waitForToolsReady after setMode when mode differs", async () => {
-      const client = createMockClient({
-        getAgentName: mock(() => "test-agent"),
-        createSession: mock(() =>
-          Promise.resolve({
-            sessionId: "sess-1",
-            modes: { currentModeId: "kiro_default", availableModes: [] },
-            models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
-          } satisfies ACPSession),
-        ),
-        prompt: mock(async (opts: PromptOptions) => {
-          opts.onUpdate({
-            sessionUpdate: "agent_message_chunk",
-            content: { text: "response" },
-          })
-          return { stopReason: "end_turn" }
-        }),
-      } as unknown as Partial<ACPClient>)
-
-      const model = new KiroACPLanguageModel("claude-sonnet-4.6", { client })
-
-      const result = await model.doStream(
-        makeCallOptions([{ role: "user", content: [{ type: "text", text: "hello" }] }]),
-      )
-      await collectStream(result.stream)
-
-      expect(client.setMode).toHaveBeenCalledWith("sess-1", "test-agent")
-      expect(client.waitForToolsReady).toHaveBeenCalledWith({ timeoutMs: 5000 })
-    })
-
+  describe("mode selection is verified by the client", () => {
     test("skips setMode when mode already matches", async () => {
       const client = createMockClient({
         getAgentName: mock(() => "test-agent"),
@@ -1552,7 +1522,7 @@ describe("KiroACPLanguageModel", () => {
       )
       await collectStream(result.stream)
 
-      // Mode already matches from session creation — ensureSessionMode skips
+      // Session creation has already verified the selected private agent.
       expect(client.setMode).not.toHaveBeenCalled()
       expect(client.waitForToolsReady).not.toHaveBeenCalled()
     })
@@ -5698,7 +5668,7 @@ describe("KiroACPLanguageModel", () => {
         )
         const affinityId = `affinity-${source}`
         options.headers = { "x-session-affinity": affinityId }
-        if (source === "persisted") persistSession(testDir, loadedSession.sessionId, affinityId)
+        persistSession(testDir, loadedSession.sessionId, affinityId, "agent")
 
         const parts = await collectStream((await model.doStream(options)).stream)
 
@@ -5715,12 +5685,12 @@ describe("KiroACPLanguageModel", () => {
       test(`waits on the fresh session after the ${source} load fails`, async () => {
         const oldSessionId = `missing-${source}`
         const { client, model, options, toolsFilePath } = fixture(
-          { loadSession: mock(async () => { throw new Error("Session not found") }) },
+          { loadSession: mock(async () => { throw source === "configured" ? new KiroACPConnectionError("Private agent not found", "agent-isolation") : new Error("Session not found") }) },
           source === "configured" ? { sessionId: oldSessionId } : {},
         )
         const affinityId = `affinity-failed-${source}`
         options.headers = { "x-session-affinity": affinityId }
-        if (source === "persisted") persistSession(testDir, oldSessionId, affinityId)
+        persistSession(testDir, oldSessionId, affinityId, "agent")
 
         const parts = await collectStream((await model.doStream(options)).stream)
 

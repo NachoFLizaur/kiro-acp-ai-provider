@@ -26,7 +26,7 @@ test("provider shutdown awaits isolated clients from every created model", async
         result: { agentInfo: { name: "kiro-cli", version: "3.5.0" }, agentCapabilities: {} },
       }) + "\n")
     })
-    proc.stdin.on("finish", () => queueMicrotask(() => proc.emit("exit", 0, null)))
+    proc.stdin.on("finish", () => queueMicrotask(() => { proc.emit("exit", 0, null); proc.emit("close", 0, null) }))
     return proc
   })
   cleanups.push(() => spawn.mockRestore())
@@ -38,7 +38,7 @@ test("provider shutdown awaits isolated clients from every created model", async
     const client = provider.getClient().clone()
     cleanups.push(() => client.stop())
     await client.start()
-    const path = join(cwd, ".kiro", "agents", `${client.getAgentName()}.json`)
+    const path = join(String(spawn.mock.calls.at(-1)?.[2]?.cwd), ".kiro", "agents", `${client.getAgentName()}.json`)
     expect(existsSync(path)).toBe(true)
     const child = new KiroACPLanguageModel(id, { client })
     ;(model as any).subClients.set("child", { client, model: child, timer: null, openStreams: 0 })

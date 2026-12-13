@@ -38,6 +38,7 @@ async function fakeClient(client: ACPClient, ids = ["kiro-main"]) {
   internal.process = { stdin }
   internal.ipcServer = ipc
   internal.ipcPort = port
+  internal.setupAgentConfig()
   lines.on("line", (line) => wire.push(JSON.parse(line)))
   let created = 0
   const session = (sessionId: string) => ({

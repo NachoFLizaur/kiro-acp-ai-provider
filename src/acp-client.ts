@@ -5,10 +5,14 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
-import { existsSync, mkdirSync, chmodSync, readFileSync, renameSync, statSync, lstatSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, chmodSync, readFileSync, statSync, lstatSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { extractBridge } from "./bridge-extraction"
-import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
+import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from "./agent-config"
+import { createPrivateAgent, type PrivateAgent } from "./private-agent"
+import { createSessionDirectory, type SessionDirectory } from "./session-directory"
+import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
+import { externalAgentNames } from "./agent-inventory"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
@@ -16,6 +20,7 @@ import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { embeddedBridge } from "./bridge-launch"
 import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
+import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./client-tools"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 
@@ -130,6 +135,7 @@ export interface SessionMetadata {
 export interface ACPClientOptions {
   cwd: string
   agent?: string
+  /** Adds blanket CLI trust only for agentless sessions; ignored with an agent. */
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
@@ -254,7 +260,7 @@ export class KiroACPError extends Error {
 
 export class KiroACPConnectionError extends Error {
   readonly name = "KiroACPConnectionError" as const
-  constructor(message: string) {
+  constructor(message: string, readonly reason?: "agent-isolation") {
     super(message)
   }
 }
@@ -334,6 +340,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 300_000 // 5 minutes (prompts can be long)
 const INITIALIZE_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 10_000
 const PROCESS_CLOSE_TIMEOUT_MS = 1_000
+const PRIVATE_AGENT_UPDATE_HINT = "Update kiro-cli or the SDK to a compatible build that honors KIRO_AGENT_CONFIG_DIR."
 
 /** One stdio MCP server entry in a `session/new` / `session/load` request. */
 export interface AcpStdioMcpServer {
@@ -348,6 +355,7 @@ export class ACPClient {
   private readonly limits: ToolTimeLimits
   private process: ChildProcess | null = null
   private processClosed: Promise<void> = Promise.resolve()
+  private readonly closedProcesses = new WeakSet<ChildProcess>()
   private readline: ReadlineInterface | null = null
   private readlineClosed = true
   private nextId = 0
@@ -373,14 +381,10 @@ export class ACPClient {
    */
   private readonly instanceId = randomBytes(4).toString("hex")
 
-  /**
-   * The unique agent name including the instanceId suffix. Used as the `name`
-   * field inside the agent config JSON so that kiro-cli doesn't confuse
-   * sessions from different instances sharing the same working directory.
-   */
-  private get uniqueAgentName(): string {
+  // A stable profile name allows safe resumption across client processes.
+  private get agentName(): string {
     const sanitizedAgent = this.options.agent!.replace(/[^a-zA-Z0-9_-]/g, "_")
-    return `${sanitizedAgent}-${this.instanceId}`
+    return sanitizedAgent
   }
 
   private resolvedBridgePath?: string
@@ -388,15 +392,15 @@ export class ACPClient {
   private temporaryBridgeDirectory?: string
   private temporaryBridgeCleanup?: () => void
   private bridgeVerificationStub?: string
+  private agentDescription?: string
 
-  private readonly sessionToolsFiles = new Set<string>()
+  private readonly sessionToolsFiles = toolsFilesFor(this)
 
-  /**
-   * Path of the agent config file this client last wrote, or null when none
-   * exists on disk. Set by every writeAgentConfig call and cleared by stop()
-   * after deletion, so a second stop() has nothing left to remove.
-   */
-  private agentConfigPath: string | null = null
+  private privateAgent?: PrivateAgent
+  private privateSessionDirectory?: SessionDirectory
+  private agentFailure?: KiroACPConnectionError
+  private agentTeardown: Promise<void> = Promise.resolve()
+  private kiroVersion = "unknown"
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
 
@@ -408,9 +412,10 @@ export class ACPClient {
       cwd: this.options.cwd,
       timeoutMs: this.limits.bridgeMs,
     })
+    entry.args.splice(3, 0, "--cwd", this.options.cwd)
     if (this.bridgeVerificationStub) entry.args.unshift("--input-type=module", "-e", this.bridgeVerificationStub, "--", "-")
     const env = ["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS"].map(name => ({ name, value: "" }))
-    return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env }]
+    return [{ name: getMcpServerName(this.agentName, toolsFilePath), command: entry.command, args: entry.args, env }]
   }
 
   private sessionCreationLock: Promise<void> = Promise.resolve()
@@ -440,6 +445,11 @@ export class ACPClient {
 
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
+    await this.agentTeardown
+    if (this.process && !await this.terminateProcess(this.process, false)) {
+      throw new KiroACPConnectionError("Previous kiro-cli did not close after SIGKILL; refusing to start another process")
+    }
+    this.agentFailure = undefined
     if (hasLostProcess(this)) await this.ipcServer?.stop()
     try {
       return await this.startProcess(toolsFilePath, true)
@@ -464,6 +474,7 @@ export class ACPClient {
 
   private async startProcess(toolsFilePath: string | undefined, pinEngine: boolean): Promise<InitializeResult> {
     this.stderrBuffer = ""
+    this.kiroVersion = "unknown"
 
     // Validate cwd is an absolute path to an existing directory
     const cwd = this.options.cwd
@@ -479,7 +490,11 @@ export class ACPClient {
     this.ipcPort = await this.ipcServer.start()
 
     if (this.options.agent) {
-      this.setupAgentConfig(toolsFilePath)
+      cleanupLegacyAgentConfigs(cwd)
+      try { this.setupAgentConfig(toolsFilePath) } catch (error) {
+        await this.stop()
+        throw new KiroACPConnectionError(`Private agent profile verification failed: ${(error as Error).message}`)
+      }
     }
 
     // On win32 a bare spawn of "kiro-cli" does not resolve kiro-cli.exe via
@@ -489,25 +504,37 @@ export class ACPClient {
 
     const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
     if (this.options.agent) {
-      args.push("--agent", this.uniqueAgentName)
+      args.push("--agent", this.agentName)
     }
     if (this.options.trustAllTools) args.push("--trust-all-tools")
 
     // A crash/error restart calls start() without releaseResources(). Proof
     // must therefore change generation on every spawn, not just on stop().
     this.instructionDelivery.advanceGeneration()
-    this.process = childProcess.spawn("kiro-cli", args, {
-      cwd: this.options.cwd,
+    const env = { ...process.env, ...this.options.env }
+    if (this.privateAgent) {
+      env.KIRO_AGENT_CONFIG_DIR = this.privateAgent.agentsDirectory
+      // These CLI test overrides bypass normal agent/settings discovery. Strip
+      // both inherited and option values before spawn; agentless use is unchanged.
+      delete env.KIRO_TEST_AGENTS_DIR
+      delete env.KIRO_TEST_SETTINGS_PATH
+    }
+    const proc = this.process = childProcess.spawn("kiro-cli", args, {
+      cwd: this.privateAgent?.directory ?? this.options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...this.options.env },
+      env,
       shell: isWin, // resolve kiro-cli.exe / PATHEXT on Windows
       windowsHide: true, // no empty console window when the host has none (OpenCode 2 service)
     })
-    this.processClosed = new Promise(resolve => { this.process!.once("close", () => resolve()) })
+    this.processClosed = new Promise(resolve => { proc.once("close", () => {
+      this.closedProcesses.add(proc)
+      resolve()
+    }) })
 
     this.running = true
 
-    this.process.stderr?.on("data", (chunk: Buffer) => {
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      if (this.process !== proc) return
       this.stderrBuffer += chunk.toString()
       if (this.stderrBuffer.length > 4096) {
         this.stderrBuffer = this.stderrBuffer.slice(-4096)
@@ -517,12 +544,14 @@ export class ACPClient {
     // Must wait for readline to finish processing buffered lines before
     // rejecting pending requests — the process can write a valid response
     // to stdout and then exit.
-    this.process.on("exit", (code, signal) => {
+    proc.on("exit", (code, signal) => {
+      if (this.process !== proc) return
       const unexpected = this.running
       if (unexpected) processFailed(this, true)
       this.running = false
 
       const rejectPending = () => {
+        if (this.process !== proc) return
         if (unexpected) processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
         for (const [id, pending] of this.pending) {
           const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
@@ -536,14 +565,15 @@ export class ACPClient {
         }
       }
 
-      if (this.readline && !this.readlineClosed) {
-        this.readline.once("close", rejectPending)
+      if (!readerClosed) {
+        reader.once("close", rejectPending)
       } else {
         rejectPending()
       }
     })
 
-    this.process.on("error", (err) => {
+    proc.on("error", (err) => {
+      if (this.process !== proc) return
       processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
       this.running = false
       for (const [id, pending] of this.pending) {
@@ -554,10 +584,11 @@ export class ACPClient {
       }
     })
 
-    this.readline = createInterface({ input: this.process.stdout! })
+    const reader = this.readline = createInterface({ input: proc.stdout! })
+    let readerClosed = false
     this.readlineClosed = false
-    this.readline.once("close", () => { this.readlineClosed = true })
-    this.readline.on("line", (line) => this.handleLine(line))
+    reader.once("close", () => { readerClosed = true; if (this.process === proc) this.readlineClosed = true })
+    reader.on("line", (line) => { if (this.process === proc) this.handleLine(line) })
 
     const clientInfo = this.options.clientInfo ?? {
       name: "kiro-acp-ai-provider",
@@ -579,6 +610,10 @@ export class ACPClient {
     if (!initResult || typeof initResult !== "object" || !("agentInfo" in initResult)) {
       throw new KiroACPError("Invalid response from initialize: missing agentInfo", -1)
     }
+    if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
+    try { this.privateAgent?.verify() } catch (error) {
+      throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
+    }
     processFailed(this, false)
     return initResult
   }
@@ -586,39 +621,50 @@ export class ACPClient {
   /**
    * Stop the client and release everything it owns.
    *
-   * Two independent phases:
-   * 1. Terminate the child process - only when one is still running. Waits for
-   *    a clean exit, falling back to SIGTERM after STOP_TIMEOUT_MS.
-   * 2. Release resources - ALWAYS runs, even when the client never started or
-   *    the child already crashed. Closes the IPC server, deletes the tools
-   *    files and this client's own agent config file, rejects pending requests,
-   *    and clears in-memory session state.
+   * Two ordered phases:
+   * 1. Serialize with pending teardown, end stdin for a running child, then
+   *    wait for close. After the grace period, TERM and KILL each get a bounded
+   *    wait. Missing close retains ownership/resources and refuses replacement.
+   * 2. Once closed (or when never started), release IPC, tools, private profile,
+   *    callbacks and pending requests. Retain the preferred session cwd; remove
+   *    only a verified-empty temporary session cwd and never shared parents.
    *
-   * Idempotent: a second call finds nothing left to release and resolves
-   * without side effects. Each release step is guarded on its own, so one
-   * failure cannot skip the rest. Never throws.
+   * Repeated calls serialize. After close, repeating release is harmless;
+   * without close, later calls retain ownership and may retry termination.
+   * Each release step is guarded independently.
    */
   async stop(): Promise<void> {
-    const proc = this.process
-    if (this.running && proc) {
-      this.running = false
-      proc.stdin?.end()
-
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          proc.kill("SIGTERM")
-          resolve()
-        }, STOP_TIMEOUT_MS)
-
-        proc.once("exit", () => {
-          clearTimeout(timer)
-          resolve()
-        })
-      })
-    }
+    const previous = this.agentTeardown
+    const graceful = this.running
     this.running = false
+    const teardown = this.agentTeardown = (async () => {
+      await previous
+      const proc = this.process
+      if (proc && !await this.terminateProcess(proc, graceful)) return
+      await this.releaseResources()
+    })()
+    await teardown
+  }
 
-    await this.releaseResources()
+  /** Observe this child's close, not exit, before releasing its resources. TERM/KILL waits are bounded; a missing close retains the child and refuses restart rather than losing ownership. */
+  private async terminateProcess(proc: ChildProcess, graceful: boolean): Promise<boolean> {
+    if (this.closedProcesses.has(proc)) return true
+    const wait = (ms: number) => new Promise<boolean>(resolve => {
+      const done = () => { clearTimeout(timer); resolve(true) }
+      const timer = setTimeout(() => { proc.removeListener("close", done); resolve(false) }, ms)
+      proc.once("close", done)
+    })
+    if (graceful) {
+      const closed = wait(STOP_TIMEOUT_MS)
+      proc.stdin?.end()
+      if (await closed) return true
+    }
+    for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+      const closed = wait(PROCESS_CLOSE_TIMEOUT_MS)
+      try { proc.kill(signal) } catch { /* still wait for close */ }
+      if (await closed) return true
+    }
+    return false
   }
 
   /**
@@ -628,6 +674,10 @@ export class ACPClient {
    * failure in one cannot prevent the others from running.
    */
   private async releaseResources(): Promise<void> {
+    const privateAgent = this.privateAgent
+    this.privateAgent = undefined
+    const sessionDirectory = this.privateSessionDirectory
+    this.privateSessionDirectory = undefined
     // Void proof and outstanding tokens before teardown can settle requests.
     this.instructionDelivery.advanceGeneration()
     try {
@@ -677,32 +727,12 @@ export class ACPClient {
       }
     }
 
-    const toolsFilePath = this.toolsFilePath
+    if (this.toolsFilePath) this.sessionToolsFiles.add(this.toolsFilePath)
     this.toolsFilePath = null
-    if (toolsFilePath) {
-      try {
-        unlinkSync(toolsFilePath)
-      } catch {
-        // Already gone
-      }
-    }
+    for (const filePath of [...this.sessionToolsFiles]) removeTrackedToolsFile(this, filePath)
 
-    const sessionToolsFiles = [...this.sessionToolsFiles]
-    this.sessionToolsFiles.clear()
-    for (const filePath of sessionToolsFiles) {
-      try {
-        unlinkSync(filePath)
-      } catch {
-        // Already gone
-      }
-    }
-
-    if (this.agentConfigPath && this.options.agent) {
-      this.agentConfigPath = null
-      // removeAgentConfig is best-effort and derives the same path that
-      // writeAgentConfig produced for this name and instance.
-      removeAgentConfig(this.options.cwd, this.options.agent, this.instanceId)
-    }
+    privateAgent?.cleanup()
+    sessionDirectory?.cleanup()
   }
 
   // -------------------------------------------------------------------------
@@ -715,13 +745,14 @@ export class ACPClient {
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
     const result = await this.sendRequest("session/new", {
-      cwd: this.options.cwd,
+      cwd: this.privateSessionDirectory?.directory ?? this.options.cwd,
       mcpServers,
     })
     const session = result as ACPSession
     if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
       throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
     }
+    this.verifySessionAgent(session)
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
     return session
   }
@@ -733,7 +764,7 @@ export class ACPClient {
       : (this.sessionMcpEntries.get(sessionId) ?? [])
     const result = await this.sendRequest("session/load", {
       sessionId,
-      cwd: this.options.cwd,
+      cwd: this.privateSessionDirectory?.directory ?? this.options.cwd,
       mcpServers,
     })
     const session = result as ACPSession
@@ -741,8 +772,53 @@ export class ACPClient {
       throw new KiroACPError("Invalid response from session/load: expected object", -1)
     }
     if (!session.sessionId) session.sessionId = sessionId
+    this.verifySessionAgent(session)
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
     return session
+  }
+
+  private failAgent(message: string): KiroACPConnectionError {
+    const error = this.agentFailure ??= new KiroACPConnectionError(message, "agent-isolation")
+    this.running = false
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer ?? undefined); pending.reject(error)
+    }
+    this.pending.clear()
+    const proc = this.process
+    const previous = this.agentTeardown
+    this.agentTeardown = (async () => {
+      await previous
+      if (!proc || await this.terminateProcess(proc, false)) await this.releaseResources()
+    })()
+    return error
+  }
+
+  // Verify the echoed per-launch profile nonce and external names after new/load.
+  // Unknown future built-ins are allowed; external collisions and missing proof
+  // fail closed before a prompt. Agentless clients do not use this guard.
+  private verifySessionAgent(session: ACPSession): void {
+    if (this.agentFailure) throw this.agentFailure
+    if (!this.options.agent) return
+    if (session.modes?.currentModeId !== this.agentName) {
+      throw this.failAgent(`kiro-cli ${this.kiroVersion} did not select the private agent "${this.agentName}" (got "${session.modes?.currentModeId ?? "missing"}"). ${PRIVATE_AGENT_UPDATE_HINT}`)
+    }
+    const modes = session.modes.availableModes
+    let unexpected: string[] = []
+    let invalid = !Array.isArray(modes)
+    if (!invalid) {
+      const own = modes.filter(mode => mode?.id === this.agentName)
+      invalid = !this.agentDescription || own.length !== 1 || own[0]?.description !== this.agentDescription ||
+        modes.some(mode => typeof mode?.id !== "string" || typeof mode.name !== "string") || new Set(modes.map(mode => mode?.id)).size !== modes.length
+      try {
+        const external = externalAgentNames(this.options.cwd)
+        unexpected = modes.filter(mode => mode?.id !== this.agentName && (external.has(mode?.id) || external.has(mode?.name))).map(mode => mode.id)
+      } catch (error) {
+        throw this.failAgent(`kiro-cli ${this.kiroVersion} could not verify external agent inventory: ${(error as Error).message}. ${PRIVATE_AGENT_UPDATE_HINT}`)
+      }
+    }
+    if (invalid || unexpected.length) {
+      throw this.failAgent(`kiro-cli ${this.kiroVersion} did not expose an isolated private agent directory: missing or invalid profile proof, or unexpected mode ids: ${unexpected.length ? unexpected.join(", ") : "none (invalid inventory or private profile nonce)"}. ${PRIVATE_AGENT_UPDATE_HINT}`)
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -868,6 +944,7 @@ export class ACPClient {
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
+    if (this.options.agent && modeId !== this.agentName) throw this.failAgent("Refusing to switch away from the private agent")
     await this.sendRequest("session/set_mode", { sessionId, modeId })
   }
 
@@ -951,7 +1028,7 @@ export class ACPClient {
 
   getAgentName(): string | undefined {
     if (!this.options.agent) return undefined
-    return this.uniqueAgentName
+    return this.agentName
   }
 
   /** Return a copy of the construction options (for cloning). */
@@ -981,13 +1058,14 @@ export class ACPClient {
    * Path: `{tmpdir}/kiro-acp/tools-{cwdHash}-{instanceId}.json`
    */
   getOrCreateToolsFilePath(): string {
-    if (this.toolsFilePath) return this.toolsFilePath
+    if (this.toolsFilePath) { this.sessionToolsFiles.add(this.toolsFilePath); return this.toolsFilePath }
 
     const toolsDir = join(tmpdir(), "kiro-acp")
     mkdirSync(toolsDir, { recursive: true, mode: 0o700 })
     chmodSync(toolsDir, 0o700) // Ensure correct perms even if dir pre-existed
     const cwdHash = createHash("md5").update(this.options.cwd).digest("hex").slice(0, 8)
     this.toolsFilePath = join(toolsDir, `tools-${cwdHash}-${this.instanceId}.json`)
+    this.sessionToolsFiles.add(this.toolsFilePath)
     return this.toolsFilePath
   }
 
@@ -1006,12 +1084,7 @@ export class ACPClient {
   }
 
   removeSessionToolsFile(filePath: string): void {
-    this.sessionToolsFiles.delete(filePath)
-    try {
-      unlinkSync(filePath)
-    } catch {
-      // Already gone
-    }
+    removeTrackedToolsFile(this, filePath)
   }
 
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
@@ -1185,9 +1258,8 @@ export class ACPClient {
           if (parsed.ipcPort !== this.ipcPort || (secret && parsed.ipcSecret !== secret)) {
             ;(parsed as Record<string, unknown>).ipcPort = this.ipcPort
             if (secret) (parsed as Record<string, unknown>).ipcSecret = secret
-            const tmpPath = `${toolsFile}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-            writeFileSync(tmpPath, JSON.stringify(parsed, null, 2), { mode: 0o600 })
-            renameSync(tmpPath, toolsFile)
+            const owned = this.sessionToolsFiles.has(toolsFile) || this.toolsFilePath === toolsFile
+            writeTrackedToolsFile(this, toolsFile, JSON.stringify(parsed, null, 2), owned)
           }
         } catch {
           // Will be handled by writeToolsFile later
@@ -1196,10 +1268,17 @@ export class ACPClient {
     }
 
     const config = generateToollessAgentConfig({
-      name: this.uniqueAgentName,
+      name: this.agentName,
       prompt: this.options.agentPrompt,
     })
-    this.agentConfigPath = writeAgentConfig(this.options.cwd, this.options.agent!, config, this.instanceId)
+    config.description = this.agentDescription = `SDK private agent ${randomBytes(24).toString("hex")}`
+    this.privateAgent?.cleanup()
+    this.privateAgent = undefined
+    this.privateAgent = createPrivateAgent(config, this.options.cwd)
+    this.privateAgent.verify()
+    this.privateSessionDirectory?.cleanup()
+    this.privateSessionDirectory = undefined
+    this.privateSessionDirectory = createSessionDirectory(this.options.cwd)
   }
 
   private resolveBridgePath(): string {
@@ -1267,9 +1346,27 @@ export class ACPClient {
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      if (!this.running || !this.process?.stdin?.writable) {
-        reject(new KiroACPConnectionError("Client is not running"))
+      if (this.agentFailure || !this.running || !this.process?.stdin?.writable) {
+        reject(this.agentFailure ?? new KiroACPConnectionError("Client is not running"))
         return
+      }
+
+      // Check immediately before each session request; this cannot preempt Kiro's own file watcher between checks.
+      if (this.options.agent && ["session/new", "session/load", "session/prompt"].includes(method)) {
+        try {
+          if (!this.privateAgent) throw new Error("Private agent directory is missing")
+          this.privateAgent.verify()
+        } catch (error) {
+          reject(this.failAgent(`Private agent profile verification failed before ${method}: ${(error as Error).message}`))
+          return
+        }
+        try {
+          if (!this.privateSessionDirectory) throw new Error("Private session cwd is missing")
+          this.privateSessionDirectory.verify()
+        } catch (error) {
+          reject(this.failAgent(`Private session cwd verification failed before ${method}: ${(error as Error).message}`))
+          return
+        }
       }
 
       const id = this.nextId++
@@ -1436,6 +1533,9 @@ export class ACPClient {
     const params = (msg.params ?? {}) as Record<string, unknown>
 
     switch (msg.method) {
+      case "_kiro.dev/agent/not_found":
+        if (this.options.agent) this.failAgent(`kiro-cli ${this.kiroVersion} could not find the private agent "${this.agentName}". Refusing to use a fallback agent. ${PRIVATE_AGENT_UPDATE_HINT}`)
+        break
       case "session/update":
         this.handleSessionUpdate(params)
         break

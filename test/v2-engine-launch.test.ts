@@ -22,7 +22,7 @@ function launch(rejection?: string, rpcError = false, exitCode = 2, options: { a
     proc.stdin = new PassThrough()
     proc.stdout = new PassThrough()
     proc.stderr = new PassThrough()
-    proc.stdin.on("finish", () => queueMicrotask(() => proc.emit("exit", 0, null)))
+    proc.stdin.on("finish", () => queueMicrotask(() => { proc.emit("exit", 0, null); proc.emit("close", 0, null) }))
     proc.stdin.on("data", (chunk: Buffer) => {
       const message = JSON.parse(chunk.toString())
       requests.push(message)

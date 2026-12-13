@@ -60,7 +60,7 @@ test("child continuation uses its host identity when affinity names the parent",
       const pending = spyOn(client.getIPCServer()!, "hasPendingCall").mockReturnValue(true)
       const resolve = spyOn(client.getIPCServer()!, "resolveToolResult").mockImplementation(() => p.reply(id, { stopReason: "end_turn" }))
       cleanups.push(() => { pending.mockRestore(); resolve.mockRestore() })
-      p.reply(m.id, { sessionId: "child-session", modes: { currentModeId: client.getAgentName() }, models: { currentModelId: "model", availableModels: [] } })
+      p.reply(m.id, { sessionId: "child-session", modes: { currentModeId: client.getAgentName(), availableModes: [p.mode] }, models: { currentModelId: "model", availableModels: [] } })
       return true
     }
     if (m.method === "session/prompt") {
