@@ -60,7 +60,16 @@ export interface ACPSession {
   sessionId: string
   modes: { currentModeId: string; availableModes: Mode[] }
   models: { currentModelId: string; availableModels: Model[] }
-  configOptions?: Array<{ id: string; currentValue: string; options?: unknown[] }>
+  configOptions?: SessionConfigOption[]
+}
+
+export interface SessionConfigOption {
+  id: string
+  currentValue: string
+  options?: Array<{ value: string; name?: string; description?: string; _meta?: { kiro?: {
+    hasEffort?: boolean; effortLevels?: string[]; defaultEffortLevel?: string; [key: string]: unknown
+  }; [key: string]: unknown } }>
+  [key: string]: unknown
 }
 
 export interface SessionUpdate {
@@ -1191,22 +1200,105 @@ export class ACPClient {
   // -------------------------------------------------------------------------
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
+    if (engineFor(this).config) {
+      const generation = this.getSessionGeneration(sessionId)
+      this.assertSessionAction(sessionId, generation)
+      await this.waitForModelOption(sessionId, modelId)
+      this.assertSessionAction(sessionId, generation)
+      await this.setConfigOption(sessionId, "model", modelId)
+      if (this.v3Sessions.get(sessionId)?.session?.models.currentModelId !== modelId) {
+        throw new KiroACPError("Model selection was not confirmed", -1, { reason: "model-not-confirmed" })
+      }
+      return
+    }
     await this.executeCommand(sessionId, "model", { value: modelId })
   }
 
+  /** Wait for a settled catalogue before validating an exact opaque model id; an unresolved catalogue never permits a send. */
+  async waitForModelOption(sessionId: string, requestedModel?: string): Promise<void> {
+    const config = engineFor(this).config
+    if (!config) return
+    const ready = await this.waitForConfig(sessionId, session => config.catalogReady(session))
+    const session = this.v3Sessions.get(sessionId)?.session
+    this.assertSessionMode(sessionId)
+    const models = session?.models.availableModels ?? []
+    if (!ready && !(requestedModel !== undefined && models.length === 1 && models[0]?.modelId === requestedModel)) {
+      throw new KiroACPError("Model options did not become available within 2000ms", -1, { reason: "model-options-unavailable" })
+    }
+    if (requestedModel !== undefined && !models.some(model => model.modelId === requestedModel)) {
+      throw new KiroACPError(`Unknown model id: ${JSON.stringify(requestedModel)}`, -1, { reason: "unknown-model" })
+    }
+  }
+
+  private waitForConfig(sessionId: string, ready: (session: ACPSession) => boolean, timeoutMs = 2000): Promise<boolean> {
+    this.assertSessionMode(sessionId)
+    const entry = this.v3Sessions.get(sessionId)!
+    if (entry.session && ready(entry.session)) return Promise.resolve(true)
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout>
+      let unsubscribe = () => {}
+      const check = (expired = false) => {
+        try {
+          this.assertSessionAction(sessionId, entry)
+          if (!expired && (!entry.session || !ready(entry.session))) return
+          clearTimeout(timer)
+          unsubscribe()
+          resolve(!expired)
+        } catch (error) { clearTimeout(timer); unsubscribe(); reject(error) }
+      }
+      unsubscribe = this.v3Sessions.watch(entry, () => check())
+      timer = setTimeout(() => check(true), timeoutMs)
+      check()
+    })
+  }
+
   async setEffort(sessionId: string, level: KiroEffort): Promise<CommandResult> {
+    const config = engineFor(this).config
+    if (config) {
+      const generation = this.getSessionGeneration(sessionId)
+      await this.waitForConfig(sessionId, session => session.configOptions?.some(option => option.id === "effortLevel") === true || config.supportsEffort(session) === false)
+      this.assertSessionAction(sessionId, generation)
+      const session = this.v3Sessions.get(sessionId)!.session!
+      const effort = session.configOptions?.find(option => option.id === "effortLevel")
+      if (!effort) return config.supportsEffort(session) === false ? { success: true, message: "" }
+        : { success: false, message: "Effort options did not become available within 2000ms" }
+      if (!effort.options?.some(option => option.value === level)) return { success: false, message: `Unknown effort level: ${JSON.stringify(level)}` }
+      if (effort.currentValue !== level) await this.setConfigOption(sessionId, "effortLevel", level)
+      return { success: true, message: "" }
+    }
     return this.executeCommand(sessionId, "effort", { value: level })
   }
 
   async requestEffortOptions(
     sessionId: string,
   ): Promise<EffortOptionsResult | undefined> {
+    const config = engineFor(this).config
+    if (config) {
+      this.assertSessionMode(sessionId)
+      const session = this.v3Sessions.get(sessionId)?.session
+      return session ? config.effortOptions(session) : undefined
+    }
     const result = await this.sendSessionRequest("_kiro.dev/commands/options", {
       sessionId,
       command: "effort",
       partial: "",
     })
     return parseEffortOptions(result)
+  }
+
+  private async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
+    this.assertSessionMode(sessionId)
+    const entry = this.v3Sessions.get(sessionId)!
+    const previous = entry.configOptions
+    const result = await this.sendSessionRequest("session/set_config_option", { sessionId, configId, value })
+    if (!isRecord(result) || !Array.isArray(result.configOptions)) throw new KiroACPError("Invalid response from session/set_config_option: missing configOptions", -1)
+    const event = engineFor(this).sessionEvent?.("session/update", { update: { sessionUpdate: "config_option_update", configOptions: result.configOptions } })
+    if (!event) throw new KiroACPError("Invalid response from session/set_config_option: invalid configOptions", -1)
+    const mode = event.kind === "config" ? event.configOptions.find(option => option.id === "mode") : undefined
+    const cause = event.kind === "failure" ? event.cause : mode ? this.v3Sessions.observe(sessionId, { kind: "mode", modeId: mode.currentValue }) : undefined
+    if (cause) { this.invalidateSession(sessionId, cause); throw new KiroModeError(cause) }
+    if (entry.configOptions === previous) this.v3Sessions.observe(sessionId, event)
+    this.assertSessionAction(sessionId, entry)
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {

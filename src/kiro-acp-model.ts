@@ -32,7 +32,7 @@ import { writeTrackedToolsFile } from "./client-tools"
 import { consumeLostPrompt, hasLostProcess } from "./client-failure"
 import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
-import { engineFor, inlineAgentId } from "./kiro-engine"
+import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -1096,9 +1096,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Rejections propagate and prevent the prompt; no instance cache bypasses this.
    */
   private async ensureModel(session: ACPSession): Promise<void> {
+    if (engineFor(this.client).config) await this.client.waitForModelOption(session.sessionId, this.modelId)
     if (session.models?.currentModelId === this.modelId) return
 
     await this.client.setModel(session.sessionId, this.modelId)
+    if (engineFor(this.client).config) return
     if (session.models) {
       session.models.currentModelId = this.modelId
     } else {
@@ -1117,19 +1119,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       : undefined
   }
 
-  /**
-   * Apply the resolved effort to the acquired session before every fresh prompt.
-   * Without an explicit effort, leave the session unchanged. Never memoize:
-   * sessions and processes can change, and another model can alter the same session.
-   * Never throws or changes the stop reason: rejected values and setEffort failures
-   * are silent no-ops, with thrown failures logged only when debug logging is enabled.
-   */
+  // Legacy effort failures remain optional; v3 safety failures propagate instead of prompting an invalidated session.
   private async ensureEffort(session: ACPSession, requested: KiroEffort | undefined): Promise<void> {
     if (!requested) return
 
     try {
-      await this.client.setEffort(session.sessionId, requested)
+      const result = await this.client.setEffort(session.sessionId, requested)
+      if (engineFor(this.client).config && !result.success) debugLogEffortFailure(this.modelId, session.sessionId, requested, new Error(result.message))
     } catch (err) {
+      if (engineFor(this.client).scopedTools && err instanceof KiroModeError) throw err
       // Swallow any setEffort error; log it env-gated for diagnosis.
       debugLogEffortFailure(this.modelId, session.sessionId, requested, err)
     }

@@ -1,6 +1,6 @@
-import type { ACPSession, AvailableTool } from "./acp-client"
+import type { ACPSession, AvailableTool, SessionConfigOption } from "./acp-client"
 import { KiroModeError, type V3SessionCause } from "./acp-errors"
-import { checkInlineSessionMode } from "./kiro-engine"
+import { checkInlineSessionMode, mergeSessionConfig, v3Engine } from "./kiro-engine"
 
 export type V3SessionStatus =
   | { kind: "registering" }
@@ -11,6 +11,7 @@ export type V3SessionStatus =
 
 export type V3SessionEvent = { kind: "mode"; modeId: string } | { kind: "failure"; cause: V3SessionCause }
   | { kind: "tools"; tags: Array<{ tag: string; source?: string }> }
+  | { kind: "config"; configOptions: SessionConfigOption[] }
 
 export interface V3SessionEntry {
   readonly sessionId: string
@@ -19,6 +20,7 @@ export interface V3SessionEntry {
   status: V3SessionStatus
   session?: ACPSession
   tools?: AvailableTool[]
+  configOptions?: SessionConfigOption[]
 }
 
 export interface V3RegistrationTicket { overflow: boolean }
@@ -72,6 +74,9 @@ export class V3SessionRegistry {
     if (this.sessions.get(entry.sessionId) !== entry) throw new KiroModeError("registration-conflict")
     if (entry.status.kind === "failed" || entry.status.kind === "closing") throw this.error(entry.sessionId)
     checkInlineSessionMode(session, entry.modeId)
+    session.configOptions = mergeSessionConfig(session.configOptions ?? [], entry.configOptions ?? [])
+    entry.configOptions = session.configOptions
+    v3Engine.config!.updateSession(session)
     entry.session = session
     this.promote(entry)
   }
@@ -106,6 +111,15 @@ export class V3SessionRegistry {
     if (event.kind === "failure") this.fail(entry.sessionId, event.cause)
     else if (event.kind === "mode") {
       if (event.modeId !== entry.modeId) this.fail(entry.sessionId, "foreign-mode")
+    } else if (event.kind === "config") {
+      const mode = event.configOptions.find(option => option.id === "mode")
+      if (mode && mode.currentValue !== entry.modeId) { this.fail(entry.sessionId, "foreign-mode"); return }
+      entry.configOptions = mergeSessionConfig(entry.configOptions ?? [], event.configOptions)
+      if (entry.session) {
+        entry.session.configOptions = entry.configOptions
+        v3Engine.config!.updateSession(entry.session)
+      }
+      this.changed(entry)
     } else {
       const tools: AvailableTool[] = []
       // Validate every scoped tag before replacing cached evidence; only exact own MCP tags and builtin loaders can admit.
@@ -170,6 +184,13 @@ export class V3SessionRegistry {
 
   private changed(entry: V3SessionEntry): void {
     for (const listener of this.listeners.get(entry) ?? []) listener()
+  }
+
+  watch(entry: V3SessionEntry, listener: () => void): () => void {
+    const listeners = this.listeners.get(entry) ?? new Set<() => void>()
+    this.listeners.set(entry, listeners)
+    listeners.add(listener)
+    return () => { listeners.delete(listener); if (!listeners.size) this.listeners.delete(entry) }
   }
 
   fail(sessionId: string, cause: V3SessionCause): void {

@@ -1,4 +1,4 @@
-import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionOption, PermissionRequest, SessionUpdate } from "./acp-client"
+import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionOption, PermissionRequest, SessionUpdate, SessionConfigOption, EffortOptionsResult, Model } from "./acp-client"
 import { createHash } from "node:crypto"
 import { KiroACPError, KiroModeError } from "./acp-errors"
 import type { V3SessionEvent } from "./v3-session-registry"
@@ -15,6 +15,13 @@ export interface KiroEngine {
   permissionOptionAllowed?(option: PermissionOption): boolean
   sessionEvent?(method: string, params: Record<string, unknown>): V3SessionEvent | undefined
   isInternalToolCall?(update: SessionUpdate): boolean
+  config?: {
+    updateSession(session: ACPSession): void
+    catalogReady(session: ACPSession): boolean
+    effortOptions(session: ACPSession): EffortOptionsResult | undefined
+    supportsEffort(session: ACPSession): boolean | undefined
+    listModels(session: ACPSession): Array<Model & EffortOptionsResult>
+  }
 }
 
 export const v2Engine: KiroEngine = {
@@ -60,6 +67,19 @@ export function inlineAgent(options: ACPClientOptions, mcpServers: AcpStdioMcpSe
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function configValues(session: ACPSession, id: string): NonNullable<SessionConfigOption["options"]> {
+  const values = session.configOptions?.find(option => option.id === id)?.options
+  return Array.isArray(values) ? values.filter(value => record(value) && typeof value.value === "string" && !!value.value) : []
+}
+
+/** Merge partial configuration updates without retaining an old model's effort choices. */
+export function mergeSessionConfig(previous: SessionConfigOption[], incoming: SessionConfigOption[]): SessionConfigOption[] {
+  const options = new Map(previous.map(option => [option.id, option]))
+  if (incoming.some(option => option.id === "model")) options.delete("effortLevel")
+  for (const option of incoming) options.set(option.id, { ...options.get(option.id), ...option })
+  return [...options.values()]
 }
 
 /** Check both reply mode fields before storing session evidence; mismatch always refuses without repair. */
@@ -108,6 +128,46 @@ export const v3Engine: KiroEngine = {
     return (kind === "allow_once" && (id === "accept" || id === "allow_once")) ||
       (kind === "reject_once" && (id === "reject" || id === "reject_once"))
   },
+  config: {
+    updateSession(session) {
+      const model = session.configOptions?.find(option => option.id === "model")
+      session.models = { currentModelId: typeof model?.currentValue === "string" ? model.currentValue : "",
+        availableModels: configValues(session, "model").map(option => ({ modelId: option.value, name: option.name ?? option.value,
+          ...(typeof option.description === "string" ? { description: option.description } : {}),
+        })),
+      }
+    },
+    catalogReady(session) {
+      const values = configValues(session, "model")
+      if (!values.length) return false
+      if (values.length > 1) return true
+      const sole = values[0]!
+      return (typeof sole.description === "string" && !!sole.description.trim()) || record(sole._meta?.kiro) ||
+        session.configOptions?.some(option => option.id === "effortLevel") === true
+    },
+    effortOptions(session) {
+      const effort = session.configOptions?.find(option => option.id === "effortLevel")
+      if (!effort) return
+      const runtimeEfforts = [...new Set(configValues(session, "effortLevel").map(option => option.value))]
+      return { runtimeEfforts, ...(runtimeEfforts.includes(effort.currentValue) ? { baselineEffort: effort.currentValue } : {}) }
+    },
+    supportsEffort(session) {
+      const current = session.configOptions?.find(option => option.id === "model")?.currentValue
+      const supports = configValues(session, "model").find(option => option.value === current)?._meta?.kiro?.hasEffort
+      return typeof supports === "boolean" ? supports : undefined
+    },
+    listModels(session) {
+      return configValues(session, "model").map(option => {
+        const meta = option._meta?.kiro
+        const runtimeEfforts = meta?.hasEffort === true && Array.isArray(meta.effortLevels)
+          ? [...new Set(meta.effortLevels.filter(value => typeof value === "string" && !!value))] : []
+        return { modelId: option.value, name: option.name ?? option.value,
+          ...(typeof option.description === "string" ? { description: option.description } : {}), runtimeEfforts,
+          ...(typeof meta?.defaultEffortLevel === "string" && runtimeEfforts.includes(meta.defaultEffortLevel) ? { baselineEffort: meta.defaultEffortLevel } : {}),
+        }
+      })
+    },
+  },
   sessionEvent(method, params) {
     if (method === "_kiro/customAgent/not_found") return { kind: "failure", cause: "agent-not-found" }
     if (method === "_kiro/tools/didChange") {
@@ -133,12 +193,12 @@ export const v3Engine: KiroEngine = {
       if (!Array.isArray(options) || options.some(option => !record(option) || typeof option.id !== "string")) {
         return { kind: "failure", cause: "malformed-config" }
       }
+      if (options.some(option => ["mode", "model", "effortLevel"].includes(option.id) && typeof option.currentValue !== "string")) return { kind: "failure", cause: "malformed-config" }
       const modes = options.filter(option => option.id === "mode")
-      if (!modes.length) return
-      if (modes.length !== 1 || typeof modes[0].currentValue !== "string" || !modes[0].currentValue) {
+      if (modes.length > 1 || (modes.length && !modes[0].currentValue)) {
         return { kind: "failure", cause: "malformed-config" }
       }
-      return { kind: "mode", modeId: modes[0].currentValue }
+      return { kind: "config", configOptions: options as SessionConfigOption[] }
     }
   },
   isInternalToolCall(update) {

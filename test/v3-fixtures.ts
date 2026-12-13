@@ -18,6 +18,13 @@ export const v3Initialize = {
   },
 }
 
+export function v3ConfigOptions(model = "model", effort = "medium") {
+  return [{ id: "model", currentValue: model, options: [
+    { value: "model", name: "Model", description: "A tool-capable model", _meta: { kiro: { hasEffort: true, effortLevels: ["low", "medium", "high"], defaultEffortLevel: "medium" } } },
+    { value: "other", name: "Other", _meta: { kiro: { hasEffort: false } } },
+  ] }, ...(model === "other" ? [] : [{ id: "effortLevel", currentValue: effort, options: ["low", "medium", "high"].map(value => ({ value })) }])]
+}
+
 export class FakeACPProcess extends EventEmitter {
   stdin = new PassThrough()
   stdout = new PassThrough()
@@ -71,7 +78,7 @@ export function v3Harness(options: Partial<ACPClientOptions> = {}, resetCompatib
           proc.reply(message.id, { sessionId,
             modes: { currentModeId: mode, availableModes: legacy ? [{ id: mode, name: "Agent" }] : [] },
             models: { currentModelId: "model", availableModels: [] },
-            configOptions: [{ id: "mode", currentValue: mode, options: [] }],
+            configOptions: [{ id: "mode", currentValue: mode, options: [] }, ...v3ConfigOptions()],
           }); break
         }
         case "session/close": proc.reply(message.id, {}); break
