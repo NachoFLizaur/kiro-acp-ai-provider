@@ -175,7 +175,7 @@ export interface KiroACPStallSettings {
 export interface KiroACPModelConfig {
   client: ACPClient
   sessionId?: string
-  /** Known window in tokens; unknown windows use a fixed replay cap and a 1M usage estimate. */
+  /** Known window in tokens; v2 estimates with 1M by default, while v3 leaves input unknown without a known window. */
   contextWindow?: number
   /** Explicit configured effort. Per-call `providerOptions.kiro.reasoningEffort` overrides it. */
   effort?: KiroEffort
@@ -287,11 +287,11 @@ function emptyUsage(): LanguageModelV3Usage {
 function estimateUsage(
   outputCharCount: number,
   contextPercentage: number | undefined,
-  contextWindow: number,
+  contextWindow: number | undefined,
 ): LanguageModelV3Usage {
   const output = Math.round(outputCharCount / 4)
 
-  const total = contextPercentage != null
+  const total = contextPercentage != null && contextWindow !== undefined
     ? Math.round((contextPercentage / 100) * contextWindow)
     : undefined
 
@@ -904,6 +904,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   getTotalCredits(): number {
     return this.totalCredits
+  }
+
+  /* Read configured or cached capacity before estimating input; unknown v3 windows disable input estimates, while v2 retains its default. */
+  private turnUsage(chars: number, metadata: SessionMetadata | undefined): LanguageModelV3Usage {
+    if (!engineFor(this.client).scopedTools) return estimateUsage(chars, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000)
+    const configured = this.config.contextWindow !== undefined
+    const window = configured ? this.config.contextWindow : metadata?.contextWindow
+    const usage = estimateUsage(chars, metadata?.contextUsagePercentage, window)
+    usage.raw = { outputEstimated: true, contextWindow: window, contextWindowEstimated: !configured && window !== undefined }
+    return usage
   }
 
   private rememberReplayWindow(metadata: SessionMetadata | undefined): void {
@@ -2009,7 +2019,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
      */
     const captureStallHint = (): void => {
       const readWindowStart = stallWindowStart
-      readStallHintDetail(readWindowStart ?? promptStartedAt)
+      const engine = engineFor(this.client)
+      const log = engine.scopedTools ? this.client.getStallLog() : engine.stallLog()
+      if (engine.scopedTools && !log) return
+      readStallHintDetail(readWindowStart ?? promptStartedAt, log?.path, log?.format)
         .then((detail) => {
           if (streamClosed || detail === undefined) return
           stallHint = detail.hint
@@ -2095,11 +2108,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     /** Record activity from kiro-cli: settle any stall window and re-arm. */
     const noteActivity = (): void => {
+      const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       const now = Date.now()
       lastActivityAt = now
       const windowMs = endStallWindow(now)
       if (windowMs > 0) {
-        closeStallFragment(`output resumed after ${formatSeconds(windowMs)}${formatReasonSuffix(stallReason)}`)
+        closeStallFragment(`output resumed after ${formatSeconds(windowMs)}${formatReasonSuffix(reason)}`)
       }
       armStallTimer()
     }
@@ -2113,6 +2127,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const finishStallTracking = (
       buildMetadata: (status: StallStatus | undefined) => SharedV3ProviderMetadata | undefined,
     ): SharedV3ProviderMetadata | undefined => {
+      const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       clearStallTimer()
       const windowMs = endStallWindow(Date.now())
       const status: StallStatus | undefined = stalledMs > 0
@@ -2125,7 +2140,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const metadata = buildMetadata(status)
       const realBlockOpen = reasoningStarted || textStarted
       closeStallFragment(
-        `turn ended after ${formatSeconds(windowMs)} without further output${formatReasonSuffix(stallReason)}`,
+        `turn ended after ${formatSeconds(windowMs)} without further output${formatReasonSuffix(reason)}`,
         realBlockOpen ? undefined : metadata,
       )
       return metadata
@@ -2179,6 +2194,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       : undefined
 
     const flushToolCalls = async (): Promise<void> => {
+      const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       if (streamClosed || bufferedToolCalls.length === 0) return
       bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
       if (bufferedToolCalls.length === 0) return
@@ -2189,7 +2205,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       clearStallTimer()
       const windowMs = endStallWindow(Date.now())
       if (windowMs > 0) {
-        closeStallFragment(`output resumed after ${formatSeconds(windowMs)}${formatReasonSuffix(stallReason)}`)
+        closeStallFragment(`output resumed after ${formatSeconds(windowMs)}${formatReasonSuffix(reason)}`)
       }
 
       if (reasoningStarted) {
@@ -2230,7 +2246,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       writePart({
         type: "finish",
         finishReason: { unified: "tool-calls", raw: "tool_use" },
-        usage: estimateUsage(outputCharCount, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000),
+        usage: this.turnUsage(outputCharCount, metadata),
       })
 
       removeAbortListener()
@@ -2480,7 +2496,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           writePart({
             type: "finish",
             finishReason: mapStopReason(result.stopReason),
-            usage: estimateUsage(outputCharCount, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000),
+            usage: this.turnUsage(outputCharCount, metadata),
             providerMetadata: {
               kiro: metadata
                 ? {

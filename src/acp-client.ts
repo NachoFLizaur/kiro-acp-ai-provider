@@ -372,6 +372,8 @@ export class ACPClient {
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
   private readonly metadata = new Map<string, SessionMetadata>()
+  private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
+  private logDirectory?: string
   private readonly instructionDelivery = new InstructionDeliveryLedger()
   private readonly promptCallbacks = new Map<string, (update: SessionUpdate) => void>()
   private readonly promptTokens = new Map<string, symbol>()
@@ -716,6 +718,7 @@ export class ACPClient {
       if (engineFor(this).scopedTools) throw new KiroV3CompatibilityError(initializeError)
       throw new KiroACPError(initializeError, -1)
     }
+    this.logDirectory = engineFor(this).logDir(result)
     if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
     try { this.privateAgent?.verify() } catch (error) {
       throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
@@ -868,6 +871,8 @@ export class ACPClient {
     this.pending.clear()
     forgetLostPrompts(this)
     this.metadata.clear()
+    this.sessionUsage.clear()
+    this.logDirectory = undefined
     this.promptCallbacks.clear()
     this.promptTokens.clear()
     this.toolsReadyListeners.clear()
@@ -1131,6 +1136,7 @@ export class ACPClient {
     this.promptCallbacks.delete(sessionId)
     this.promptTokens.delete(sessionId)
     this.metadata.delete(sessionId)
+    this.sessionUsage.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
     this.sessionBridgePaths.delete(sessionId)
     this.sessionTools.delete(sessionId)
@@ -1229,6 +1235,10 @@ export class ACPClient {
     this.assertV3Started()
     this.assertSessionMode(sessionId)
     if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
+    if (engineFor(this).scopedTools) {
+      const previous = this.metadata.get(sessionId)
+      this.metadata.set(sessionId, { sessionId, contextUsagePercentage: previous?.contextUsagePercentage, contextWindow: previous?.contextWindow })
+    }
 
     const token = Symbol()
     this.promptTokens.set(sessionId, token)
@@ -1447,7 +1457,16 @@ export class ACPClient {
   }
 
   getAllMetadata(): SessionMetadata[] {
+    if (engineFor(this).scopedTools) return [...new Set([...this.metadata.keys(), ...this.sessionUsage.keys()])].map(sessionId => ({
+      ...this.metadata.get(sessionId), sessionId,
+      ...(this.sessionUsage.has(sessionId) ? { meteringUsage: this.sessionUsage.get(sessionId) } : {}),
+    }))
     return [...this.metadata.values()]
+  }
+
+  /** Read the initialized process's advertised log; missing v3 paths disable stall hints. */
+  getStallLog(): { path: string; format: "text" | "jsonl" } | undefined {
+    return engineFor(this).stallLog(this.logDirectory)
   }
 
   // -------------------------------------------------------------------------
@@ -2130,7 +2149,7 @@ export class ACPClient {
         break
 
       case "_kiro.dev/metadata":
-        this.handleMetadata(params)
+        if (!engineFor(this).scopedTools) this.handleMetadata(params)
         break
 
       case "_kiro.dev/session/update":
@@ -2186,6 +2205,19 @@ export class ACPClient {
 
     if (!update) return
     if (engineFor(this).scopedTools && (!sessionId || !this.sessionUsable(sessionId, "prompt"))) return
+    /* Read scoped telemetry before callbacks; inactive/replayed turns cannot supply turn credits, while session snapshots replace totals. */
+    if (sessionId) {
+      const event = engineFor(this).usageEvent?.(update)
+      if (event?.kind === "usage" && event.metering) this.sessionUsage.set(sessionId, event.metering)
+      else if (event?.kind === "context") {
+        this.instructionDelivery.recordUsage(sessionId, event.percentage)
+        this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, contextUsagePercentage: event.percentage,
+          ...(event.contextWindow ? { contextWindow: event.contextWindow } : {}),
+        })
+      } else if (event?.kind === "turn" && !event.replay && this.promptTokens.has(sessionId)) {
+        this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, ...event.metadata })
+      }
+    }
     if (engineFor(this).scopedTools && sessionId && update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string") {
       const entry = this.v3Sessions.get(sessionId)
       const kiro = isRecord(update._meta) && isRecord(update._meta.kiro) ? update._meta.kiro : undefined

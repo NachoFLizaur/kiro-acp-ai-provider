@@ -11,10 +11,8 @@ export interface GetQuotaOptions {
   cwd?: string
 }
 
-/**
- * Get per-session credit usage from _kiro.dev/metadata.
- * Full subscription details (plan type, monthly limits) are not available via ACP.
- */
+/** Latest retained-session credit snapshots, not an account balance or lifetime total.
+ * v3 uses session_usage; v2 uses _kiro.dev/metadata. Plan type and monthly limits are unavailable via ACP. */
 export async function getQuota(options?: GetQuotaOptions): Promise<QuotaInfo> {
   const client = options?.client
   if (!client) {

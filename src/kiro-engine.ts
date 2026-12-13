@@ -1,5 +1,7 @@
-import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionOption, PermissionRequest, SessionUpdate, SessionConfigOption, EffortOptionsResult, Model } from "./acp-client"
+import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionOption, PermissionRequest, SessionUpdate, SessionConfigOption, EffortOptionsResult, Model, SessionMetadata } from "./acp-client"
 import { createHash } from "node:crypto"
+import { isAbsolute, join } from "node:path"
+import { kiroChatLogPath } from "./kiro-log-hint"
 import { KiroACPError, KiroModeError } from "./acp-errors"
 import type { V3SessionEvent } from "./v3-session-registry"
 export { KiroModeError } from "./acp-errors"
@@ -9,6 +11,9 @@ export interface KiroEngine {
   readonly scopedTools: boolean
   readonly toolDebounceMs: number
   checkInitialize(result: unknown): string | undefined
+  logDir(result: unknown): string | undefined
+  stallLog(logDir?: string): { path: string; format: "text" | "jsonl" } | undefined
+  usageEvent?(update: SessionUpdate): KiroUsageEvent | undefined
   newSessionParams(options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   loadParams(sessionId: string, options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   checkSessionMode(session: ACPSession, options: ACPClientOptions): void
@@ -25,6 +30,21 @@ export interface KiroEngine {
   }
 }
 
+type KiroUsageEvent =
+  | { kind: "turn"; metadata: Partial<SessionMetadata>; replay: boolean }
+  | { kind: "usage"; metering: SessionMetadata["meteringUsage"] }
+  | { kind: "context"; percentage: number; contextWindow?: number }
+
+/* Validate credit units and finite nonnegative usage before summing; absent, invalid or overflowing reports leave credits unknown. */
+function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
+  if (!Array.isArray(value)) return
+  const entries = value.filter(entry => record(entry) && entry.unit === "credit" &&
+    typeof entry.usage === "number" && Number.isFinite(entry.usage) && entry.usage >= 0)
+  if (!entries.length) return
+  const total = entries.reduce((sum, entry) => sum + entry.usage, 0)
+  return Number.isFinite(total) ? [{ unit: "credit", unitPlural: "credits", value: total }] : undefined
+}
+
 export const v2Engine: KiroEngine = {
   id: "v2",
   scopedTools: false,
@@ -34,6 +54,8 @@ export const v2Engine: KiroEngine = {
       return "Invalid response from initialize: missing agentInfo"
     }
   },
+  logDir() { return undefined },
+  stallLog() { return { path: kiroChatLogPath(), format: "text" } },
   newSessionParams(options, mcpServers) { return { cwd: options.cwd, mcpServers } },
   loadParams(sessionId, options, mcpServers) { return { sessionId, cwd: options.cwd, mcpServers } },
   checkSessionMode() {},
@@ -95,6 +117,32 @@ export const v3Engine: KiroEngine = {
   id: "v3",
   scopedTools: true,
   toolDebounceMs: 1500,
+  /* Read only the initialized process's advertised absolute path before enabling JSONL reads; missing/relative paths disable hints. */
+  logDir(result) {
+    if (!record(result) || !record(result.agentCapabilities)) return
+    const meta = result.agentCapabilities._meta
+    const kiro = record(meta) && record(meta.kiro) ? meta.kiro : undefined
+    const logDir = kiro && record(kiro.logging) ? kiro.logging.logDir : undefined
+    return typeof logDir === "string" && isAbsolute(logDir) ? logDir : undefined
+  },
+  stallLog(logDir) { return logDir && isAbsolute(logDir) ? { path: join(logDir, "kiro.log"), format: "jsonl" } : undefined },
+  usageEvent(update) {
+    if (update.sessionUpdate !== "session_info_update") return
+    const kiro = record(update._meta) && record(update._meta.kiro) ? update._meta.kiro : undefined
+    if (!kiro) return
+    if (kiro.kind === "turn_completion") return { kind: "turn", replay: kiro.replay === true, metadata: {
+      meteringUsage: creditMetering(kiro.promptTurnSummaries),
+      turnDurationMs: typeof kiro.elapsedTime === "number" && Number.isFinite(kiro.elapsedTime) && kiro.elapsedTime >= 0 ? kiro.elapsedTime : undefined,
+    } }
+    if (kiro.kind === "session_usage") return { kind: "usage", metering: creditMetering(kiro.credits) }
+    if (kiro.kind === "context_usage") {
+      const usage = (record(kiro.contextUsage) ? kiro.contextUsage.usagePercentage : undefined) ?? kiro.usagePercentage
+      const total = record(kiro.breakdown) && record(kiro.breakdown.total) ? kiro.breakdown.total : undefined
+      // Only a full-capacity total proves the window before estimation; rounded category shares and invalid totals leave it unknown.
+      const contextWindow = total?.percent === 100 && typeof total.tokens === "number" && Number.isSafeInteger(total.tokens) && total.tokens > 0 ? total.tokens : undefined
+      if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0) return { kind: "context", percentage: usage, contextWindow }
+    }
+  },
   checkInitialize(result) {
     // Inspect the initialize reply before probing; malformed replies or missing operations always refuse v3 startup.
     if (!record(result) || result.protocolVersion !== 1 || !record(result.agentCapabilities)) {

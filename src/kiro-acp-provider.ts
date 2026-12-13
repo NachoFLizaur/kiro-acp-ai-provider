@@ -23,8 +23,8 @@ export interface KiroACPProviderSettings {
   env?: Record<string, string>
   clientInfo?: { name: string; version: string; title?: string }
   sessionId?: string
-  /** Known context window in tokens, used after per-call and per-model overrides.
-   * Missing windows keep the 1M usage estimate but use a fixed replay character cap. */
+  /** Known context window in tokens, after model overrides; v3 input remains unknown without a known window.
+   * v2 retains its 1M usage estimate; unknown windows use a fixed replay character cap. */
   contextWindow?: number
   /** Per-model context windows keyed by model id, e.g. relayed from a host's model catalog (models.dev). Used when no per-call `contextWindow` override is given. */
   contextWindows?: Record<string, number>
@@ -138,7 +138,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     const model = new KiroACPLanguageModel(modelId, {
       client,
       sessionId: settings.sessionId,
-      // Keep unknown windows absent; usage estimates retain their separate 1M fallback.
+      // Keep unknown windows absent; only v2 usage retains the 1M fallback.
       contextWindow:
         overrides?.contextWindow ??
         settings.contextWindows?.[modelId] ??
