@@ -1,7 +1,7 @@
 // Keep spawn replaceable on the module object in tests.
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
-import { createInterface, type Interface as ReadlineInterface } from "node:readline"
+import { ACPFrameReader } from "./acp-frame-reader"
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
@@ -355,7 +355,7 @@ export class ACPClient {
   private process: ChildProcess | null = null
   private processClosed: Promise<void> = Promise.resolve()
   private readonly closedProcesses = new WeakSet<ChildProcess>()
-  private readline: ReadlineInterface | null = null
+  private readline: ACPFrameReader | null = null
   private readlineClosed = true
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
@@ -648,11 +648,10 @@ export class ACPClient {
       }
     })
 
-    const reader = this.readline = createInterface({ input: proc.stdout! })
+    const reader = this.readline = new ACPFrameReader(proc.stdout!, line => { if (this.process === proc) this.handleLine(line) }, error => { if (this.process === proc) this.failInputTransport(error) })
     let readerClosed = false
     this.readlineClosed = false
     reader.once("close", () => { readerClosed = true; if (this.process === proc) this.readlineClosed = true })
-    reader.on("line", (line) => { if (this.process === proc) this.handleLine(line) })
 
     const clientInfo = this.options.clientInfo ?? {
       name: "kiro-acp-ai-provider",
@@ -1693,6 +1692,21 @@ export class ACPClient {
       const line = JSON.stringify(request) + "\n"
       this.process!.stdin!.write(line)
     })
+  }
+
+  private failInputTransport(error: KiroACPConnectionError): void {
+    processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
+    this.running = false
+    this.v3StartupReady = false
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer ?? undefined)
+      pending.reject(error)
+    }
+    this.pending.clear()
+    this.v3Sessions.clear()
+    this.process?.stdin?.destroy()
+    this.process?.kill("SIGKILL")
+    void this.ipcServer?.stop().catch(() => {})
   }
 
   private sendNotification(method: string, params: unknown): void {

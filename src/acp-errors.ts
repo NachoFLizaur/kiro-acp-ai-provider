@@ -7,7 +7,13 @@ export class KiroACPError extends Error {
 /** Failure of the Kiro transport. */
 export class KiroACPConnectionError extends Error {
   readonly name = "KiroACPConnectionError" as const
-  constructor(message: string, readonly reason?: "agent-isolation") { super(message) }
+  constructor(message: string, readonly reason?: "agent-isolation" | "acp-frame-too-large") { super(message) }
+}
+
+/** The peer exceeded the fixed ACP input frame budget. */
+export class KiroACPFrameError extends KiroACPConnectionError {
+  readonly reason = "acp-frame-too-large" as const
+  constructor(readonly limit: number) { super(`ACP message exceeds ${limit} bytes`) }
 }
 
 export const V3_SESSION_CAUSES = {
