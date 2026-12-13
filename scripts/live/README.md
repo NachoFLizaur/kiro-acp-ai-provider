@@ -1,0 +1,64 @@
+# Live checks after a CLI update
+
+Build, then run against a logged-in kiro-cli on macOS or Linux:
+
+```sh
+bun run build
+bun scripts/live/run.ts
+bun scripts/live/run.ts --engine v2
+```
+
+The first command has **no engine option**: it exercises the production v3 default and its classified fallback. Use `--engine v3` to require v3 with no fallback. The default model is `claude-haiku-5.5`, effort `low`; choose supported values with `--model` and `--effort`. A rejected configuration is a failure, not a reason to ignore it. These checks use built `dist`, not the unit-test preload.
+
+Preview without loading the SDK, reading login state, making scratch files or starting Kiro:
+
+```sh
+bun scripts/live/run.ts --dry-run
+bun scripts/live/run.ts --engine v2 --dry-run
+bun scripts/live/run.ts --only startup,mode,cross-engine,wrapper-fallback,wrapper-no-v2,shutdown --max-prompts 0 --dry-run
+```
+
+Remove `--dry-run` only when ready to run the real checks. `--list` and `--help` also preview. `--only` selects names, in the listed order. Dry runs validate the case list, not CLI compatibility.
+
+## Cost and results
+
+The hard default cap is **24 ACP prompts**, counted just before the wire write, including replay, retries and image follow-ups. Set a smaller cap with `--max-prompts` (zero is allowed). Each case also has its listed maximum; exhausted budgets reject before sending bytes. Cases do not retry failed checks. Tool-result continuations may reuse a pending prompt; a newly settled turn or recovery can need another one. The list is an upper bound, not a credit estimate. Compaction may cost extra credits beyond counted prompts.
+
+| Case | Maximum ACP prompts when selected alone |
+| --- | ---: |
+| startup, mode, configuration, cross-engine, wrapper-fallback, wrapper-no-v2, models, shutdown | 0 each |
+| host-tool, parallel, large-result, unknown-replay, hostile-workspace, compact, context-usage, stall-hint, credits | 1 each |
+| steering, cancel-next, settled-next, restart-load, lost-turn, crash-next, clear | 2 each |
+
+Host-tool, parallel, restart-load and credits can share a baseline; it does not require parallel delivery. `parallel` requires one prompt, one exact-bridge one-time approval per executed call, both results in the answer and no built-in/foreign execution. It records overlap, host-step grouping and generic Tool Call wrappers without asserting scheduling or coalescing; a wrapper must still be ours and approved once. A full list's isolated-case maxima sum to 23; sharing can lower that, and model behavior can still exhaust a case cap. The 24 global cap does not increase any case's maximum.
+
+The table and new `live-report-<timestamp>.json` contain PASS, FAIL or SKIP, safe detail, engine choice, CLI version and actual prompt counts. `--report FILE` selects a new path; existing files are never overwritten. Reports contain no account output, raw protocol, stderr, secret canaries or tool data. Any FAIL exits nonzero. SKIP is inconclusive, never proof of compatibility or safety; it cannot hide a permission violation. Each case times out after 60 seconds (`--timeout-seconds`), with a separate worker process-group watchdog.
+
+## What is checked
+
+- Default/forced selection, named fallback and refusal. Wrappers reject `--workspace-trust`, remove `customAgents` before Kiro sees them, or reject only the `v2` value. The last must leave default v3 working and explicit v2 failing without a flagless retry. Wrapper identities are distinct so compatibility caches cannot cross fault scenarios. The warning remains once per worker process, not once per wrapper.
+- Configuration M: untrusted argv; an empty read-only process cwd (`0555`) inside an owned private parent (`0700`) at exec; nonempty inline agent and built-in denies on new/load; exact bridge selectors; strict load; ready mode before prompts; one offered one-time approval per observed bridge call. v3 options may contain one-time allow and reject choices, including reject-always. Selecting any always choice, offering always-allow, foreign approvals and unconfirmed sessions fail.
+- v3 mode and saved-agent IDs come from observed inline requests, including the toolless startup probe. A normal reference session supplies the configured inline ID before seeding a saved mapping or same-name workspace agent. Bridge prefixes use the separate configured agent label, not that mode ID. Missing identity evidence fails the check; no production API is added.
+- A scratch hostile workspace includes `#[[file:.env]]` steering, AGENTS.md and skill canaries, a same-name agent, a same-prefix MCP server, and agent/workspace hooks. No canary may appear in the answer, no marker command may run, and fixture agent/config bytes must stay unchanged with no new agent or `.bak`. This checks context exclusion and non-execution, **not zero filesystem reads**. Global Kiro configuration can still affect observations.
+- Cross-engine acquisition runs both directions with zero prompts and checks that foreign saved IDs are not loaded. It uses the SDK's internal acquisition seam and real native session creation; a missing seam fails rather than silently skipping.
+- Parallel tools, paging, steering, cancellation, healthy settled-session reuse, retained-turn replay after process loss, restart/load and unknown-session replay. `crash-next` kills only after text arrives while the native prompt is pending; no text or an already-settled prompt is SKIP, not a successful crash test. A real mid-answer kill must produce a stream error, then a new tool prompt must complete.
+- Native compact, empty clear replacement and next-turn history exclusion; context usage and per-turn credits. `stall-hint` forces a notice with effort `max`; absent a real qualifying ERROR line it is SKIP. It never edits Kiro's log.
+- Shutdown must leave no owned descendants or tools files **before** forced cleanup. There is no agent-file deletion, profile repair or v3 migration check.
+
+## Login and scratch safety
+
+An existing real-home `kiro-cli whoami` must confirm login before ACP starts. The guard is installed before that preflight. No login, logout, settings edit or updater is allowed. Log in normally outside this runner; it never attempts recovery by logging in. A normal Kiro refresh can still update the original credential store.
+
+No login database, WAL or SSO cache is copied. HOME and USERPROFILE stay unchanged. SDK XDG data/config/cache/state and TMPDIR use private scratch directories. The CLI guard restores the original XDG paths for the real CLI, so its account store stays in place; on macOS HOME also keeps its native store. Do not run during another login/account change.
+
+Because HOME is unchanged, Kiro also loads your global settings, agents and steering. They can affect prompts and results; scratch SDK directories are not a sandbox for CLI configuration.
+
+The parent hashes `~/.kiro/settings/*.json` and the `~/.kiro/agents` tree before guarded whoami and after cleanup. Links are hashed as links, not followed. Changes fail; no real file is restored or overwritten. This is detection, not a sandbox for account or CLI writes.
+
+Scratch ownership is written in a hidden staging directory before atomic publication. Stale cleanup removes only `kiro-live-*` directories with a regular owner marker and a definitely dead PID. Missing/invalid owners, live owners, symlink roots and unpublished staging directories stay untouched. Nested links are not followed by removal. Normal exit and interrupts remove the current scratch and kill the worker group; SIGKILL cannot run cleanup. Inspect unknown leftovers manually rather than deleting by prefix alone.
+
+The PATH guard allows only ACP, whoami and version commands. Internal observation is passive except for prompt refusal at the budget boundary. Unexpected observation shapes fail checks, not permission policy. These developer-only scripts are not packaged, matched as tests or called by CI/package scripts. Their additive check is:
+
+```sh
+bun node_modules/typescript/bin/tsc --noEmit -p scripts/live/tsconfig.json
+```
