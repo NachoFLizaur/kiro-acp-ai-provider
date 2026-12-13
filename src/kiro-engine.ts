@@ -1,4 +1,4 @@
-import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionRequest, SessionUpdate } from "./acp-client"
+import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionOption, PermissionRequest, SessionUpdate } from "./acp-client"
 import { createHash } from "node:crypto"
 import { KiroACPError, KiroModeError } from "./acp-errors"
 import type { V3SessionEvent } from "./v3-session-registry"
@@ -12,6 +12,7 @@ export interface KiroEngine {
   loadParams(sessionId: string, options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   checkSessionMode(session: ACPSession, options: ACPClientOptions): void
   permissionServerName(request: PermissionRequest): unknown
+  permissionOptionAllowed?(option: PermissionOption): boolean
   sessionEvent?(method: string, params: Record<string, unknown>): V3SessionEvent | undefined
   isInternalToolCall?(update: SessionUpdate): boolean
 }
@@ -100,6 +101,12 @@ export const v3Engine: KiroEngine = {
   permissionServerName(request) {
     const kiro = request?._meta?.kiro as { mcpTool?: { identity?: { serverName?: unknown } } } | undefined
     return kiro?.mcpTool?.identity?.serverName
+  },
+  permissionOptionAllowed(option) {
+    const id = option.optionId ?? option.id
+    const kind = option.kind ?? id
+    return (kind === "allow_once" && (id === "accept" || id === "allow_once")) ||
+      (kind === "reject_once" && (id === "reject" || id === "reject_once"))
   },
   sessionEvent(method, params) {
     if (method === "_kiro/customAgent/not_found") return { kind: "failure", cause: "agent-not-found" }

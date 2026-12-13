@@ -150,7 +150,7 @@ export interface ACPClientOptions {
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
-  /** Bypassed for own-bridge requests, which allow once if offered, otherwise cancel. */
+  /** On v3, may only narrow a valid own-bridge one-time approval; v2 own-bridge requests bypass this callback. */
   onPermission?: (request: PermissionRequest) => PermissionDecision
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void
@@ -1798,22 +1798,23 @@ export class ACPClient {
   }
 
   private handlePermissionRequest(id: number, request: PermissionRequest): void {
+    if (engineFor(this).scopedTools) {
+      this.handleV3PermissionRequest(id, request)
+      return
+    }
     // Match CLI identity to the recorded session binding before handler dispatch.
     // Only an offered allow_once approves that bridge; a missing option cancels.
     const serverName = engineFor(this).permissionServerName(request)
     if (
       typeof request?.sessionId === "string" &&
       typeof serverName === "string" &&
-      (!engineFor(this).scopedTools || this.sessionUsable(request.sessionId, "approve")) &&
       this.sessionMcpEntries.get(request.sessionId)?.some((entry) => entry.name === serverName)
     ) {
       this.sendResponse(id, ACPClient.selectPermissionDecision(request, "allow_once"))
       return
     }
 
-    if (engineFor(this).scopedTools) {
-      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "reject_once"))
-    } else if (this.options.onPermission) {
+    if (this.options.onPermission) {
       const decision = this.options.onPermission(request)
       this.sendResponse(id, decision)
     } else {
@@ -1822,10 +1823,60 @@ export class ACPClient {
     }
   }
 
+  private handleV3PermissionRequest(id: number, request: unknown): void {
+    const cancelled: PermissionDecision = { outcome: { outcome: "cancelled" } }
+    if (!isRecord(request) || !isRecord(request.toolCall) || typeof request.toolCall.toolCallId !== "string" || !request.toolCall.toolCallId ||
+      !Array.isArray(request.options)) {
+      this.sendResponse(id, cancelled)
+      return
+    }
+    const options: PermissionOption[] = [], ids = new Set<string>()
+    for (const option of request.options) {
+      if (!isRecord(option) || (option.optionId !== undefined && (typeof option.optionId !== "string" || !option.optionId)) ||
+        (option.id !== undefined && (typeof option.id !== "string" || !option.id)) ||
+        (option.kind !== undefined && (typeof option.kind !== "string" || !option.kind)) ||
+        (option.optionId !== undefined && option.id !== undefined && option.optionId !== option.id)) {
+        this.sendResponse(id, cancelled)
+        return
+      }
+      const optionId = option.optionId ?? option.id
+      if (typeof optionId !== "string" || !optionId || ids.has(optionId)) { this.sendResponse(id, cancelled); return }
+      ids.add(optionId)
+      options.push({ optionId, ...(typeof option.kind === "string" ? { kind: option.kind } : {}) })
+    }
+    const allowed = engineFor(this).permissionOptionAllowed
+    if (!allowed) { this.sendResponse(id, cancelled); return }
+    const deny = ACPClient.selectPermissionDecision({ options }, "reject_once", allowed)
+    const accept = ACPClient.selectPermissionDecision({ options }, "allow_once", allowed)
+    const sessionId = typeof request.sessionId === "string" ? request.sessionId : ""
+    const serverName = engineFor(this).permissionServerName(request as unknown as PermissionRequest)
+    const generation = this.getSessionGeneration(sessionId)
+    const meta = isRecord(request._meta) && isRecord(request._meta.kiro) ? request._meta.kiro : undefined
+    const question = meta && ("userInputReason" in meta || meta.toolId === "user_input")
+    // Read cached readiness and exact bridge identity before policy dispatch and again afterward; uncertainty only rejects or cancels.
+    const own = () => !question && typeof serverName === "string" && !!sessionId && this.sessionUsable(sessionId, "approve") &&
+      generation !== undefined && this.getSessionGeneration(sessionId) === generation &&
+      this.sessionMcpEntries.get(sessionId)?.some(server => server.name === serverName)
+    if (!own() || accept.outcome.outcome !== "selected") { this.sendResponse(id, deny); return }
+    let decision = accept
+    if (this.options.onPermission) {
+      decision = cancelled
+      try {
+        const policy = this.options.onPermission(request as unknown as PermissionRequest)
+        const outcome = isRecord(policy) && isRecord(policy.outcome) ? policy.outcome : undefined
+        const option = outcome?.outcome === "selected" && typeof outcome.optionId === "string"
+          ? options.find(option => option.optionId === outcome.optionId) : undefined
+        if (option && allowed(option)) decision = { outcome: { outcome: "selected", optionId: option.optionId! } }
+      } catch {}
+    }
+    this.sendResponse(id, own() ? decision : deny)
+  }
+
   // ACP replies must select an offered option; an unavailable choice is cancelled.
   private static selectPermissionDecision(
     request: unknown,
     desiredKind: "allow_once" | "reject_once",
+    allowed?: (option: PermissionOption) => boolean,
   ): PermissionDecision {
     if (typeof request === "object" && request !== null && !Array.isArray(request)) {
       const options = (request as { options?: unknown }).options
@@ -1835,7 +1886,7 @@ export class ACPClient {
           const optionId = option.optionId ?? option.id
           if (typeof optionId !== "string") continue
           const kind = option.kind !== undefined ? option.kind : optionId
-          if (kind === desiredKind) {
+          if (kind === desiredKind && (!allowed || allowed(option))) {
             return { outcome: { outcome: "selected", optionId } }
           }
         }
