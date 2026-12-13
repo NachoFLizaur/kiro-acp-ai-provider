@@ -24,6 +24,8 @@ import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } f
 import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./client-tools"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
+import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
+export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -248,24 +250,6 @@ function parseEffortOptions(result: unknown): EffortOptionsResult | undefined {
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
-
-export class KiroACPError extends Error {
-  readonly name = "KiroACPError" as const
-  constructor(
-    message: string,
-    readonly code?: number,
-    readonly data?: unknown,
-  ) {
-    super(message)
-  }
-}
-
-export class KiroACPConnectionError extends Error {
-  readonly name = "KiroACPConnectionError" as const
-  constructor(message: string, readonly reason?: "agent-isolation") {
-    super(message)
-  }
-}
 
 /**
  * Value of `KiroACPError.data.reason` on errors that mean "kiro-cli is not
