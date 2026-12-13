@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { existsSync, readFileSync, statSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import * as rootExports from "../src/index"
@@ -25,6 +25,15 @@ test("the recorded matrix resolves unique test files and has pinned/real legs", 
   expect(matrix.legs).toEqual(["v2", "real"])
   expect(new Set(matrix.files).size).toBe(matrix.files.length)
   for (const path of matrix.files) expect(existsSync(new URL(`../${path}`, import.meta.url))).toBe(true)
+})
+
+test("every test file is explicitly selected or has a recorded exclusion", () => {
+  const manifest = JSON.parse(readFileSync(new URL("./engine-matrix.json", import.meta.url), "utf8"))
+  const walk = (directory: string): string[] => readdirSync(new URL(`../${directory}/`, import.meta.url), { withFileTypes: true }).flatMap(entry =>
+    entry.isDirectory() ? walk(`${directory}/${entry.name}`) : entry.name.endsWith(".test.ts") ? [`${directory}/${entry.name}`] : [])
+  for (const path of walk("test")) {
+    expect(manifest.files.includes(path) || path in manifest.exclusions || Object.keys(manifest.excludedPrefixes ?? {}).some(prefix => path.startsWith(prefix))).toBe(true)
+  }
 })
 
 for (const mode of ["v2", "real"]) test(`the preload actually executes its ${mode} mode in a separate Bun process`, () => {

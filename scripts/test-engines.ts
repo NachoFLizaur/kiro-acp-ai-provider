@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
 
@@ -14,10 +16,16 @@ if (process.argv.includes("--list")) {
 } else {
   for (const mode of legs) {
     console.log(`Engine matrix: ${mode === "v2" ? "legacy v2 pin" : "production default"} (${manifest.files.length} files)`)
-    const result = spawnSync(process.execPath, ["test", ...manifest.files], {
-      cwd: root, env: { ...process.env, KIRO_ACP_TEST_ENGINE_DEFAULT: mode }, stdio: "inherit",
-    })
-    if (result.error) throw result.error
-    if (result.status !== 0) process.exit(result.status ?? 1)
+    const directory = mkdtempSync(join(tmpdir(), "engine-matrix-"))
+    mkdirSync(join(directory, "tmp")); mkdirSync(join(directory, "xdg"))
+    let code = 1
+    try {
+      const result = spawnSync(process.execPath, ["test", ...manifest.files], {
+        cwd: root, env: { ...process.env, TMPDIR: join(directory, "tmp"), XDG_DATA_HOME: join(directory, "xdg"), KIRO_ACP_TEST_ENGINE_DEFAULT: mode }, stdio: "inherit",
+      })
+      if (result.error) throw result.error
+      code = result.status ?? 1
+    } finally { rmSync(directory, { recursive: true, force: true }) }
+    if (code !== 0) process.exit(code)
   }
 }
