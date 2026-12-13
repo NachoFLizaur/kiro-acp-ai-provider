@@ -169,6 +169,13 @@ function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: str
 // MCP Server
 // ---------------------------------------------------------------------------
 
+interface BridgeFlight {
+  cancelled: boolean
+  cancel(reason?: "mcp-cancelled" | "bridge-closed"): Promise<void>
+}
+
+const CANCEL_MARKER_TIMEOUT_MS = 5000
+
 class MCPBridgeServer {
   private tools: MCPToolDefinition[]
   private readonly cwd: string
@@ -177,7 +184,8 @@ class MCPBridgeServer {
   private ipcSecret: string | undefined
   private ipcHealthy = false
   private initialized = false
-  private readonly inFlight = new Map<number | string, AbortController>()
+  private readonly inFlight = new Map<number | string, BridgeFlight>()
+  private closing = false
 
   constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
     private readonly timeoutMs = deriveToolTimeLimits().bridgeMs, private readonly refreshOnCall = false, private laneGeneration?: string) {
@@ -237,7 +245,7 @@ class MCPBridgeServer {
       case "notifications/cancelled": {
         const requestId = (msg.params as { requestId?: unknown } | undefined)?.requestId
         if (typeof requestId === "string" || typeof requestId === "number") {
-          this.inFlight.get(requestId)?.abort()
+          void this.inFlight.get(requestId)?.cancel()
         }
         break
       }
@@ -300,6 +308,7 @@ class MCPBridgeServer {
   }
 
   private async handleToolsCall(request: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+    if (this.refreshOnCall && this.closing) return { jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Bridge is closing" } }
     const params = request.params as { name: string; arguments?: Record<string, unknown> } | undefined
     if (!params?.name) {
       return {
@@ -418,11 +427,22 @@ class MCPBridgeServer {
 
     const controller = new AbortController()
     const port = this.ipcPort, secret = this.ipcSecret
-    this.inFlight.set(requestId, controller)
+    let callId = this.refreshOnCall ? `${BRIDGE_ID}-${++globalCallCounter}` : ""
+    let cancellation: Promise<void> | undefined
+    const flight: BridgeFlight = { cancelled: false, cancel: (reason = "mcp-cancelled") => {
+      if (flight.cancelled) return cancellation ?? Promise.resolve()
+      flight.cancelled = true
+      if (!this.refreshOnCall) { controller.abort(); return Promise.resolve() }
+      // Capture call ownership before async work; acknowledge its marker before disconnecting, or let an unmarked close fail closed.
+      cancellation = httpPost(`http://127.0.0.1:${port}/tool/cancel`, { callId, reason, laneId: this.toolsPath, laneGeneration }, CANCEL_MARKER_TIMEOUT_MS, secret)
+        .then(() => {}, () => { log("warn", "IPC cancellation marker failed") }).finally(() => controller.abort())
+      return cancellation
+    } }
+    this.inFlight.set(requestId, flight)
     try {
       if (!this.ipcHealthy) {
         const healthy = await this.checkHealth()
-        if (controller.signal.aborted) return null
+        if (flight.cancelled || controller.signal.aborted) return null
         if (!healthy) {
           return {
             jsonrpc: "2.0",
@@ -443,16 +463,17 @@ class MCPBridgeServer {
       }
 
       // Blocks until the harness executes the tool
+      if (!this.refreshOnCall) callId = `${BRIDGE_ID}-${++globalCallCounter}`
       const response = await httpPost(
         `http://127.0.0.1:${this.refreshOnCall ? port : this.ipcPort}/tool/pending`,
-        { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args, laneId: this.toolsPath,
+        { callId, toolName, args, laneId: this.toolsPath,
           ...(laneGeneration !== undefined ? { laneGeneration } : {}),
         },
         this.timeoutMs,
         this.refreshOnCall ? secret : this.ipcSecret,
         controller.signal,
       )
-      if (controller.signal.aborted) return null
+      if (flight.cancelled || controller.signal.aborted) return null
 
       if (response.status === "success") {
         // If structured content is available (may include images), use it
@@ -490,7 +511,7 @@ class MCPBridgeServer {
         }
       }
     } catch (err) {
-      if (controller.signal.aborted) return null
+      if (flight.cancelled || controller.signal.aborted) return null
       this.ipcHealthy = false
       const message = err instanceof Error ? err.message : String(err)
       log("error", `IPC delegation failed for ${toolName}:`, message)
@@ -503,8 +524,14 @@ class MCPBridgeServer {
         } satisfies MCPToolResult,
       }
     } finally {
-      if (this.inFlight.get(requestId) === controller) this.inFlight.delete(requestId)
+      if (this.inFlight.get(requestId) === flight) this.inFlight.delete(requestId)
     }
+  }
+
+  async close(): Promise<void> {
+    if (!this.refreshOnCall) return
+    this.closing = true
+    await Promise.all([...this.inFlight.values()].map(flight => flight.cancel("bridge-closed")))
   }
 }
 
@@ -600,17 +627,20 @@ async function main(): Promise<void> {
 
   rl.on("close", () => {
     log("info", "stdin closed, shutting down")
-    process.exit(0)
+    if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
+    else process.exit(0)
   })
 
   process.on("SIGTERM", () => {
     log("info", "Received SIGTERM, shutting down")
-    process.exit(0)
+    if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
+    else process.exit(0)
   })
 
   process.on("SIGINT", () => {
     log("info", "Received SIGINT, shutting down")
-    process.exit(0)
+    if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
+    else process.exit(0)
   })
 
   log("info", "MCP bridge server ready")

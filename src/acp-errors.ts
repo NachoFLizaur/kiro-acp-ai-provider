@@ -40,6 +40,8 @@ export const V3_SESSION_CAUSES = {
   "readiness-timeout": "session tools readiness timed out",
   "tools-unobserved": "session tools were not observed",
   "own-tools-missing": "own bridge tags missing",
+  "bridge-status-failed": "own bridge reported failure",
+  "bridge-disconnected": "own bridge disconnected without cancellation",
 } as const
 
 export type V3SessionCause = keyof typeof V3_SESSION_CAUSES

@@ -1536,10 +1536,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return this.doStreamIsolated(options, this.childSessionKey(options) ?? affinityId ?? `child:${options.headers?.["x-parent-session-id"]}`)
     }
 
+    if (engineFor(this.client).scopedTools) {
+      const filtered = this.withoutCancelledResults(options)
+      if (!filtered) return this.finishLateToolResult()
+      options = filtered
+    }
     const toolResults = this.extractToolResults(options.prompt)
 
     if (toolResults.length > 0) {
-      const pendingEntry = this.findPendingTurnForResults(toolResults, options)
+      const resumable = engineFor(this.client).scopedTools ? toolResults.filter(result => !this.cancelledToolResult(result.toolCallId)) : toolResults
+      const pendingEntry = this.findPendingTurnForResults(resumable, options)
       if (pendingEntry) {
         return this.resumeWithToolResults(pendingEntry.sessionId, options)
       }
@@ -1562,6 +1568,35 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     return this.startFreshPrompt(options, reset)
+  }
+
+  private cancelledToolResult(id: string): boolean {
+    return this.client.hasRetiredToolCall(id)
+  }
+
+  // Read existing retirement markers before resumption; newer history retains only fixed cancellation data, never late host output.
+  private withoutCancelledResults(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions | undefined {
+    let start = options.prompt.length
+    while (start > 0 && (options.prompt[start - 1].role === "tool" || isToolMediaMessage(options.prompt, start - 1))) start--
+    const trailing = this.extractToolResults(options.prompt.slice(start))
+    if (trailing.length && trailing.every(result => this.cancelledToolResult(result.toolCallId))) return
+    const prompt: LanguageModelV3Prompt = []
+    let changed = false, removedTool = false
+    for (const [index, message] of options.prompt.entries()) {
+      // Shared synthetic media is omitted when any source result was cancelled; it cannot borrow a surviving result's authority.
+      if (removedTool && isToolMediaMessage(options.prompt, index)) { changed = true; continue }
+      removedTool = false
+      if (message.role !== "tool") { prompt.push(message); continue }
+      const content = message.content.map(part => {
+        if (part.type !== "tool-result" || !this.cancelledToolResult(part.toolCallId)) return part
+        changed = true; removedTool = true
+        return { type: "tool-result" as const, toolCallId: part.toolCallId, toolName: part.toolName,
+          output: { type: "error-text" as const, value: "Tool execution was cancelled" },
+        }
+      })
+      prompt.push({ ...message, content })
+    }
+    return changed ? { ...options, prompt } : options
   }
 
   // -------------------------------------------------------------------------
@@ -2253,7 +2288,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         )
         if (toolCallId && toolName) {
           if (engineFor(this.client).scopedTools && options.tools?.some(tool => tool.type === "function" && tool.name === toolName)) announcedHostCalls.add(toolCallId)
-          laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs)
+          if (engineFor(this.client).scopedTools) {
+            const kiro = (update._meta as { kiro?: { serverName?: unknown } } | undefined)?.kiro
+            laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs, typeof kiro?.serverName === "string" ? kiro.serverName : undefined)
+          } else laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs)
         }
       }
       if (streamClosed) {
@@ -2666,6 +2704,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const laneRouter = this.client.getLaneRouter()
     const lane = this.sessionToolsFiles.get(sessionId)
+    if (engineFor(this.client).scopedTools && lane?.generation) this.client.bindBridgeGeneration(sessionId, lane.generation)
     if (lane?.generation !== undefined) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation)
     else laneRouter?.register(sessionId, onToolCall, lane?.filePath)
 

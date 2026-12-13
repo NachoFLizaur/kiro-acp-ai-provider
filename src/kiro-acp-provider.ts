@@ -71,6 +71,8 @@ export interface KiroACPProvider {
   getTotalCredits(): number
   /** Cancel open or held turns by x-opencode-session-id; return true if any local cancel was issued. */
   cancelTurn(options: CancelTurnOptions): boolean
+  /** Subscribe before starting host work; v3 cancellations report the affected call id. Returns an unsubscribe function. */
+  onToolCallCancelled(listener: (callId: string) => void): () => void
 }
 
 // ---------------------------------------------------------------------------
@@ -88,6 +90,7 @@ export interface KiroACPProvider {
  * ```
  */
 export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPProvider {
+  const cancellationListeners = new Set<(callId: string) => void>()
   const clientOptions: ACPClientOptions = {
     cwd: settings.cwd ?? process.cwd(),
     engine: settings.engine,
@@ -98,6 +101,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     env: settings.env,
     clientInfo: settings.clientInfo,
     mcpTimeout: settings.mcpTimeout,
+    onToolCallCancelled: callId => { for (const listener of [...cancellationListeners]) { try { listener(callId) } catch {} } },
   }
 
   const client = new ACPClient(clientOptions)
@@ -161,12 +165,14 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
 
   provider.languageModel = createModel
   provider.cancelTurn = (options) => turns.cancel(options)
+  provider.onToolCallCancelled = listener => { cancellationListeners.add(listener); return () => { cancellationListeners.delete(listener) } }
 
   provider.shutdown = async (): Promise<void> => {
     const owned = [...models]
     models.clear()
     await Promise.allSettled(owned.map(model => model.shutdownSubClients()))
     await Promise.all([client.stop(), ...(ephemeralClient ? [ephemeralClient.stop()] : [])])
+    cancellationListeners.clear()
   }
 
   provider.getClient = (): ACPClient => {

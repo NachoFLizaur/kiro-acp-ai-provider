@@ -20,6 +20,7 @@ export interface PendingCorrelation {
   toolName: string
   args: Record<string, unknown>
   timestamp: number
+  serverName?: string
 }
 
 interface Lane {
@@ -135,6 +136,7 @@ export class LaneRouter {
     toolCallId: string,
     toolName: string,
     args: Record<string, unknown>,
+    serverName?: string,
   ): void {
     const lane = this.lanes.get(sessionId)
     if (!lane) return
@@ -152,9 +154,22 @@ export class LaneRouter {
       toolName,
       args,
       timestamp: now,
+      ...(serverName !== undefined ? { serverName } : {}),
     })
 
     this.drainBufferedCalls()
+  }
+
+  getLaneGeneration(laneId: string): string | undefined {
+    return [...this.lanes.values()].find(lane => lane.laneId === laneId)?.generation
+  }
+
+  hasToolCall(sessionId: string, toolCallId: string, serverName: string): boolean {
+    return this.lanes.get(sessionId)?.pendingCorrelations.get(toolCallId)?.serverName === serverName
+  }
+
+  forgetToolCall(sessionId: string, toolCallId: string): void {
+    this.lanes.get(sessionId)?.pendingCorrelations.delete(toolCallId)
   }
 
   // -------------------------------------------------------------------------
@@ -328,12 +343,12 @@ export class LaneRouter {
     } else if ([...this.lanes.values()].some(lane => lane.generation !== undefined)) this.cancelCall(call)
   }
 
-  private findAttributedLane(call: PendingToolCall): Lane | undefined {
+  private findAttributedLane(call: Pick<PendingToolCall, "laneId">): Lane | undefined {
     return [...this.lanes.values()].find((lane) => lane.laneId === call.laneId)
   }
 
-  // Compare the captured generation before routing; missing or stale snapshots refuse even after tombstone eviction.
-  private isCancelled(call: PendingToolCall): boolean {
+  /** Read existing cancellation markers and current generation before routing/delivery; stale snapshots refuse, legacy unmarked lanes bypass. */
+  isCancelled(call: Pick<PendingToolCall, "laneId" | "laneGeneration">): boolean {
     const laneId = call.laneId!
     if (this.cancelledLanes.has(laneId)) return true
     const current = this.findAttributedLane(call)?.generation

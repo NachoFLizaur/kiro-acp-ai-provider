@@ -21,6 +21,7 @@ export interface V3SessionEntry {
   session?: ACPSession
   tools?: AvailableTool[]
   configOptions?: SessionConfigOption[]
+  bridgeGeneration?: string
 }
 
 export interface V3RegistrationTicket { overflow: boolean }

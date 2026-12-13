@@ -14,7 +14,7 @@ import { createSessionDirectory, type SessionDirectory } from "./session-directo
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
 import { kiroLaunch, resolveKiroExecutable } from "./kiro-command"
 import { externalAgentNames } from "./agent-inventory"
-import { createIPCServer, type IPCServer } from "./ipc-server"
+import { createIPCServer, type IPCServer, type PendingToolCall } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
@@ -168,6 +168,8 @@ export interface ACPClientOptions {
   mcpTimeout?: number
   /** Internal marker for the toolless catalogue agent identity. */
   privateSessionCwd?: boolean
+  /** Observe v3 call cancellation before host work starts; cloned clients retain this optional hook. */
+  onToolCallCancelled?: (callId: string) => void
 }
 
 export interface PromptOptions {
@@ -408,6 +410,7 @@ export class ACPClient {
   private v3StartupReady = false
   private readonly explicitEngine: boolean
   private readonly v3Sessions = new V3SessionRegistry()
+  private retiredToolCalls?: Set<string>
 
   private privateAgent?: PrivateAgent
   private privateSessionDirectory?: SessionDirectory
@@ -555,8 +558,26 @@ export class ACPClient {
     }
 
     // IPC server must start BEFORE setupAgentConfig so we have the port
-    this.ipcServer = createIPCServer({ callMs: this.limits.callMs })
+    if (engineFor(this).scopedTools) this.retiredToolCalls ??= new Set<string>()
+    const server: IPCServer = createIPCServer({ callMs: this.limits.callMs,
+      ...(engineFor(this).scopedTools ? {
+        canDeliverResult: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => this.ipcServer === server && this.bridgeCallUsable(call),
+        onToolCallCancelled: (callId: string) => this.options.onToolCallCancelled?.(callId),
+        retiredCallIds: this.retiredToolCalls,
+      } : {}),
+    })
+    this.ipcServer = server
     this.ipcPort = await this.ipcServer.start()
+    if (engineFor(this).scopedTools) server.onLaneDisconnect?.((path, generation) => {
+      if (this.ipcServer !== server) return
+      for (const [sessionId, owned] of this.sessionBridgePaths) {
+        if (owned !== path) continue
+        // Compare cached generation before invalidation; provably stale closes are ignored and missing proof fails closed.
+        const current = this.v3Sessions.get(sessionId)?.bridgeGeneration ?? server.getLaneRouter().getLaneGeneration(path)
+        if (generation !== undefined && current !== undefined && generation !== current) continue
+        this.invalidateSession(sessionId, "bridge-disconnected")
+      }
+    })
 
     if (this.options.agent && !engineFor(this).scopedTools) {
       cleanupLegacyAgentConfigs(cwd)
@@ -623,6 +644,7 @@ export class ACPClient {
       const unexpected = this.running
       if (unexpected) processFailed(this, true)
       this.running = false
+      if (engineFor(this).scopedTools) for (const sessionId of this.sessionBridgePaths.keys()) this.cancelSessionCalls(sessionId)
 
       const rejectPending = () => {
         if (this.process !== proc) return
@@ -650,6 +672,7 @@ export class ACPClient {
       if (this.process !== proc) return
       processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
       this.running = false
+      if (engineFor(this).scopedTools) for (const sessionId of this.sessionBridgePaths.keys()) this.cancelSessionCalls(sessionId)
       for (const [id, pending] of this.pending) {
         const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
         pending.reject(new KiroACPConnectionError(`Process error: ${err.message}${detail}`))
@@ -1051,9 +1074,38 @@ export class ACPClient {
       ? this.sessionBridgePaths.get(sessionId) : undefined
   }
 
+  /** Bind a ready v3 bridge to its next turn before routing; unknown sessions or paths refuse without file access. */
+  bindBridgeGeneration(sessionId: string, generation: string): void {
+    if (!engineFor(this).scopedTools) return
+    this.assertSessionMode(sessionId)
+    if (!this.sessionBridgePaths.has(sessionId) || typeof generation !== "string" || !generation) throw new KiroModeError("own-tools-missing")
+    this.v3Sessions.get(sessionId)!.bridgeGeneration = generation
+  }
+
+  /** Read the same retired-call cache even while the IPC transport is stopped. */
+  hasRetiredToolCall(callId: string): boolean {
+    return engineFor(this).scopedTools ? this.retiredToolCalls?.has(callId) === true : this.ipcServer?.hasRetiredCall(callId) === true
+  }
+
+  // Read cached registry, bridge ownership and generation before IPC delivery; missing proof refuses. Only v3 installs this hook.
+  private bridgeCallUsable(call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">): boolean {
+    if (typeof call.laneId !== "string" || typeof call.laneGeneration !== "string" || !call.laneId || !call.laneGeneration) return false
+    const sessionId = [...this.sessionBridgePaths].find(([, path]) => path === call.laneId)?.[0]
+    if (!sessionId || !this.sessionUsable(sessionId, "tool")) return false
+    const generation = this.v3Sessions.get(sessionId)?.bridgeGeneration ?? this.ipcServer?.getLaneRouter().getLaneGeneration(call.laneId)
+    return generation !== undefined && generation === call.laneGeneration
+  }
+
+  private cancelSessionCalls(sessionId: string): void {
+    if (!engineFor(this).scopedTools) return
+    const path = this.sessionBridgePaths.get(sessionId)
+    if (path) this.ipcServer?.cancelLane?.(path, this.v3Sessions.get(sessionId)?.bridgeGeneration)
+  }
+
   /** Close a registered v3 session and forget its local state, even when Kiro refuses the close. */
   async closeSession(sessionId: string): Promise<void> {
     if (!engineFor(this).scopedTools || !this.v3Sessions.close(sessionId)) return
+    this.cancelSessionCalls(sessionId)
     if (this.promptTokens.has(sessionId)) this.sendNotification("session/cancel", { sessionId })
     this.rejectSessionRequests(sessionId, new KiroModeError("closed-session"))
     try { if (this.running) await this.sendRequest("session/close", { sessionId }, 5000) }
@@ -1061,6 +1113,7 @@ export class ACPClient {
   }
 
   private forgetSession(sessionId: string): void {
+    this.cancelSessionCalls(sessionId)
     this.v3Sessions.forget(sessionId)
     this.instructionDelivery.forget(sessionId)
     this.promptCallbacks.delete(sessionId)
@@ -1172,6 +1225,7 @@ export class ACPClient {
     let abortHandler: (() => void) | undefined
     if (signal) {
       abortHandler = () => {
+        this.cancelSessionCalls(sessionId)
         if (!this.running) {
           for (const [id, pending] of this.pending) {
             if (pending.method !== "session/prompt" || pending.sessionId !== sessionId) continue
@@ -1201,6 +1255,7 @@ export class ACPClient {
       )
       const promptResult = result as { stopReason: string }
       this.assertSessionMode(sessionId)
+      if (promptResult?.stopReason === "cancelled") this.cancelSessionCalls(sessionId)
       if (!promptResult || typeof promptResult !== "object" || typeof promptResult.stopReason !== "string") {
         throw new KiroACPError("Invalid response from session/prompt: missing stopReason", -1)
       }
@@ -1824,6 +1879,7 @@ export class ACPClient {
   }
 
   private sendNotification(method: string, params: unknown): void {
+    if (method === "session/cancel" && isRecord(params) && typeof params.sessionId === "string") this.cancelSessionCalls(params.sessionId)
     if (!this.running || !this.process?.stdin?.writable) return
 
     const notification: JsonRpcNotification = { jsonrpc: "2.0", method, params }
@@ -2041,6 +2097,8 @@ export class ACPClient {
         }
         const own = params.servers.filter(server => isRecord(server) && typeof server.name === "string" && names.has(server.name))
         if (own.some(server => typeof server.status !== "string")) this.invalidateSession(sessionId, "malformed-bridge-status")
+        else if (own.some(server => ["failed", "disconnected", "error", "stopped", "disabled"].includes(server.status))) this.invalidateSession(sessionId, "bridge-status-failed")
+        else if (own.some(server => !["connected", "connecting"].includes(server.status))) this.invalidateSession(sessionId, "malformed-bridge-status")
         else this.options.onExtension?.(msg.method, { ...params, servers: own })
         return
       }
@@ -2116,6 +2174,14 @@ export class ACPClient {
 
     if (!update) return
     if (engineFor(this).scopedTools && (!sessionId || !this.sessionUsable(sessionId, "prompt"))) return
+    if (engineFor(this).scopedTools && sessionId && update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string") {
+      const entry = this.v3Sessions.get(sessionId)
+      const kiro = isRecord(update._meta) && isRecord(update._meta.kiro) ? update._meta.kiro : undefined
+      const own = typeof kiro?.serverName === "string" && kiro.serverName === entry?.serverName ||
+        (!!entry?.serverName && this.ipcServer?.getLaneRouter().hasToolCall(sessionId, update.toolCallId, entry.serverName))
+      if (own && update.status === "failed") this.cancelSessionCalls(sessionId)
+      if (update.status === "failed" || update.status === "completed") this.ipcServer?.getLaneRouter().forgetToolCall(sessionId, update.toolCallId)
+    }
     if (engineFor(this).isInternalToolCall?.(update)) return
 
     const injected = steeringInjectedContent(update)
