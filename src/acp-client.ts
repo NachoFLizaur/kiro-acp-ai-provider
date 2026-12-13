@@ -11,6 +11,7 @@ import { extractBridge } from "./bridge-extraction"
 import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from "./agent-config"
 import { createPrivateAgent, type PrivateAgent } from "./private-agent"
 import { createSessionDirectory, type SessionDirectory } from "./session-directory"
+import { createPrivateProcessDirectory, type PrivateProcessDirectory } from "./private-process-directory"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
 import { kiroLaunch, resolveKiroExecutable } from "./kiro-command"
 import { externalAgentNames } from "./agent-inventory"
@@ -414,6 +415,7 @@ export class ACPClient {
 
   private privateAgent?: PrivateAgent
   private privateSessionDirectory?: SessionDirectory
+  private privateProcessDirectory?: PrivateProcessDirectory
   private agentFailure?: KiroACPConnectionError
   private agentTeardown: Promise<void> = Promise.resolve()
   private kiroVersion = "unknown"
@@ -616,13 +618,17 @@ export class ACPClient {
       throw new KiroACPConnectionError((error as Error).message)
     }
     const { command, ...launchOptions } = launch
+    if (engineFor(this).scopedTools) this.privateProcessDirectory = createPrivateProcessDirectory(this.options.cwd)
+    const processDirectory = this.privateProcessDirectory
     const proc = this.process = childProcess.spawn(command, args, {
-      cwd: this.privateAgent?.directory ?? this.options.cwd,
+      cwd: processDirectory?.directory ?? this.privateAgent?.directory ?? this.options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       ...launchOptions,
     })
     this.processClosed = new Promise(resolve => { proc.once("close", () => {
       this.closedProcesses.add(proc)
+      processDirectory?.cleanup()
+      if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
       resolve()
     }) })
 
@@ -669,6 +675,8 @@ export class ACPClient {
     })
 
     proc.on("error", (err) => {
+      processDirectory?.cleanup()
+      if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
       if (this.process !== proc) return
       processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
       this.running = false
@@ -718,7 +726,7 @@ export class ACPClient {
 
   private async checkV3Compatibility(): Promise<void> {
     // Read scoped probe evidence before exposing sessions; missing, foreign or overflowing observations refuse startup.
-    const options = { ...this.options, agent: undefined, agentPrompt: undefined }
+    const options = { ...this.sessionOptions(), agent: undefined, agentPrompt: undefined }
     let sessionId: string | undefined
     const observations: Array<{ sessionId: string; valid: boolean }> = []
     let overflow = false
@@ -833,6 +841,8 @@ export class ACPClient {
    * failure in one cannot prevent the others from running.
    */
   private async releaseResources(): Promise<void> {
+    const processDirectory = this.privateProcessDirectory
+    this.privateProcessDirectory = undefined
     const privateAgent = this.privateAgent
     this.privateAgent = undefined
     const sessionDirectory = this.privateSessionDirectory
@@ -896,6 +906,7 @@ export class ACPClient {
 
     privateAgent?.cleanup()
     sessionDirectory?.cleanup()
+    processDirectory?.cleanup()
   }
 
   // -------------------------------------------------------------------------
@@ -907,6 +918,7 @@ export class ACPClient {
   }
 
   private sessionOptions(): ACPClientOptions {
+    if (engineFor(this).scopedTools && this.options.privateSessionCwd) return { ...this.options, cwd: this.privateProcessDirectory!.directory }
     return { ...this.options, cwd: this.privateSessionDirectory?.directory ?? this.options.cwd }
   }
 
