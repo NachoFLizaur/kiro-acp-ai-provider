@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import { join, dirname } from "node:path"
-import { bridgeFixture, bundledClient, embeddedSource } from "./helpers/bridge-fixture"
+import { bridgeFixture, bundledClient, embeddedSource, entryBridgePath } from "./helpers/bridge-fixture"
 
 const restore: (() => void)[] = []
 afterEach(() => { for (const cleanup of restore.splice(0).reverse()) cleanup() })
@@ -37,10 +37,10 @@ for (const source of [null, embeddedSource]) for (const location of ["cwd", "cac
     } else {
       const [entry] = client.mcpEntriesForToolsFile("tools.json")
       expect(entry.command).toBe("node")
-      expect(entry.args[0].startsWith(fs.realpathSync(data))).toBe(true)
-      expect(entry.args).toEqual([client.resolveBridgePath(), "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
+      expect(entryBridgePath(entry).startsWith(fs.realpathSync(data))).toBe(true)
+      expect(entry.args).toEqual(["--input-type=module", "-e", client.bridgeVerificationStub, "--", "-", client.resolveBridgePath(), "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
       expect(entry.args).not.toContain(path)
-      expect(fs.readFileSync(entry.args[0], "utf8")).toBe(source)
+      expect(fs.readFileSync(entryBridgePath(entry), "utf8")).toBe(source)
     }
   })
 }
@@ -51,8 +51,8 @@ test("a byte-identical workspace copy still uses the extracted bridge", async ()
   plant(path, embeddedSource)
   const { client } = await bundledClient(root)
   const [entry] = client.mcpEntriesForToolsFile("tools.json")
-  expect(entry.args[0]).not.toBe(path)
-  expect(entry.args[0].startsWith(fs.realpathSync(data))).toBe(true)
+  expect(entryBridgePath(entry)).not.toBe(path)
+  expect(entryBridgePath(entry).startsWith(fs.realpathSync(data))).toBe(true)
 })
 
 test("a separately symlinked adjacent bridge uses the embedded route", async () => {
@@ -142,7 +142,7 @@ for (const kind of ["foreign-owned", "other-writable", "directory"]) {
       restore.push(() => stat.mockRestore())
     }
     const [entry] = client.mcpEntriesForToolsFile("tools.json")
-    expect(entry.args[0]).not.toBe(adjacent)
-    expect(fs.readFileSync(entry.args[0], "utf8")).toBe(embeddedSource)
+    expect(entryBridgePath(entry)).not.toBe(adjacent)
+    expect(fs.readFileSync(entryBridgePath(entry), "utf8")).toBe(embeddedSource)
   })
 }

@@ -6,7 +6,7 @@ import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
 import { createHash } from "node:crypto"
 import { dirname, join } from "node:path"
-import { bridgeFixture, bundledClient, embeddedSource } from "./helpers/bridge-fixture"
+import { bridgeFixture, bundledClient, embeddedSource, entryBridgePath } from "./helpers/bridge-fixture"
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -449,15 +449,16 @@ test("stopping clears a temporary bridge and a later entry re-extracts", async (
   fs.mkdirSync(directory, { recursive: true })
   fs.chmodSync(directory, 0o777)
   await client.start()
-  const first = client.mcpEntriesForToolsFile("tools.json")[0].args[0]
+  const first = entryBridgePath(client.mcpEntriesForToolsFile("tools.json")[0])
   await client.stop()
   await client.stop()
   expect(fs.existsSync(first)).toBe(false)
   expect(client.resolvedBridgePath).toBeUndefined()
   expect(client.verifyResolvedBridge).toBeUndefined()
   expect(client.temporaryBridgeDirectory).toBeUndefined()
+  expect(client.bridgeVerificationStub).toBeUndefined()
   await client.start()
-  const next = client.mcpEntriesForToolsFile("tools.json")[0].args[0]
+  const next = entryBridgePath(client.mcpEntriesForToolsFile("tools.json")[0])
   expect(next).not.toBe(first)
   expect(fs.readFileSync(next, "utf8")).toBe(embeddedSource)
 })

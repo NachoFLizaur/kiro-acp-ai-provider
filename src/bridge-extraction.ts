@@ -1,8 +1,9 @@
-import { createHash, randomBytes } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { getXdgDataHome } from "./session-storage"
+import type { EmbeddedBridge } from "./bridge-launch"
 
 function checkDirectory(path: string, privateDirectory = false): void {
   const info = lstatSync(path)
@@ -146,9 +147,8 @@ function cleanupOldBridges(directory: string, current: string, legacy: string): 
  * Verify directories before atomically repairing regular files; verify() rechecks and repairs cached bytes.
  * Cleanup only regular stale files under verified parents; unsafe directories fall back or fail. Windows skips ownership and modes.
  */
-export function extractBridge(source: string): { path: string; verify: () => boolean; temporaryDirectory?: string; cleanup?: () => void } {
-  const bytes = Buffer.from(source)
-  const hash = createHash("sha256").update(bytes).digest("hex")
+export function extractBridge(source: EmbeddedBridge): { path: string; verify: () => boolean; temporaryDirectory?: string; cleanup?: () => void } {
+  const { bytes, sha256 } = source
   const failures: string[] = []
   const recordFailure = (path: string, error: unknown) => {
     const message = (error as Error).message
@@ -159,7 +159,7 @@ export function extractBridge(source: string): { path: string; verify: () => boo
     const files: string[] = []
     try {
       const directory = prepareDirectory(path, directories)
-      const bridge = join(directory, `mcp-bridge-${hash}.mjs`)
+      const bridge = join(directory, `mcp-bridge-${sha256}.mjs`)
       ensureBridge(bridge, bytes, () => files.push(bridge))
       cleanupOldBridges(directory, bridge, dirname(preferred))
       const verify = () => {

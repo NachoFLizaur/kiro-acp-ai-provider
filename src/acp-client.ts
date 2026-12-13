@@ -14,7 +14,7 @@ import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
-import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
+import { embeddedBridge } from "./bridge-launch"
 import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
@@ -387,6 +387,7 @@ export class ACPClient {
   private verifyResolvedBridge?: () => boolean
   private temporaryBridgeDirectory?: string
   private temporaryBridgeCleanup?: () => void
+  private bridgeVerificationStub?: string
 
   private readonly sessionToolsFiles = new Set<string>()
 
@@ -407,7 +408,9 @@ export class ACPClient {
       cwd: this.options.cwd,
       timeoutMs: this.limits.bridgeMs,
     })
-    return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env: [] }]
+    if (this.bridgeVerificationStub) entry.args.unshift("--input-type=module", "-e", this.bridgeVerificationStub, "--", "-")
+    const env = ["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS"].map(name => ({ name, value: "" }))
+    return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env }]
   }
 
   private sessionCreationLock: Promise<void> = Promise.resolve()
@@ -656,6 +659,7 @@ export class ACPClient {
       this.temporaryBridgeDirectory = undefined
       this.resolvedBridgePath = undefined
       this.verifyResolvedBridge = undefined
+      this.bridgeVerificationStub = undefined
       const cleanup = this.temporaryBridgeCleanup
       this.temporaryBridgeCleanup = undefined
       try { cleanup?.() } catch { /* best effort */ }
@@ -1227,18 +1231,21 @@ export class ACPClient {
         }
         if (info.isFile() && !info.isSymbolicLink() && trusted) {
           this.resolvedBridgePath = directPath
+          this.bridgeVerificationStub = undefined
           return directPath
         }
       }
     } catch { /* use the embedded bridge */ }
 
-    if (MCP_BRIDGE_SOURCE) {
+    const source = embeddedBridge()
+    if (source) {
       try {
-        const extracted = extractBridge(MCP_BRIDGE_SOURCE)
+        const extracted = extractBridge(source)
         this.resolvedBridgePath = extracted.path
         this.verifyResolvedBridge = extracted.verify
         this.temporaryBridgeDirectory = extracted.temporaryDirectory
         this.temporaryBridgeCleanup = extracted.cleanup
+        this.bridgeVerificationStub = source.stub
         return extracted.path
       } catch (error) {
         throw new KiroACPConnectionError((error as Error).message)

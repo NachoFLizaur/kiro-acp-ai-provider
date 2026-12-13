@@ -6,6 +6,10 @@ import { build as esbuild } from "esbuild"
 
 export const embeddedSource = "export const bridge = 'packaged bridge'"
 
+export function entryBridgePath(entry: { args: string[] }): string {
+  return entry.args[entry.args.indexOf("--tools") - 1]
+}
+
 export function bridgeFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "bridge-test-")))
   const previous = process.env.XDG_DATA_HOME
