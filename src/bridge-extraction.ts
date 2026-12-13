@@ -1,67 +1,10 @@
 import { randomBytes } from "node:crypto"
-import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { dirname, join } from "node:path"
+import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
 import { getXdgDataHome } from "./session-storage"
 import type { EmbeddedBridge } from "./bridge-launch"
-
-function checkDirectory(path: string, privateDirectory = false): void {
-  const info = lstatSync(path)
-  if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`${path}: not a real directory`)
-  if (process.platform === "win32") return
-  const uid = process.getuid!()
-  if (info.uid !== uid && (privateDirectory || info.uid !== 0)) throw new Error(`${path}: foreign owner`)
-  if ((info.mode & 0o022) !== 0 && (privateDirectory || (info.mode & 0o1000) === 0)) {
-    throw new Error(`${path}: group- or other-writable directory`)
-  }
-}
-
-function checkAncestors(path: string): void {
-  let current = path
-  for (;;) {
-    checkDirectory(current)
-    const parent = dirname(current)
-    if (parent === current) return
-    current = parent
-  }
-}
-
-function checkedLocation(path: string): { ancestor: string; missing: string[] } {
-  let existing = resolve(path)
-  const missing: string[] = []
-  for (;;) {
-    let canonical: string
-    try { canonical = realpathSync(existing) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-      const parent = dirname(existing)
-      if (parent === existing) throw error
-      missing.unshift(basename(existing))
-      existing = parent
-      continue
-    }
-    checkAncestors(canonical)
-    return { ancestor: canonical, missing }
-  }
-}
-
-function prepareDirectory(path: string, created: string[]): string {
-  try { checkDirectory(path, true) } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-  }
-  const { ancestor, missing } = checkedLocation(path)
-  let directory = ancestor
-  for (const component of missing) {
-    directory = join(directory, component)
-    mkdirSync(directory, { mode: 0o700 })
-    created.push(directory)
-    checkDirectory(directory, true)
-    if (process.platform !== "win32") chmodSync(directory, 0o700)
-  }
-  checkDirectory(directory, true)
-  if (process.platform !== "win32") chmodSync(directory, 0o700)
-  checkAncestors(directory)
-  return directory
-}
 
 function cleanupPaths(files: string[], directories: string[]): void {
   for (const file of files) {
@@ -158,7 +101,7 @@ export function extractBridge(source: EmbeddedBridge): { path: string; verify: (
   const attempt = (path: string, temporary: boolean, directories: string[] = []) => {
     const files: string[] = []
     try {
-      const directory = prepareDirectory(path, directories)
+      const directory = prepareDirectory(path)
       const bridge = join(directory, `mcp-bridge-${sha256}.mjs`)
       ensureBridge(bridge, bytes, () => files.push(bridge))
       cleanupOldBridges(directory, bridge, dirname(preferred))
