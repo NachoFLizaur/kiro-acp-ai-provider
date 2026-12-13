@@ -789,7 +789,6 @@ function imageFollowUpText(toolResults: Array<{ toolName: string; result: string
 // ---------------------------------------------------------------------------
 // Debounce timer duration for batching parallel tool calls (ms)
 // ---------------------------------------------------------------------------
-const TOOL_CALL_DEBOUNCE_MS = 100
 
 // ---------------------------------------------------------------------------
 // KiroACPLanguageModel
@@ -863,7 +862,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Per-session tools file paths. Each ACP session gets its own file
    * so concurrent sessions don't overwrite each other's tool definitions.
    */
-  private sessionToolsFiles = new Map<string, { filePath: string; toolNames: string }>()
+  private sessionToolsFiles = new Map<string, { filePath: string; toolNames: string; generation?: string }>()
 
   /**
    * Per-session state for prompts paused waiting for tool results.
@@ -923,9 +922,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    */
   private async ensureClient(toolsFilePath?: string): Promise<void> {
     await this.client.withEnsureClientLock(async () => {
-      // If client was started without tools (e.g., title generation) and now
-      // we have tools, restart it so the MCP bridge gets the correct config.
-      if (this.client.isRunning() && toolsFilePath && this.client.startedToolless) {
+      // Legacy clients restart when adding tools; v3 binds its bridge per session without a process restart.
+      if (this.client.isRunning() && toolsFilePath && this.client.startedToolless && !engineFor(this.client).scopedTools) {
         await this.client.stop()
         this.client.startedToolless = false
         this.initPromise = null
@@ -956,13 +954,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     })
   }
 
-  /**
-   * Create a new ACP session for this doStream() call.
-   *
-   * Each doStream() gets a fresh session with its own tools file.
-   * With affinity, tries to resume a persisted session first.
-   * Without affinity (subagent calls), always creates fresh.
-   */
+  // Reuse an idle v3 bridge for affinity; otherwise load the saved session or create a fresh one.
   private async acquireSession(
     tools?: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
     affinityId?: string,
@@ -971,10 +963,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined
     let toolNames = ""
-    if (tools && tools.length > 0) {
+    const scoped = engineFor(this.client).scopedTools
+    const generation = scoped ? randomBytes(16).toString("hex") : undefined
+    const prior = scoped && affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : undefined
+    const previousId = scoped && affinityId && prior?.agentName === this.storedAgentName() ? this.config.sessionId ?? prior?.kiroSessionId : undefined
+    if (previousId) this.client.assertSessionIdle(previousId)
+    const previousPath = previousId ? this.client.getSessionToolsFilePath(previousId) : undefined
+    if ((tools && tools.length > 0) || previousPath) {
       const streamId = randomBytes(4).toString("hex")
-      toolsFilePath = this.client.createSessionToolsFilePath(streamId)
-      toolNames = this.writeToolsToFile(toolsFilePath, tools)
+      toolsFilePath = previousPath ?? this.client.createSessionToolsFilePath(streamId)
+      toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation)
     }
 
     await this.ensureClient(toolsFilePath)
@@ -986,7 +984,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // Validate the tools file has all expected definitions and correct IPC wiring
     if (toolsFilePath && tools && tools.length > 0) {
-      this.ensureToolsFileReady(toolsFilePath, tools)
+      this.ensureToolsFileReady(toolsFilePath, tools, generation)
     }
 
     // Try loading an existing session (affinity-based).
@@ -999,23 +997,27 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // our optional mapping. Runtime profile proof still applies to every load.
     if (this.config.sessionId) {
       try {
-        const loaded = await this.client.loadSession(this.config.sessionId, toolsFilePath)
+        const loaded = (scoped ? this.client.getResidentSession(this.config.sessionId) : undefined) ?? await this.client.loadSession(this.config.sessionId, toolsFilePath)
         const sessionId = loaded.sessionId || this.config.sessionId
         if (!loaded.sessionId) loaded.sessionId = sessionId
-        if (toolsFilePath) this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames })
+        if (toolsFilePath) {
+          toolsFilePath = (scoped ? this.client.getSessionToolsFilePath(sessionId) : undefined) ?? toolsFilePath
+          this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, ...(generation !== undefined ? { generation } : {}) })
+        }
         persistSession(this.client.getCwd(), sessionId, affinityId, agentName)
         return { session: loaded, created: false }
       } catch (err) {
         // Only an isolation refusal permits replacing the explicit session.
         // Database, protocol and transport failures retain their original error.
-        if (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation") throw err
+        if (!scoped && (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation")) throw err
         replacedSessionId = this.config.sessionId
-        await this.client.stop()
-        if (toolsFilePath && tools) toolNames = this.writeToolsToFile(toolsFilePath, tools)
-        await this.ensureClient(toolsFilePath)
-        if (toolsFilePath) {
-          this.ensureIpcPortInToolsFile(toolsFilePath)
-          if (tools) this.ensureToolsFileReady(toolsFilePath, tools)
+        if (scoped) {
+          if (toolsFilePath) { toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex")); toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation) }
+        } else {
+          await this.client.stop()
+          if (toolsFilePath && tools) toolNames = this.writeToolsToFile(toolsFilePath, tools)
+          await this.ensureClient(toolsFilePath)
+          if (toolsFilePath) { this.ensureIpcPortInToolsFile(toolsFilePath); if (tools) this.ensureToolsFileReady(toolsFilePath, tools) }
         }
       }
     } else if (affinityId) {
@@ -1025,18 +1027,23 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
       if (persisted && compatible) {
         try {
-          const session = await this.client.loadSession(persisted.kiroSessionId, toolsFilePath)
+          const session = (scoped ? this.client.getResidentSession(persisted.kiroSessionId) : undefined) ?? await this.client.loadSession(persisted.kiroSessionId, toolsFilePath)
           const sessionId = session.sessionId || persisted.kiroSessionId
           if (!session.sessionId) session.sessionId = sessionId
           if (session) {
             if (toolsFilePath) {
-              this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames })
+              toolsFilePath = (scoped ? this.client.getSessionToolsFilePath(sessionId) : undefined) ?? toolsFilePath
+              this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames, ...(generation !== undefined ? { generation } : {}) })
             }
             persistSession(this.client.getCwd(), sessionId, affinityId, agentName)
             return { session, created: false }
           }
         } catch (err: unknown) {
           if (err instanceof KiroACPConnectionError && err.reason === "agent-isolation") throw err
+          if (scoped && toolsFilePath) {
+            toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
+            toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation)
+          }
           // Fall through to create new session
         }
       }
@@ -1052,7 +1059,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (toolsFilePath) {
-      this.sessionToolsFiles.set(session.sessionId, { filePath: toolsFilePath, toolNames })
+      toolsFilePath = (scoped ? this.client.getSessionToolsFilePath(session.sessionId) : undefined) ?? toolsFilePath
+      this.sessionToolsFiles.set(session.sessionId, { filePath: toolsFilePath, toolNames, ...(generation !== undefined ? { generation } : {}) })
     }
 
     if (affinityId) {
@@ -1186,6 +1194,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private writeToolsToFile(
     toolsFilePath: string,
     tools: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
+    generation?: string,
   ): string {
     const newTools: MCPToolDefinition[] = tools
       .filter((tool): tool is LanguageModelV3FunctionTool => tool.type === "function")
@@ -1204,6 +1213,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       cwd: this.client.getCwd(),
       ...(ipcPort != null ? { ipcPort } : {}),
       ...(ipcSecret ? { ipcSecret } : {}),
+      ...(engineFor(this.client).scopedTools ? { refreshOnCall: true, laneGeneration: generation } : {}),
     }
     writeTrackedToolsFile(this.client, toolsFilePath, JSON.stringify(toolsData, null, 2))
     return toolNames
@@ -1238,11 +1248,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private ensureToolsFileReady(
     toolsFilePath: string,
     tools: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
+    generation?: string,
   ): void {
     const validate = (): { ok: boolean; reason?: string } => {
       try {
         const raw = readFileSync(toolsFilePath, "utf-8")
         const parsed = JSON.parse(raw) as MCPToolsFile
+        if (generation !== undefined && parsed.laneGeneration !== generation) return { ok: false, reason: "lane generation mismatch" }
 
         const expectedNames = tools
           .filter((tool): tool is LanguageModelV3FunctionTool => tool.type === "function")
@@ -1275,7 +1287,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (first.ok) return
 
     // One repair attempt — rewrite the entire file
-    this.writeToolsToFile(toolsFilePath, tools)
+    this.writeToolsToFile(toolsFilePath, tools, generation)
 
     const second = validate()
     if (!second.ok) {
@@ -2091,6 +2103,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.promptAborts.set(sessionId, promptAbort)
     const hostSessionId = options.headers?.["x-opencode-session-id"]
     const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
+    const laneGeneration = this.sessionToolsFiles.get(sessionId)?.generation
     const trackedTurn = !this.sideSessions.has(sessionId) && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
           this.discardedTurns.add(promptAbort)
@@ -2103,7 +2116,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             ipc?.retireCall(callId)
             ipc?.cancelToolCall(callId)
           }
-          if (laneId) laneRouter?.cancel(laneId)
+          if (laneId) {
+            if (laneGeneration !== undefined) laneRouter?.cancel(laneId, laneGeneration)
+            else laneRouter?.cancel(laneId)
+          }
           else laneRouter?.unregister(sessionId, onToolCall)
           const pending = this.pendingTurns.get(sessionId)
           const ownsPending = pending?.promptAbort === promptAbort
@@ -2190,6 +2206,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       await writer.close()
     }
 
+    const announcedHostCalls = new Set<string>()
+    let boundaryCalls = 0
+    // Match this response's boundary to admitted host calls; loader-only boundaries never flush a later response.
+    const flushAtBoundary = (): void => {
+      if (!boundaryCalls || bufferedToolCalls.length < boundaryCalls || streamClosed) return
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = null
+      queueMicrotask(() => { void flushToolCalls() })
+    }
+
     const onToolCall = (pendingCall: PendingToolCall): void => {
       if (!this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       trackedTurn?.calls.add(pendingCall.callId)
@@ -2209,15 +2235,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       debounceTimer = setTimeout(() => {
         debounceTimer = null
         void flushToolCalls()
-      }, TOOL_CALL_DEBOUNCE_MS)
+      }, engineFor(this.client).toolDebounceMs)
+      flushAtBoundary()
     }
 
     const onUpdate = (update: SessionUpdate): void => {
+      const meta = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
+      if (engineFor(this.client).scopedTools && update.sessionUpdate === "session_info_update" && meta?.kind === "context_usage" &&
+        !("breakdown" in meta) && !streamClosed) {
+        boundaryCalls = announcedHostCalls.size || bufferedToolCalls.length
+        announcedHostCalls.clear()
+        flushAtBoundary()
+      }
       if (update.sessionUpdate === "tool_call") {
         const { toolCallId, toolName, args: cleanArgs } = parseToolCallNotification(
           update as Record<string, unknown>,
         )
-        if (toolCallId && toolName) laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs)
+        if (toolCallId && toolName) {
+          if (engineFor(this.client).scopedTools && options.tools?.some(tool => tool.type === "function" && tool.name === toolName)) announcedHostCalls.add(toolCallId)
+          laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs)
+        }
       }
       if (streamClosed) {
         if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
@@ -2628,7 +2665,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     })
 
     const laneRouter = this.client.getLaneRouter()
-    laneRouter?.register(sessionId, onToolCall, this.sessionToolsFiles.get(sessionId)?.filePath)
+    const lane = this.sessionToolsFiles.get(sessionId)
+    if (lane?.generation !== undefined) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation)
+    else laneRouter?.register(sessionId, onToolCall, lane?.filePath)
 
     // Start the prompt after stream infrastructure is ready so onUpdate
     // can receive synchronous callbacks from client.prompt().

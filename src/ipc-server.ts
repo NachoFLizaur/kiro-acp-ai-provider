@@ -24,6 +24,7 @@ export interface PendingToolCall {
   toolName: string
   args: Record<string, unknown>
   laneId?: string
+  laneGeneration?: string
 }
 
 /** Content block for IPC transport — text or image. */
@@ -299,7 +300,7 @@ class IPCServerImpl implements IPCServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    let body: { callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string }
+    let body: { callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string; laneGeneration?: string }
     try {
       const raw = await readBody(req)
       body = JSON.parse(raw) as typeof body
@@ -364,7 +365,9 @@ class IPCServerImpl implements IPCServer {
     }
     res.once("close", release)
 
-    const pendingCall: PendingToolCall = { callId, toolName, args, ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}) }
+    const pendingCall: PendingToolCall = { callId, toolName, args, ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}),
+      ...(typeof body.laneGeneration === "string" ? { laneGeneration: body.laneGeneration } : {}),
+    }
     if (res.destroyed || req.socket.destroyed) release()
     else this.laneRouter.route(pendingCall)
 

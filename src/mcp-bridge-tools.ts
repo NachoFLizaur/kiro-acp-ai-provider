@@ -20,5 +20,8 @@ export interface MCPToolsFile {
   cwd?: string
   ipcPort?: number
   ipcSecret?: string
+  /** Reload definitions immediately before calls on a persistent bridge. */
+  refreshOnCall?: boolean
+  /** Snapshot the current turn before asynchronous IPC; omitted by legacy bridges. */
+  laneGeneration?: string
 }
-

@@ -416,6 +416,7 @@ export class ACPClient {
   private kiroVersion = "unknown"
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
+  private readonly sessionBridgePaths = new Map<string, string>()
 
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
@@ -840,6 +841,7 @@ export class ACPClient {
     this.availableTools = []
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
+    this.sessionBridgePaths.clear()
     this.v3Sessions.clear()
     this.compatibilityObserver = undefined
     this.v3StartupReady = false
@@ -885,7 +887,7 @@ export class ACPClient {
     return { ...this.options, cwd: this.privateSessionDirectory?.directory ?? this.options.cwd }
   }
 
-  private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
+  private async sendNewSession(mcpServers: AcpStdioMcpServer[] = [], toolsFilePath?: string): Promise<ACPSession> {
     this.assertV3Started()
     const scoped = engineFor(this).scopedTools
     const ticket = scoped ? this.v3Sessions.beginCreation() : undefined
@@ -901,6 +903,7 @@ export class ACPClient {
       const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, false, ticket) : undefined
       if (!scoped) this.verifySessionAgent(session)
       registration = entry
+      if (entry && toolsFilePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, toolsFilePath)
       if (entry) this.v3Sessions.complete(entry, session)
       else engineFor(this).checkSessionMode(session, this.options)
       this.sessionMcpEntries.set(sessionId, mcpServers)
@@ -923,12 +926,19 @@ export class ACPClient {
   // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
     this.assertV3Started()
-    const mcpServers: AcpStdioMcpServer[] = toolsFilePath
+    this.assertSessionIdle(sessionId)
+    const previousPath = engineFor(this).scopedTools ? this.sessionBridgePaths.get(sessionId) : undefined
+    const effectivePath = previousPath ?? toolsFilePath
+    if (previousPath && toolsFilePath && previousPath !== toolsFilePath) {
+      const bytes = readFileSync(toolsFilePath, "utf8")
+      writeTrackedToolsFile(this, previousPath, bytes, this.sessionToolsFiles.has(previousPath))
+    }
+    const mcpServers: AcpStdioMcpServer[] = previousPath ? (this.sessionMcpEntries.get(sessionId) ?? []) : toolsFilePath
       ? this.mcpEntriesForToolsFile(toolsFilePath)
       : (this.sessionMcpEntries.get(sessionId) ?? [])
     const scoped = engineFor(this).scopedTools
-    if (scoped && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
     const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, true) : undefined
+    if (entry && effectivePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, effectivePath)
     try {
       const result = await this.sendRequest("session/load", engineFor(this).loadParams(sessionId, this.sessionOptions(), mcpServers))
       const session = result as ACPSession
@@ -1030,6 +1040,17 @@ export class ACPClient {
     return this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId) ? this.v3Sessions.get(sessionId)?.session : undefined
   }
 
+  /** Refuse a busy v3 turn before any bridge tools-file refresh; legacy sessions retain their existing path. */
+  assertSessionIdle(sessionId: string): void {
+    if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
+  }
+
+  /** Read the retained tools path only for an idle, ready v3 session. */
+  getSessionToolsFilePath(sessionId: string): string | undefined {
+    return engineFor(this).scopedTools && this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId)
+      ? this.sessionBridgePaths.get(sessionId) : undefined
+  }
+
   /** Close a registered v3 session and forget its local state, even when Kiro refuses the close. */
   async closeSession(sessionId: string): Promise<void> {
     if (!engineFor(this).scopedTools || !this.v3Sessions.close(sessionId)) return
@@ -1046,6 +1067,7 @@ export class ACPClient {
     this.promptTokens.delete(sessionId)
     this.metadata.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
+    this.sessionBridgePaths.delete(sessionId)
     this.sessionTools.delete(sessionId)
     this.availableTools = [...this.sessionTools.values()].flat()
   }
@@ -1468,7 +1490,7 @@ export class ACPClient {
 
     try {
       await previousLock
-      return await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath))
+      return await this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
     } finally {
       releaseLock!()
     }

@@ -7,6 +7,7 @@ export { KiroModeError } from "./acp-errors"
 export interface KiroEngine {
   readonly id: "v2" | "v3"
   readonly scopedTools: boolean
+  readonly toolDebounceMs: number
   checkInitialize(result: unknown): string | undefined
   newSessionParams(options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   loadParams(sessionId: string, options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
@@ -27,6 +28,7 @@ export interface KiroEngine {
 export const v2Engine: KiroEngine = {
   id: "v2",
   scopedTools: false,
+  toolDebounceMs: 100,
   checkInitialize(result) {
     if (!result || typeof result !== "object" || !("agentInfo" in result)) {
       return "Invalid response from initialize: missing agentInfo"
@@ -92,6 +94,7 @@ export function checkInlineSessionMode(session: ACPSession, expected: string): v
 export const v3Engine: KiroEngine = {
   id: "v3",
   scopedTools: true,
+  toolDebounceMs: 1500,
   checkInitialize(result) {
     // Inspect the initialize reply before probing; malformed replies or missing operations always refuse v3 startup.
     if (!record(result) || result.protocolVersion !== 1 || !record(result.agentCapabilities)) {

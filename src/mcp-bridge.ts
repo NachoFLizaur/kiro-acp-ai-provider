@@ -13,6 +13,8 @@ import { createInterface } from "node:readline"
 import * as fs from "node:fs"
 import * as http from "node:http"
 import { randomBytes } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
+import { basename, dirname } from "node:path"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { ToolExecuteResponse } from "./ipc-server"
 import { deriveToolTimeLimits } from "./tool-time-limit"
@@ -178,7 +180,7 @@ class MCPBridgeServer {
   private readonly inFlight = new Map<number | string, AbortController>()
 
   constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
-    private readonly timeoutMs = deriveToolTimeLimits().bridgeMs) {
+    private readonly timeoutMs = deriveToolTimeLimits().bridgeMs, private readonly refreshOnCall = false, private laneGeneration?: string) {
     this.tools = tools
     this.cwd = cwd
     this.toolsPath = toolsPath
@@ -270,7 +272,8 @@ class MCPBridgeServer {
       const raw = fs.readFileSync(this.toolsPath, "utf-8")
       const parsed = JSON.parse(raw) as MCPToolsFile
       if (Array.isArray(parsed.tools)) {
-        this.tools = parsed.tools
+        if (this.refreshOnCall) this.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
+        else this.tools = parsed.tools
       }
       if (parsed.ipcPort !== undefined) {
         this.ipcPort = parsed.ipcPort
@@ -278,6 +281,7 @@ class MCPBridgeServer {
       if (parsed.ipcSecret !== undefined) {
         this.ipcSecret = parsed.ipcSecret
       }
+      if (this.refreshOnCall) this.laneGeneration = typeof parsed.laneGeneration === "string" ? parsed.laneGeneration : undefined
     } catch (err) {
       log("warn", `Failed to re-read tools file on tools/list: ${err}`)
     }
@@ -305,6 +309,11 @@ class MCPBridgeServer {
       }
     }
 
+    // Refresh before validation and asynchronous dispatch; an unreadable current file refuses persistent calls.
+    if (this.refreshOnCall && !this.reloadToolsFile()) return {
+      jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Current tool definitions are unavailable" },
+    }
+
     const toolName = params.name
     const toolArgs = params.arguments ?? {}
 
@@ -319,10 +328,21 @@ class MCPBridgeServer {
       }
     }
 
-    return this.delegateToIPC(request.id, toolName, toolArgs)
+    return this.delegateToIPC(request.id, toolName, toolArgs, this.refreshOnCall ? this.laneGeneration : undefined)
+  }
+
+  private reloadToolsFile(): boolean {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.toolsPath, "utf8")) as MCPToolsFile
+      if (!Array.isArray(parsed.tools)) return false
+      this.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
+      this.laneGeneration = typeof parsed.laneGeneration === "string" ? parsed.laneGeneration : undefined
+      return true
+    } catch { return false }
   }
 
   updateTools(tools: MCPToolDefinition[], ipcPort?: number, ipcSecret?: string): void {
+    const changed = !this.refreshOnCall || !isDeepStrictEqual(this.tools, tools)
     this.tools = tools
     if (ipcPort !== undefined) {
       this.ipcPort = ipcPort
@@ -330,8 +350,10 @@ class MCPBridgeServer {
     if (ipcSecret !== undefined) {
       this.ipcSecret = ipcSecret
     }
-    log("info", `Updated tool list: ${tools.length} tool(s)${ipcPort ? ` (ipcPort: ${ipcPort})` : ""}`)
-    sendNotification("notifications/tools/list_changed", {})
+    if (changed) {
+      log("info", `Updated tool list: ${tools.length} tool(s)${ipcPort ? ` (ipcPort: ${ipcPort})` : ""}`)
+      sendNotification("notifications/tools/list_changed", {})
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -376,6 +398,7 @@ class MCPBridgeServer {
     requestId: number | string,
     toolName: string,
     args: Record<string, unknown>,
+    laneGeneration?: string,
   ): Promise<JsonRpcResponse | null> {
     if (!this.ipcPort) {
       return {
@@ -394,6 +417,7 @@ class MCPBridgeServer {
     }
 
     const controller = new AbortController()
+    const port = this.ipcPort, secret = this.ipcSecret
     this.inFlight.set(requestId, controller)
     try {
       if (!this.ipcHealthy) {
@@ -420,10 +444,12 @@ class MCPBridgeServer {
 
       // Blocks until the harness executes the tool
       const response = await httpPost(
-        `http://127.0.0.1:${this.ipcPort}/tool/pending`,
-        { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args, laneId: this.toolsPath },
+        `http://127.0.0.1:${this.refreshOnCall ? port : this.ipcPort}/tool/pending`,
+        { callId: `${BRIDGE_ID}-${++globalCallCounter}`, toolName, args, laneId: this.toolsPath,
+          ...(laneGeneration !== undefined ? { laneGeneration } : {}),
+        },
         this.timeoutMs,
-        this.ipcSecret,
+        this.refreshOnCall ? secret : this.ipcSecret,
         controller.signal,
       )
       if (controller.signal.aborted) return null
@@ -501,11 +527,12 @@ function sendNotification(method: string, params: unknown): void {
 // File watcher for tool definitions
 // ---------------------------------------------------------------------------
 
-function watchToolsFile(toolsPath: string, server: MCPBridgeServer): void {
+function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false): void {
   try {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
-    fs.watch(toolsPath, () => {
+    fs.watch(persistent ? dirname(toolsPath) : toolsPath, (_event, filename) => {
+      if (persistent && filename !== null && String(filename) !== basename(toolsPath)) return
       if (debounceTimer) clearTimeout(debounceTimer)
       debounceTimer = setTimeout(() => {
         try {
@@ -543,9 +570,9 @@ async function main(): Promise<void> {
   const toolsFile = loadToolsFile(toolsPath)
   const effectiveCwd = toolsFile.cwd ?? cwd
 
-  const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret, timeoutMs)
+  const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret, timeoutMs, toolsFile.refreshOnCall === true, toolsFile.laneGeneration)
 
-  watchToolsFile(toolsPath, server)
+  watchToolsFile(toolsPath, server, toolsFile.refreshOnCall === true)
 
   const rl = createInterface({ input: process.stdin })
 
