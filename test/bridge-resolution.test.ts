@@ -1,161 +1,148 @@
-import { describe, test, expect, afterEach } from "bun:test"
-import { mkdirSync, writeFileSync, rmSync } from "node:fs"
-import { join } from "node:path"
-import { tmpdir } from "node:os"
-import { randomBytes } from "node:crypto"
-import { ACPClient } from "../src/acp-client"
+import { afterEach, expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
+import { join, dirname } from "node:path"
+import { bridgeFixture, bundledClient, embeddedSource } from "./helpers/bridge-fixture"
 
-// ---------------------------------------------------------------------------
-// Tests for bridge resolution: findBridgeInAncestors() and Strategy 5 helpers
-//
-// findBridgeInAncestors() and resolveBridgePath() are private methods.
-// We test them via type casting to `any`, consistent with other tests.
-// ---------------------------------------------------------------------------
+const restore: (() => void)[] = []
+afterEach(() => { for (const cleanup of restore.splice(0).reverse()) cleanup() })
 
-/** Create a unique temp directory for each test. */
-function makeTempDir(): string {
-  const dir = join(tmpdir(), `bridge-test-${randomBytes(6).toString("hex")}`)
-  mkdirSync(dir, { recursive: true })
-  return dir
+function fixture() {
+  const value = bridgeFixture()
+  restore.push(value.cleanup)
+  return value
 }
 
-/** Create a fake mcp-bridge.mjs at the standard node_modules path. */
-function plantBridge(baseDir: string): string {
-  const bridgePath = join(
-    baseDir,
-    "node_modules",
-    "kiro-acp-ai-provider",
-    "dist",
-    "mcp-bridge.mjs",
-  )
-  mkdirSync(join(baseDir, "node_modules", "kiro-acp-ai-provider", "dist"), {
-    recursive: true,
-  })
-  writeFileSync(bridgePath, "// fake bridge")
-  return bridgePath
+function plant(path: string, source = "throw new Error('untrusted bridge')") {
+  fs.mkdirSync(dirname(path), { recursive: true })
+  fs.writeFileSync(path, source)
 }
 
-describe("findBridgeInAncestors", () => {
-  const tempDirs: string[] = []
-
-  afterEach(() => {
-    for (const dir of tempDirs) {
-      try {
-        rmSync(dir, { recursive: true, force: true })
-      } catch {
-        /* best-effort cleanup */
-      }
-    }
-    tempDirs.length = 0
-  })
-
-  /** Helper to access private methods on ACPClient. */
-  function getPrivate(client: ACPClient) {
-    return client as any
-  }
-
-  test("finds bridge in direct node_modules", () => {
-    const root = makeTempDir()
-    tempDirs.push(root)
-
-    const expectedPath = plantBridge(root)
-
-    const client = new ACPClient({ cwd: root })
-    const result = getPrivate(client).findBridgeInAncestors(root)
-
-    expect(result).toBe(expectedPath)
-  })
-
-  test("finds bridge in ancestor's node_modules", () => {
-    const grandparent = makeTempDir()
-    tempDirs.push(grandparent)
-
-    // Plant bridge in grandparent
-    const expectedPath = plantBridge(grandparent)
-
-    // Create nested child directories (no bridge here)
-    const child = join(grandparent, "packages", "my-app")
-    mkdirSync(child, { recursive: true })
-
-    const client = new ACPClient({ cwd: child })
-    const result = getPrivate(client).findBridgeInAncestors(child)
-
-    expect(result).toBe(expectedPath)
-  })
-
-  test("returns undefined when bridge is not found", () => {
-    const root = makeTempDir()
-    tempDirs.push(root)
-
-    // Empty directory — no node_modules at all
-    const client = new ACPClient({ cwd: root })
-    const result = getPrivate(client).findBridgeInAncestors(root)
-
-    expect(result).toBeUndefined()
-  })
-
-  test("respects maxDepth limit", () => {
-    const root = makeTempDir()
-    tempDirs.push(root)
-
-    // Plant bridge at root
-    plantBridge(root)
-
-    // Create a deeply nested directory (deeper than maxDepth=2)
-    const deep = join(root, "a", "b", "c", "d")
-    mkdirSync(deep, { recursive: true })
-
-    const client = new ACPClient({ cwd: deep })
-
-    // With maxDepth=2, should NOT find bridge 4 levels up
-    const notFound = getPrivate(client).findBridgeInAncestors(deep, 2)
-    expect(notFound).toBeUndefined()
-
-    // With default maxDepth (10), should find it
-    const found = getPrivate(client).findBridgeInAncestors(deep)
-    expect(found).toBeDefined()
-  })
-
-  test("finds bridge in Bun .bun cache directory", () => {
-    const root = makeTempDir()
-    tempDirs.push(root)
-
-    // Simulate Bun's .bun cache structure
-    const bunCacheEntry = join(
-      root,
-      "node_modules",
-      ".bun",
-      "kiro-acp-ai-provider@1.7.1",
-      "node_modules",
-      "kiro-acp-ai-provider",
-      "dist",
-    )
-    mkdirSync(bunCacheEntry, { recursive: true })
-    const bridgePath = join(bunCacheEntry, "mcp-bridge.mjs")
-    writeFileSync(bridgePath, "// fake bridge in bun cache")
-
-    const client = new ACPClient({ cwd: root })
-    const result = getPrivate(client).findBridgeInAncestors(root)
-
-    expect(result).toBe(bridgePath)
-  })
-})
-
-describe("Strategy 5 — XDG bridge extraction", () => {
-  test("resolveBridgePath throws when bridge cannot be found", () => {
-    // Use a temp dir with no node_modules — all strategies should fail
-    const root = join(tmpdir(), `no-bridge-${randomBytes(6).toString("hex")}`)
-    mkdirSync(root, { recursive: true })
-
-    try {
-      const client = new ACPClient({ cwd: root })
-      const priv = client as any
-
-      expect(() => priv.resolveBridgePath()).toThrow(
-        "Could not find mcp-bridge.mjs",
-      )
-    } finally {
-      rmSync(root, { recursive: true, force: true })
+for (const source of [null, embeddedSource]) for (const location of ["cwd", "cache", "ancestor", "executable"]) {
+  test(`never loads a workspace bridge from ${location}, embedded: ${source !== null}`, async () => {
+    const { root, data } = fixture()
+    const cwd = join(root, "workspace", "child")
+    fs.mkdirSync(cwd, { recursive: true })
+    const base = location === "ancestor" ? dirname(cwd) : location === "executable" ? join(root, "bin") : cwd
+    const path = location === "cache"
+      ? join(base, "node_modules", ".bun", "kiro-acp-ai-provider@1.7.1", "node_modules", "kiro-acp-ai-provider", "dist", "mcp-bridge.mjs")
+      : join(base, "node_modules", "kiro-acp-ai-provider", "dist", "mcp-bridge.mjs")
+    plant(path)
+    const argv0 = process.argv[0]
+    process.argv[0] = join(root, "bin", "child", "host")
+    restore.push(() => { process.argv[0] = argv0 })
+    const { client } = await bundledClient(root, source, { cwd })
+    if (source === null) {
+      expect(() => client.mcpEntriesForToolsFile("tools.json")).toThrow("No mcp-bridge.mjs next to the SDK module and no embedded bridge source")
+      expect(() => client.mcpEntriesForToolsFile("tools.json")).toThrow("Build or reinstall kiro-acp-ai-provider")
+    } else {
+      const [entry] = client.mcpEntriesForToolsFile("tools.json")
+      expect(entry.command).toBe("node")
+      expect(entry.args[0].startsWith(fs.realpathSync(data))).toBe(true)
+      expect(entry.args).toEqual([client.resolveBridgePath(), "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
+      expect(entry.args).not.toContain(path)
+      expect(fs.readFileSync(entry.args[0], "utf8")).toBe(source)
     }
   })
+}
+
+test("a byte-identical workspace copy still uses the extracted bridge", async () => {
+  const { root, data } = fixture()
+  const path = join(root, "node_modules", "kiro-acp-ai-provider", "dist", "mcp-bridge.mjs")
+  plant(path, embeddedSource)
+  const { client } = await bundledClient(root)
+  const [entry] = client.mcpEntriesForToolsFile("tools.json")
+  expect(entry.args[0]).not.toBe(path)
+  expect(entry.args[0].startsWith(fs.realpathSync(data))).toBe(true)
 })
+
+test("a separately symlinked adjacent bridge uses the embedded route", async () => {
+  const { root } = fixture()
+  const { client, adjacent } = await bundledClient(root)
+  const target = join(root, "acceptable-elsewhere.mjs")
+  fs.writeFileSync(target, embeddedSource); fs.chmodSync(target, 0o644)
+  fs.symlinkSync(target, adjacent)
+  const path = client.resolveBridgePath()
+  expect(path).not.toBe(adjacent)
+  expect(fs.readFileSync(path, "utf8")).toBe(embeddedSource)
+  expect(fs.readFileSync(target, "utf8")).toBe(embeddedSource)
+})
+
+for (const format of ["esm", "cjs"] as const) {
+  test(`${format} caches the adjacent bridge and module checks`, async () => {
+    const { root } = fixture()
+    const { client, adjacent, modulePath } = await bundledClient(root, embeddedSource, { format })
+    plant(adjacent)
+    fs.chmodSync(adjacent, 0o600)
+    const stat = spyOn(format === "cjs" ? require("node:fs") : fs, "statSync")
+    const lstat = spyOn(format === "cjs" ? require("node:fs") : fs, "lstatSync")
+    restore.push(() => { stat.mockRestore(); lstat.mockRestore() })
+    const expected = [adjacent, "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)]
+    expect(client.mcpEntriesForToolsFile("tools.json")[0].args).toEqual(expected)
+    expect(client.mcpEntriesForToolsFile("tools.json")[0].args).toEqual(expected)
+    expect(lstat.mock.calls.filter(([path]) => path === adjacent)).toHaveLength(1)
+    if (process.platform !== "win32") expect(stat.mock.calls.filter(([path]) => path === modulePath)).toHaveLength(1)
+  })
+}
+
+for (const kind of ["stricter-module", "shared-group", "different-group", "module-owner", "current-owner", "root-owner", "module-directory"]) {
+  test.skipIf(process.platform === "win32")(`adjacent bridge permissions match the executing module: ${kind}`, async () => {
+    const { root } = fixture()
+    const { client, adjacent, modulePath } = await bundledClient(root)
+    plant(adjacent)
+    fs.chmodSync(adjacent, 0o664)
+    fs.chmodSync(modulePath, kind === "stricter-module" ? 0o644 : 0o664)
+    const original = fs.statSync
+    const originalLstat = fs.lstatSync
+    const transform = (path: fs.PathLike, info: fs.Stats) => {
+      const values = kind === "different-group" && String(path) === adjacent ? { gid: info.gid + 1 }
+        : kind === "module-owner" && [adjacent, modulePath].includes(String(path)) ? { uid: process.getuid!() + 1 }
+        : kind === "current-owner" && String(path) === modulePath ? { uid: process.getuid!() + 1 }
+        : kind === "root-owner" && String(path) === adjacent ? { uid: 0 }
+        : kind === "module-directory" && String(path) === modulePath ? { isFile: () => false } : {}
+      return Object.assign(Object.create(Object.getPrototypeOf(info)), info, values)
+    }
+    const stat = spyOn(fs, "statSync").mockImplementation(((path: fs.PathLike, ...args: any[]) => transform(path, Reflect.apply(original, fs, [path, ...args]))) as typeof fs.statSync)
+    const lstat = spyOn(fs, "lstatSync").mockImplementation(((path: fs.PathLike, ...args: any[]) => transform(path, Reflect.apply(originalLstat, fs, [path, ...args]))) as typeof fs.lstatSync)
+    restore.push(() => { stat.mockRestore(); lstat.mockRestore() })
+    const entry = client.mcpEntriesForToolsFile("tools.json")[0]
+    expect(entry.command).toBe("node")
+    if (["shared-group", "module-owner", "current-owner", "root-owner"].includes(kind)) {
+      expect(entry.args).toEqual([adjacent, "--tools", "tools.json", "--timeout-ms", String(client.toolTimeLimits.bridgeMs)])
+    } else {
+      const path = entry.args[entry.args.indexOf("--tools") - 1]
+      expect(path).not.toBe(adjacent)
+      expect(fs.readFileSync(path, "utf8")).toBe(embeddedSource)
+    }
+  })
+}
+
+test("never resolves an adjacent bridge from a compiled Bun module path", async () => {
+  const { root } = fixture()
+  const { client, adjacent } = await bundledClient(join(root, "$bunfs"))
+  plant(adjacent)
+  const { args } = client.mcpEntriesForToolsFile("tools.json")[0]
+  const path = args[args.indexOf("--tools") - 1]
+  expect(path).not.toBe(adjacent)
+  expect(fs.readFileSync(path, "utf8")).toBe(embeddedSource)
+})
+
+for (const kind of ["foreign-owned", "other-writable", "directory"]) {
+  test.skipIf(process.platform === "win32")(`does not trust an ${kind} adjacent bridge`, async () => {
+    const { root } = fixture()
+    const { client, adjacent } = await bundledClient(root)
+    if (kind === "directory") fs.mkdirSync(adjacent)
+    else plant(adjacent)
+    if (kind === "other-writable") fs.chmodSync(adjacent, 0o602)
+    if (kind === "foreign-owned") {
+      const original = fs.lstatSync
+      const stat = spyOn(fs, "lstatSync").mockImplementation((path, ...args) => {
+        const info = original(path, ...args)
+        return String(path) === adjacent ? Object.assign(Object.create(Object.getPrototypeOf(info)), info, { uid: process.getuid!() + 1 }) : info
+      })
+      restore.push(() => stat.mockRestore())
+    }
+    const [entry] = client.mcpEntriesForToolsFile("tools.json")
+    expect(entry.args[0]).not.toBe(adjacent)
+    expect(fs.readFileSync(entry.args[0], "utf8")).toBe(embeddedSource)
+  })
+}

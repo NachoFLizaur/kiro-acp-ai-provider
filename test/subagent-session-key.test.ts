@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import * as childProcess from "node:child_process"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -19,9 +19,8 @@ for (const knownChild of [true, false]) test(`v2 parent wake retains its session
   const cwd = mkdtempSync(join(tmpdir(), "child-session-"))
   cleanups.push(() => rmSync(cwd, { recursive: true, force: true }))
   cleanups.push(isolateSessionStorage(cwd))
-  const bridge = join(cwd, "node_modules", "kiro-acp-ai-provider", "dist")
-  mkdirSync(bridge, { recursive: true })
-  writeFileSync(join(bridge, "mcp-bridge.mjs"), "")
+  const bridge = spyOn(ACPClient.prototype as any, "resolveBridgePath").mockReturnValue(join(cwd, "mcp-bridge.mjs"))
+  cleanups.push(() => bridge.mockRestore())
   const sessions = new Map<string, { owner: unknown; mode: string }>()
   const prompts: string[] = []
   const spawn = spyOn(childProcess, "spawn").mockImplementation((_command, argv) => {
