@@ -1,5 +1,6 @@
-import { realpathSync, statSync } from "node:fs"
-import { delimiter, resolve, isAbsolute } from "node:path"
+import { statSync } from "node:fs"
+import { delimiter, isAbsolute } from "node:path"
+import { resolveKiroExecutable } from "./kiro-command"
 import type { ACPClientOptions } from "./acp-client"
 import { KiroV3CompatibilityError } from "./kiro-engine"
 
@@ -13,15 +14,11 @@ export function kiroCliIdentity(options: ACPClientOptions): string | undefined {
   const env = { ...process.env, ...options.env }
   const paths = (env.PATH ?? "").split(delimiter)
   if (paths.some(path => !isAbsolute(path))) return
-  const extensions = process.platform === "win32" ? ["", ...(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";")] : [""]
-  for (const directory of paths) for (const extension of extensions) {
-    try {
-      const path = realpathSync(resolve(options.cwd, directory, `kiro-cli${extension}`))
-      const stat = statSync(path, { bigint: true })
-      if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o111n) === 0n)) continue
-      return JSON.stringify([path, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String))
-    } catch {}
-  }
+  try {
+    const path = resolveKiroExecutable(env, options.cwd)
+    const stat = statSync(path, { bigint: true })
+    return JSON.stringify([path, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String))
+  } catch {}
 }
 
 /** Cache only an evidenced compatibility refusal; transient failures never enter this path. */
