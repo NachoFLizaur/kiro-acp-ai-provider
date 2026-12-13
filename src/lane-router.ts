@@ -87,7 +87,9 @@ export class LaneRouter {
     this.drainBufferedCalls()
   }
 
-  unregister(sessionId: string): void {
+  /** Remove only a matching stream handler; omitting the owner retains explicit administrative cleanup. */
+  unregister(sessionId: string, handler?: (call: PendingToolCall) => void): void {
+    if (handler && this.lanes.get(sessionId)?.handler !== handler) return
     this.lanes.delete(sessionId)
   }
 

@@ -2104,7 +2104,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             ipc?.cancelToolCall(callId)
           }
           if (laneId) laneRouter?.cancel(laneId)
-          else laneRouter?.unregister(sessionId)
+          else laneRouter?.unregister(sessionId, onToolCall)
           const pending = this.pendingTurns.get(sessionId)
           const ownsPending = pending?.promptAbort === promptAbort
           if (ownsPending) {
@@ -2113,7 +2113,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             pending.carry.chars = 0
             this.pendingTurns.delete(sessionId)
           }
-          if (ownsPending || !streamClosed) this.cleanupAfterStream(sessionId, affinityId)
+          // Read turn ownership before shared cleanup; late cancellation must preserve a replacement's tools file.
+          if ((ownsPending || !streamClosed) && this.promptAborts.get(sessionId) === promptAbort) this.cleanupAfterStream(sessionId, affinityId)
           trackedTurn?.calls.clear()
           carry.events.length = 0
           carry.chars = 0
@@ -2290,7 +2291,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               if ([...turn.pendingToolCalls.keys()].some(id => ipc?.hasRetiredCall(id))) {
                 turn.settled = { stopReason: result.stopReason, metadata: this.client.getMetadata(sessionId) }
                 retained = true
-                laneRouter?.unregister(sessionId)
+                laneRouter?.unregister(sessionId, onToolCall)
                 const settled = [...this.pendingTurns.values()].filter(value => value.settled)
                 for (const oldest of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_TURNS))) {
                   this.config.turns?.release(oldest.promptAbort)
@@ -2372,7 +2373,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             removeAbortListener()
 
             this.pendingTurns.delete(sessionId)
-            laneRouter?.unregister(sessionId)
+            laneRouter?.unregister(sessionId, onToolCall)
             this.cleanupAfterStream(sessionId, affinityId)
             streamClosed = true
             try {
@@ -2421,7 +2422,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           removeAbortListener()
 
           this.pendingTurns.delete(sessionId)
-          laneRouter?.unregister(sessionId)
+          laneRouter?.unregister(sessionId, onToolCall)
           this.cleanupAfterStream(sessionId, affinityId)
           streamClosed = true
           await writeChain
@@ -2431,7 +2432,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           this.config.turns?.release(promptAbort)
           if (!streamClosed || this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) {
             this.pendingTurns.delete(sessionId)
-            laneRouter?.unregister(sessionId)
+            laneRouter?.unregister(sessionId, onToolCall)
             this.cleanupAfterStream(sessionId, affinityId)
           }
 
