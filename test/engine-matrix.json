@@ -4,6 +4,9 @@
     "test/default-engine-v3.test.ts",
     "test/default-fallback-crash-marker.test.ts",
     "test/engine-warning-process.test.ts",
+    "test/engine-documentation.test.ts",
+    "test/v3-paging-documentation.test.ts",
+    "test/lane-ownership-documentation.test.ts",
     "test/affinity-race.test.ts",
     "test/agent-config.test.ts",
     "test/auth-env-plumbing.test.ts",
@@ -75,6 +78,7 @@
     "test/engine-default-setup.test.ts": "Matrix orchestration verification launches its own isolated probes; avoid recursively selecting it."
   },
   "excludedPrefixes": {
+    "test/live-": "Live-runner safety/type/dry-run tests run in the full suite; no live Kiro is executed by unit tests.",
     "test/v2-": "Explicit legacy engine/profile/lane regressions, not neutral default fixtures; run in the full pinned suite.",
     "test/v3-": "Explicit v3 protocol, permission and lifecycle fixtures; run in the full suite with engine v3 regardless of pin.",
     "test/engine-": "Engine-specific startup, compatibility and configuration cases run in the full suite; the explicit files list takes precedence.",
