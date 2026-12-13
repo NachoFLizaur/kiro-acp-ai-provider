@@ -2809,6 +2809,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     reset = false,
     preferredSessionId?: string,
     recoveryBudget = 1,
+    recoveryImages: ContentBlock[] = [],
   ): Promise<LanguageModelV3StreamResult> {
     const restartingProcess = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
@@ -2834,7 +2835,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (engineFor(this.client).scopedTools && (acquired ? sessionNeedsRecovery(this.client, acquired.session.sessionId, error) : error instanceof KiroModeError)) {
         if (acquired) await retireSession(this.client, acquired.session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
         if (options.abortSignal?.aborted) return this.cancelledStreamResult()
-        if (recoveryBudget > 0) return this.startFreshPrompt(options, true, undefined, recoveryBudget - 1)
+        if (recoveryBudget > 0) return this.startFreshPrompt(options, true, undefined, recoveryBudget - 1, recoveryImages)
       }
       throw error
     }
@@ -2876,7 +2877,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const compositeText = formatConversationReplay(options.prompt, query, historyStart, replayWindow)
       // Replay placeholders do not carry the current query's image bytes.
       const imageBlocks = userParts.filter((p) => p.type === "image")
-      promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]
+      promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks, ...recoveryImages]
       deliversInstructions = !!systemPrompt
     } else {
       deliversInstructions = !!systemPrompt && this.client.needsInstructions(
@@ -2918,17 +2919,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialOutputCharCount: 0,
       streamSegment: 0,
       options,
-      recoverPrompt: engineFor(this.client).scopedTools ? async error => {
-        if (!sessionNeedsRecovery(this.client, sessionId, error)) return
-        await retireSession(this.client, sessionId, { affinityId: sessionAffinity })
-        if (recoveryBudget <= 0) return
-        const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, promptAbort.signal]) : promptAbort.signal
-        const host = hostSessionFromOptions(options)
-        const key = sessionAffinity ? `affinity:${sessionAffinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
-        try {
-          return await withConversationLock(this.client, key, signal, () => this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, recoveryBudget - 1))
-        } catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
-      } : undefined,
+      recoverPrompt: engineFor(this.client).scopedTools ? error => this.recoverPromptStream(sessionId, options, promptAbort, error, recoveryBudget, recoveryImages) : undefined,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
           sessionGeneration,
@@ -3000,6 +2991,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // Resumption flow — doStream() called with tool results
   // -------------------------------------------------------------------------
 
+  private async recoverPromptStream(sessionId: string, options: LanguageModelV3CallOptions, abort: AbortController, error: unknown,
+    budget = 1, images: ContentBlock[] = []): Promise<LanguageModelV3StreamResult | undefined> {
+    if (!sessionNeedsRecovery(this.client, sessionId, error)) return
+    const pending = this.pendingTurns.get(sessionId)
+    if (pending?.promptAbort === abort) this.pendingTurns.delete(sessionId)
+    const affinity = affinityFromOptions(options)
+    await retireSession(this.client, sessionId, { affinityId: affinity })
+    if (budget <= 0) return
+    const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, abort.signal]) : abort.signal
+    const host = hostSessionFromOptions(options)
+    const key = affinity ? `affinity:${affinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
+    try { return await withConversationLock(this.client, key, signal, () => this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, budget - 1, images)) }
+    catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
+  }
+
   private async resumeWithToolResults(
     sessionId: string,
     options: LanguageModelV3CallOptions,
@@ -3036,6 +3042,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         initialStall: { stalledMs: turn.stalledMs, hint: turn.stallHint, reason: turn.stallReason },
         initialCarry: turn.carry,
         initialSettled: turn.settled,
+        recoverPrompt: engineFor(this.client).scopedTools ? error => this.recoverPromptStream(sessionId, options, turn.promptAbort, error) : undefined,
         savePendingTurn: (state) => {
           turn.pendingToolCalls = state.pendingToolCalls
           turn.outputCharCount = state.outputCharCount
@@ -3093,6 +3100,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     // 2. Send text-only tool results so MCP flow completes
+    const promptAbort = new AbortController()
+    const host = hostSessionFromOptions(options)
+    if (engineFor(this.client).scopedTools && host) this.config.turns?.track(promptAbort, host, () => { this.discardedTurns.add(promptAbort) })
     // Only strip content from results that actually have images
     for (const result of toolResults) {
       const hasImageContent = result.content?.some(b => b.type === "image")
@@ -3110,13 +3120,31 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // Expected: abort causes rejection
     }
 
-    if (this.discardedTurns.has(turn.promptAbort)) return this.cancelledStreamResult()
+    if (this.discardedTurns.has(turn.promptAbort) || this.discardedTurns.has(promptAbort) || options.abortSignal?.aborted) {
+      this.config.turns?.release(promptAbort)
+      return this.cancelledStreamResult()
+    }
 
     // 4. Clean up the pending turn
     this.pendingTurns.delete(sessionId)
 
     // 5. Create a NEW prompt stream for the follow-up with images
-    const promptAbort = new AbortController()
+    if (engineFor(this.client).scopedTools && !this.client.sessionUsable(sessionId, "prompt")) {
+      await retireSession(this.client, sessionId, { affinityId: turn.affinityId })
+      const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, promptAbort.signal]) : promptAbort.signal
+      try { return await this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, 1, imageBlocks) }
+      catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
+      finally { this.config.turns?.release(promptAbort) }
+    }
+    if (engineFor(this.client).scopedTools) {
+      const lane = this.sessionToolsFiles.get(sessionId)
+      if (lane) {
+        const generation = randomBytes(16).toString("hex")
+        this.writeToolsToFile(lane.filePath, options.tools ?? [], generation)
+        this.client.bindBridgeGeneration(sessionId, generation)
+        this.sessionToolsFiles.set(sessionId, { ...lane, generation })
+      }
+    }
 
     // Use a `let` so savePendingTurn can reference followUpPromise
     // (assigned after client.prompt() call below)
@@ -3128,6 +3156,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialOutputCharCount: 0,
       streamSegment: 0,
       options,
+      recoverPrompt: engineFor(this.client).scopedTools ? error => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, imageBlocks) : undefined,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
           sessionGeneration: engineFor(this.client).scopedTools ? this.client.getSessionGeneration(sessionId) : undefined,
@@ -3150,7 +3179,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     })
 
     const laneRouter = this.client.getLaneRouter()
-    laneRouter?.updateHandler(sessionId, onToolCall)
+    const lane = this.sessionToolsFiles.get(sessionId)
+    if (engineFor(this.client).scopedTools && lane) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation)
+    else laneRouter?.updateHandler(sessionId, onToolCall)
     this.client.setPromptCallback(sessionId, onUpdate)
 
     // 6. Send follow-up prompt with images as ContentBlocks
