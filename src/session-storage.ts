@@ -1,6 +1,6 @@
 import { writeFileSync, readFileSync, mkdirSync, renameSync, unlinkSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
 import { homedir } from "node:os"
 
 // ---------------------------------------------------------------------------
@@ -16,8 +16,9 @@ export interface PersistedSession {
 // XDG base path
 // ---------------------------------------------------------------------------
 
+/** Read XDG_DATA_HOME on each call; every platform ignores relative values and falls back to its default data directory. */
 export function getXdgDataHome(): string {
-  if (process.env.XDG_DATA_HOME) return process.env.XDG_DATA_HOME
+  if (process.env.XDG_DATA_HOME && isAbsolute(process.env.XDG_DATA_HOME)) return process.env.XDG_DATA_HOME
   if (process.platform === "win32" && process.env.LOCALAPPDATA) return process.env.LOCALAPPDATA
   return join(homedir(), ".local", "share")
 }

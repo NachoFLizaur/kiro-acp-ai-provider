@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
 import { existsSync, mkdirSync, chmodSync, readFileSync, renameSync, statSync, lstatSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { getXdgDataHome } from "./session-storage"
+import { extractBridge } from "./bridge-extraction"
 import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
@@ -384,6 +384,9 @@ export class ACPClient {
   }
 
   private resolvedBridgePath?: string
+  private verifyResolvedBridge?: () => boolean
+  private temporaryBridgeDirectory?: string
+  private temporaryBridgeCleanup?: () => void
 
   private readonly sessionToolsFiles = new Set<string>()
 
@@ -649,6 +652,14 @@ export class ACPClient {
     this.availableTools = []
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
+    if (this.temporaryBridgeDirectory) {
+      this.temporaryBridgeDirectory = undefined
+      this.resolvedBridgePath = undefined
+      this.verifyResolvedBridge = undefined
+      const cleanup = this.temporaryBridgeCleanup
+      this.temporaryBridgeCleanup = undefined
+      try { cleanup?.() } catch { /* best effort */ }
+    }
     this.startedToolless = false
 
     const ipcServer = this.ipcServer
@@ -1188,7 +1199,14 @@ export class ACPClient {
   }
 
   private resolveBridgePath(): string {
-    if (this.resolvedBridgePath) return this.resolvedBridgePath
+    if (this.resolvedBridgePath) {
+      if (!this.verifyResolvedBridge || this.verifyResolvedBridge()) return this.resolvedBridgePath
+      this.temporaryBridgeCleanup?.()
+      this.resolvedBridgePath = undefined
+      this.verifyResolvedBridge = undefined
+      this.temporaryBridgeDirectory = undefined
+      this.temporaryBridgeCleanup = undefined
+    }
 
     try {
       const modulePath = typeof import.meta.url === "string" && import.meta.url
@@ -1215,35 +1233,16 @@ export class ACPClient {
     } catch { /* use the embedded bridge */ }
 
     if (MCP_BRIDGE_SOURCE) {
-      const dataDir = getXdgDataHome()
-      const bridgeDir = join(dataDir, "kiro-acp-ai-provider")
-      const bridgePath = join(bridgeDir, "mcp-bridge.mjs")
-
-      if (existsSync(bridgePath)) {
-        try {
-          if (readFileSync(bridgePath, "utf-8") === MCP_BRIDGE_SOURCE) {
-            this.resolvedBridgePath = bridgePath
-            return bridgePath
-          }
-        } catch { /* re-extract below */ }
-      }
-
-      mkdirSync(bridgeDir, { recursive: true, mode: 0o700 })
-
-      // Best-effort cleanup of the legacy `.js` extraction (pre-1.7.8).
-      // The old file fails to load under Node because the XDG dir has no
-      // package.json declaring `"type": "module"`. Removing it avoids
-      // confusion and keeps the directory tidy.
       try {
-        unlinkSync(join(bridgeDir, "mcp-bridge.js"))
-      } catch { /* not present, ignore */ }
-
-      const tmpPath = `${bridgePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-      writeFileSync(tmpPath, MCP_BRIDGE_SOURCE, { mode: 0o600, flag: "wx" })
-      renameSync(tmpPath, bridgePath)
-
-      this.resolvedBridgePath = bridgePath
-      return bridgePath
+        const extracted = extractBridge(MCP_BRIDGE_SOURCE)
+        this.resolvedBridgePath = extracted.path
+        this.verifyResolvedBridge = extracted.verify
+        this.temporaryBridgeDirectory = extracted.temporaryDirectory
+        this.temporaryBridgeCleanup = extracted.cleanup
+        return extracted.path
+      } catch (error) {
+        throw new KiroACPConnectionError((error as Error).message)
+      }
     }
 
     throw new KiroACPConnectionError(
