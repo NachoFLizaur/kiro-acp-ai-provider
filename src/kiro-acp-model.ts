@@ -1228,6 +1228,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    */
   private async ensureModel(session: ACPSession): Promise<void> {
     if (engineFor(this.client).config) await this.client.waitForModelOption(session.sessionId, this.modelId)
+    // Validate an advertised catalogue before the current-id shortcut or any setter; older v2 peers without a catalogue retain legacy selection.
+    const advertised = session.models?.availableModels
+    if (advertised?.length && !advertised.some(model => model.modelId === this.modelId)) {
+      throw new KiroACPError(`Unknown model id: ${JSON.stringify(this.modelId)}`, -1, { reason: "unknown-model" })
+    }
     if (session.models?.currentModelId === this.modelId) return
 
     await this.client.setModel(session.sessionId, this.modelId)

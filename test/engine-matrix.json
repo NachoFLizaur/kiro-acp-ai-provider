@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/model-catalogue-validation.test.ts",
     "test/stream-output-backlog.test.ts",
     "test/output-delivery-backpressure.test.ts",
     "test/acp-real-pipe.test.ts",
