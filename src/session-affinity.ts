@@ -96,7 +96,8 @@ function restoredPrefix(
   let i = turn.length - 1
   if (i < 0 || turn[i].role !== "user") return undefined
   while (i >= 0 && turn[i].role === "user") i--
-  return i < 0 || turn[i].role === "assistant" ? stored : undefined
+  // Only a previously stored tool-result prefix can end a cancelled turn; newly supplied mid-turn history still resets.
+  return i < 0 || turn[i].role === "assistant" || turn[i].role === "tool" && stored.length > i ? stored : undefined
 }
 
 /** Restore stored prefixes before mutation; invalid prefixes use first-call resets.
