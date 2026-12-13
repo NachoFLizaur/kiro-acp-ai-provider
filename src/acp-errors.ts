@@ -31,6 +31,7 @@ export const V3_SESSION_CAUSES = {
   "foreign-mode-selection": "foreign mode selection refused",
   "malformed-mode": "malformed mode notification",
   "malformed-config": "malformed config notification",
+  "config-overflow": "session configuration budget exceeded",
   "malformed-update": "malformed session update",
   "malformed-notification": "malformed security notification",
   "malformed-bridge-status": "malformed own bridge status",

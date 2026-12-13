@@ -99,12 +99,40 @@ function configValues(session: ACPSession, id: string): NonNullable<SessionConfi
   return Array.isArray(values) ? values.filter(value => record(value) && typeof value.value === "string" && !!value.value) : []
 }
 
-/** Merge partial configuration updates without retaining an old model's effort choices. */
+export const SESSION_CONFIG_LIMITS = Object.freeze({ entries: 1024, bytes: 1_048_576, retainedBytes: 262_144, options: 512 })
+
+function consumedConfig(input: SessionConfigOption[]): SessionConfigOption[] {
+  if (input.length > SESSION_CONFIG_LIMITS.entries || Buffer.byteLength(JSON.stringify(input)) > SESSION_CONFIG_LIMITS.retainedBytes) throw new KiroModeError("config-overflow")
+  let count = 0
+  return input.filter(option => ["mode", "model", "effortLevel"].includes(option.id)).map(option => {
+    const result: SessionConfigOption = { id: option.id, currentValue: option.currentValue }
+    if (Array.isArray(option.options)) {
+      count += option.options.length
+      if (count > SESSION_CONFIG_LIMITS.options) throw new KiroModeError("config-overflow")
+      result.options = option.options.filter(value => record(value) && typeof value.value === "string").map(value => {
+        const meta = value._meta?.kiro
+        return { value: value.value, ...(typeof value.name === "string" ? { name: value.name } : {}),
+          ...(typeof value.description === "string" ? { description: value.description } : {}),
+          ...(record(meta) ? { _meta: { kiro: {
+            ...(typeof meta.hasEffort === "boolean" ? { hasEffort: meta.hasEffort } : {}),
+            ...(Array.isArray(meta.effortLevels) ? { effortLevels: meta.effortLevels.filter((level): level is string => typeof level === "string") } : {}),
+            ...(typeof meta.defaultEffortLevel === "string" ? { defaultEffortLevel: meta.defaultEffortLevel } : {}),
+          } } } : {}),
+        }
+      })
+    }
+    return result
+  })
+}
+
+/** Project consumed fields and check retained budgets before replacing cached configuration; overflow refuses, while a model change drops stale effort choices. */
 export function mergeSessionConfig(previous: SessionConfigOption[], incoming: SessionConfigOption[]): SessionConfigOption[] {
-  const options = new Map(previous.map(option => [option.id, option]))
+  const options = new Map(consumedConfig(previous).map(option => [option.id, option]))
   if (incoming.some(option => option.id === "model")) options.delete("effortLevel")
-  for (const option of incoming) options.set(option.id, { ...options.get(option.id), ...option })
-  return [...options.values()]
+  for (const option of consumedConfig(incoming)) options.set(option.id, { ...options.get(option.id), ...option })
+  const result = [...options.values()]
+  if (Buffer.byteLength(JSON.stringify(result)) > SESSION_CONFIG_LIMITS.retainedBytes || result.reduce((sum, option) => sum + (option.options?.length ?? 0), 0) > SESSION_CONFIG_LIMITS.options) throw new KiroModeError("config-overflow")
+  return result
 }
 
 /** Check both reply mode fields before storing session evidence; mismatch always refuses without repair. */

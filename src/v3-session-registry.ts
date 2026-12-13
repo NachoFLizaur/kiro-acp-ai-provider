@@ -1,6 +1,6 @@
 import type { ACPSession, AvailableTool, SessionConfigOption } from "./acp-client"
 import { KiroModeError, type V3SessionCause } from "./acp-errors"
-import { checkInlineSessionMode, mergeSessionConfig, v3Engine } from "./kiro-engine"
+import { checkInlineSessionMode, mergeSessionConfig, SESSION_CONFIG_LIMITS, v3Engine } from "./kiro-engine"
 
 export type V3SessionStatus =
   | { kind: "registering" }
@@ -22,6 +22,8 @@ export interface V3SessionEntry {
   tools?: AvailableTool[]
   configOptions?: SessionConfigOption[]
   bridgeGeneration?: string
+  configEntries?: number
+  configBytes?: number
 }
 
 export interface V3RegistrationTicket { overflow: boolean }
@@ -75,7 +77,8 @@ export class V3SessionRegistry {
     if (this.sessions.get(entry.sessionId) !== entry) throw new KiroModeError("registration-conflict")
     if (entry.status.kind === "failed" || entry.status.kind === "closing") throw this.error(entry.sessionId)
     checkInlineSessionMode(session, entry.modeId)
-    session.configOptions = mergeSessionConfig(session.configOptions ?? [], entry.configOptions ?? [])
+    try { session.configOptions = mergeSessionConfig(session.configOptions ?? [], entry.configOptions ?? []) }
+    catch (error) { this.fail(entry.sessionId, "config-overflow"); throw error }
     entry.configOptions = session.configOptions
     v3Engine.config!.updateSession(session)
     entry.session = session
@@ -113,9 +116,18 @@ export class V3SessionRegistry {
     else if (event.kind === "mode") {
       if (event.modeId !== entry.modeId) this.fail(entry.sessionId, "foreign-mode")
     } else if (event.kind === "config") {
+      // Count raw updates before projection/retention; exhaustion fails closed, including otherwise discarded ids and fields.
+      const entries = (entry.configEntries ?? 0) + Math.max(1, event.configOptions.length)
+      let bytes: number
+      try { bytes = (entry.configBytes ?? 0) + Buffer.byteLength(JSON.stringify(event.configOptions)) }
+      catch { this.fail(entry.sessionId, "config-overflow"); return }
+      if (entries > SESSION_CONFIG_LIMITS.entries || bytes > SESSION_CONFIG_LIMITS.bytes) { this.fail(entry.sessionId, "config-overflow"); return }
+      entry.configEntries = entries
+      entry.configBytes = bytes
       const mode = event.configOptions.find(option => option.id === "mode")
       if (mode && mode.currentValue !== entry.modeId) { this.fail(entry.sessionId, "foreign-mode"); return }
-      entry.configOptions = mergeSessionConfig(entry.configOptions ?? [], event.configOptions)
+      try { entry.configOptions = mergeSessionConfig(entry.configOptions ?? [], event.configOptions) }
+      catch { this.fail(entry.sessionId, "config-overflow"); return }
       if (entry.session) {
         entry.session.configOptions = entry.configOptions
         v3Engine.config!.updateSession(entry.session)
