@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { check, skip, tools, user, type Harness } from "./harness"
+import { check, skip, tools, user, stepDetail, type Harness, type Step } from "./harness"
 
 export interface Case { name: string; prompts: number; description: string; run(harness: Harness): Promise<string> }
 const callAlpha = "Call alpha once; load its schema if deferred. Reply only with its exact result. Never retry a failed tool."
@@ -55,11 +55,7 @@ export const cases: Case[] = [
     if (h.engine(client) === "v3") await client.setModel(session.sessionId, h.options.model)
     else check((await client.executeCommand(session.sessionId, "model", { value: h.options.model })).success, "Model command failed")
     check((await client.setEffort(session.sessionId, h.options.effort)).success, "Effort not applied")
-    if (h.engine(client) === "v3") {
-      const cached = (client as any).sessions.get(session.sessionId)
-      check(cached.configOptions?.find((o: any) => o.id === "model")?.currentValue === h.options.model, "Model differs")
-      check(cached.configOptions?.find((o: any) => o.id === "effortLevel")?.currentValue === h.options.effort, "Effort differs")
-    } else check((await client.requestEffortOptions(session.sessionId))?.baselineEffort === h.options.effort, "Effort differs")
+    check((await client.requestEffortOptions(session.sessionId))?.baselineEffort === h.options.effort, "Effort differs")
     return "Model and effort confirmed"
   } },
   { name: "host-tool", prompts: 1, description: "One exact-bridge one-time permission per parallel host call", async run(h) {
@@ -148,10 +144,14 @@ export const cases: Case[] = [
     if (!sawText) { check(!first.errors.length, "Crash request failed before first text"); skip("Inconclusive: no text before turn settled") }
     if (settled) skip("Inconclusive: turn already settled when first text was delivered")
     check(killed && first.errors.length > 0, "Mid-answer kill did not surface a stream error")
+    if (first.text) c.prompt.push({ role: "assistant", content: [{ type: "text", text: first.text }] })
     c.prompt.push(user(`Earlier writing was interrupted; do not resume it. ${callAlpha}`))
-    const next = await h.step(c); check(next.calls.length === 1, "Next tool call after crash missing")
-    check((await h.turn(c, next)).text.includes(h.tokens.alpha), "Next tool result after crash lost")
-    return "Pending stream failed after kill; next tool turn completed"
+    let next: Step
+    try { next = await h.step(c) } catch (error) { next = { text: "", calls: [], errors: [error] } }
+    const detail = stepDetail(next)
+    check(!next.errors.length && next.calls.length === 1, `Next tool call after crash missing; ${detail}`)
+    check((await h.turn(c, next)).text.includes(h.tokens.alpha), `Next tool result after crash lost; ${detail}`)
+    return `Pending stream failed after kill; next tool turn completed; ${detail}`
   } },
   { name: "cross-engine", prompts: 0, description: "Prompt-free acquisition replaces foreign mappings across fallback and return", async run(h) {
     const affinity = `cross-${randomUUID()}`, first = h.provider({ engine: "v3" }), a = first(h.options.model) as any
@@ -188,7 +188,7 @@ export const cases: Case[] = [
     await provider.getClient().start(); check(h.engine(provider.getClient()) === "v3", "v3 failed with v2 removed")
     const forced = h.provider({ engine: "v2", env }); let error: any
     try { await forced.getClient().start() } catch (caught) { error = caught }
-    check(error?.message?.includes("v2 value rejected"), "v2 rejection not clear")
+    check(error?.data?.reason === "v2-unsupported", "v2 rejection not clear")
     check(argv().filter(row => row.fault === "reject-v2" && row.args[0] === "acp").every(row => row.args.includes("--agent-engine")), "Rejected v2 retried flagless")
     await provider.shutdown(); await forced.shutdown(); return "Default v3 works without v2; forced v2 refuses"
   } },

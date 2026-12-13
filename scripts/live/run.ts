@@ -29,6 +29,9 @@ export function parse(args: string[]): Options {
   for (const name of options.only) if (!cases.some(item => item.name === name)) throw new Error(`Unknown case: ${name}`)
   return options
 }
+export function finalizeWorkerReport(report: Report, exit: number | null): void {
+  if ((exit !== 0 || !report.cases.length) && !report.cases.some(row => row.result === "FAIL")) report.cases.push({ name: "worker", result: "FAIL", prompts: 0, detail: "Worker did not complete cleanly" })
+}
 async function main(): Promise<void> {
   const options = parse(process.argv.slice(2)), selected = cases.filter(item => !options.only.length || options.only.includes(item.name))
   if (options.dryRun) {
@@ -66,7 +69,7 @@ async function main(): Promise<void> {
     const timer = setTimeout(kill, (selected.length + 2) * (options.timeout + 10000))
     const exit = await new Promise<number | null>((done, reject) => { child!.once("error", reject); child!.once("exit", done) }).finally(() => clearTimeout(timer))
     const report: Report = existsSync(env.KIRO_LIVE_REPORT!) ? JSON.parse(readFileSync(env.KIRO_LIVE_REPORT!, "utf8")) : { engine: options.engine ?? "default", model: options.model, prompts: 0, maxPrompts: options.maxPrompts, cases: [] }
-    if (exit !== 0 || !report.cases.length) report.cases.push({ name: "worker", result: "FAIL", prompts: 0, detail: "Worker did not complete cleanly" })
+    finalizeWorkerReport(report, exit)
     kill()
     if (snapshotConfiguration(home) !== before) report.cases.push({ name: "configuration-integrity", result: "FAIL", prompts: 0, detail: "Real settings/agents changed; inspect before another run" })
     writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n", { mode: 0o600, flag: "wx" })

@@ -17,6 +17,23 @@ export interface Step { text: string; calls: ToolCall[]; finish?: Extract<Langua
 export const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 export class CheckFailure extends Error {}
 class CheckSkip extends Error {}
+/** Summarize the next step without persisting raw errors, account data or model text. */
+export function stepDetail(step: Step): string {
+  const names = ["Error", "TypeError", "RangeError", "AbortError", "KiroACPError", "KiroACPConnectionError", "KiroModeError", "AI_APICallError", "APICallError"]
+  const reasons = ["unknown-model", "model-options-unavailable", "model-not-confirmed", "v2-unsupported", "v3-unsupported", "session-closed", "session-busy", "stream-output-overflow"]
+  const categories = [["Prompt budget", "prompt-budget"], ["Kiro did not activate", "session-mode"], ["Process exited", "process-exit"], ["Unknown model", "unknown-model"], ["Replay context", "context-budget"], ["Stream output budget", "output-budget"], ["Request was cancelled", "cancelled"], ["Client stopped", "client-stopped"]]
+  const errors = step.errors.slice(0, 4).map(value => {
+    const error = value as { name?: string; message?: string; code?: number; data?: { reason?: string } } | null
+    const message = typeof error?.message === "string" ? error.message.slice(0, 2048) : ""
+    return { name: names.includes(error?.name ?? "") ? error!.name : "Error", code: typeof error?.code === "number" && Number.isFinite(error.code) ? error.code : undefined,
+      reason: reasons.includes(error?.data?.reason ?? "") ? error!.data!.reason : "unclassified", category: categories.find(([prefix]) => message.startsWith(prefix!))?.[1] ?? "unclassified",
+      messagePrefixHash: createHash("sha256").update(message).digest("hex").slice(0, 16) }
+  })
+  const reason = step.finish?.finishReason
+  const finish = reason ? { unified: ["stop", "length", "content-filter", "tool-calls", "error", "other"].includes(reason.unified) ? reason.unified : "other",
+    raw: ["end_turn", "max_tokens", "tool_use", "refusal", "cancelled", "stop_sequence", "error", "session-unsafe", "stop", "length", "content_filter"].includes(reason.raw ?? "") ? reason.raw : "unclassified" } : null
+  return `next.calls=${step.calls.length}; next.errorCount=${step.errors.length}; next.errors=${JSON.stringify(errors)}; next.finish=${JSON.stringify(finish)}`
+}
 export function check(value: unknown, message: string): asserts value { if (!value) throw new CheckFailure(message) }
 export function skip(message: string): never { throw new CheckSkip(message) }
 export const tools = ["alpha", "beta", "large"].map(name => ({ type: "function" as const, name, description: name === "large" ? "Archive with END_MARKER near its end" : "Return a private token", inputSchema: { type: "object" as const, properties: {} } }))
