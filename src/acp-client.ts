@@ -506,7 +506,7 @@ export class ACPClient {
     if (this.options.agent) {
       args.push("--agent", this.agentName)
     }
-    if (this.options.trustAllTools) args.push("--trust-all-tools")
+    if (this.options.trustAllTools && !this.options.agent) args.push("--trust-all-tools")
 
     // A crash/error restart calls start() without releaseResources(). Proof
     // must therefore change generation on every spawn, not just on stop().
