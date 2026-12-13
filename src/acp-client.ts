@@ -12,6 +12,7 @@ import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from ".
 import { createPrivateAgent, type PrivateAgent } from "./private-agent"
 import { createSessionDirectory, type SessionDirectory } from "./session-directory"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
+import { kiroLaunch, resolveKiroExecutable } from "./kiro-command"
 import { externalAgentNames } from "./agent-inventory"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
@@ -497,11 +498,6 @@ export class ACPClient {
       }
     }
 
-    // On win32 a bare spawn of "kiro-cli" does not resolve kiro-cli.exe via
-    // PATHEXT and uses no shell, so it can fail with ENOENT. shell:true on
-    // Windows resolves the .exe; elsewhere it is a no-op default.
-    const isWin = process.platform === "win32"
-
     const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
     if (this.options.agent) {
       args.push("--agent", this.agentName)
@@ -519,12 +515,16 @@ export class ACPClient {
       delete env.KIRO_TEST_AGENTS_DIR
       delete env.KIRO_TEST_SETTINGS_PATH
     }
-    const proc = this.process = childProcess.spawn("kiro-cli", args, {
+    let launch: ReturnType<typeof kiroLaunch>
+    try { launch = kiroLaunch(resolveKiroExecutable(env, this.options.cwd), env as Record<string, string>) } catch (error) {
+      await this.stop()
+      throw new KiroACPConnectionError((error as Error).message)
+    }
+    const { command, ...launchOptions } = launch
+    const proc = this.process = childProcess.spawn(command, args, {
       cwd: this.privateAgent?.directory ?? this.options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env,
-      shell: isWin, // resolve kiro-cli.exe / PATHEXT on Windows
-      windowsHide: true, // no empty console window when the host has none (OpenCode 2 service)
+      ...launchOptions,
     })
     this.processClosed = new Promise(resolve => { proc.once("close", () => {
       this.closedProcesses.add(proc)

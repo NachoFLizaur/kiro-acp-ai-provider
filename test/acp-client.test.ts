@@ -21,6 +21,7 @@ import { createInterface } from "node:readline"
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { bin as kiroTestBin } from "./setup-kiro-path"
 
 // ---------------------------------------------------------------------------
 // We can't easily spawn a real kiro-cli in tests, so we test the internal
@@ -1594,6 +1595,8 @@ describe("ACPClient start() process calls", () => {
     // Arrange
     spies = installChildProcessSpies()
     const originalPlatform = process.platform
+    const oldPath = process.env.PATH, oldExt = process.env.PATHEXT
+    process.env.PATH = kiroTestBin; process.env.PATHEXT = ".CMD"
     Object.defineProperty(process, "platform", { value: "win32", configurable: true })
     try {
       const client = new ACPClient({ cwd: makeCwd() })
@@ -1603,10 +1606,11 @@ describe("ACPClient start() process calls", () => {
       await client.stop()
     } finally {
       Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true })
+      process.env.PATH = oldPath; if (oldExt === undefined) delete process.env.PATHEXT; else process.env.PATHEXT = oldExt
     }
 
     // Assert
-    expect(spies.spawnCalls[0].options.shell).toBe(true)
+    expect(spies.spawnCalls[0].options.shell).toMatch(/cmd\.exe$/i)
     expect(spies.spawnCalls[0].options.windowsHide).toBe(true)
   })
 
@@ -1617,8 +1621,7 @@ describe("ACPClient start() process calls", () => {
     await client.start()
     await client.stop()
 
-    const expectedShell = process.platform === "win32"
-    expect(spies.spawnCalls[0].options.shell).toBe(expectedShell)
+    expect(spies.spawnCalls[0].options.shell === false).toBe(!/\.(?:cmd|bat)"$/i.test(spies.spawnCalls[0].file))
     expect(spies.spawnCalls[0].options.windowsHide).toBe(true)
   })
 })
