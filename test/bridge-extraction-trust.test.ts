@@ -481,7 +481,7 @@ test.skipIf(process.platform === "win32")("uses the system temp candidate when t
   expect(fs.readdirSync(environmentTemp)).toHaveLength(0)
 })
 
-test("reports every attempted path and failed check when no location passes", async () => {
+test("names every attempted path and failed check when no location passes", async () => {
   const { client, root, directory } = await fixture()
   const environmentTemp = join(root, "environment-temp"), systemTemp = join(root, "system-temp")
   fs.mkdirSync(environmentTemp); fs.mkdirSync(systemTemp)

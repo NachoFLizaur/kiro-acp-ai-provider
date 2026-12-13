@@ -8,7 +8,9 @@ Only the latest published release is supported. Fixes land on the newest version
 
 This library does not read, store, or transmit AWS credentials itself. It spawns the official `kiro-cli`, which owns the AWS IAM Identity Center (SSO) token and caches it under the user's home directory (`~/.aws/sso/cache`). Prompts are relayed to that local `kiro-cli` process over the Agent Client Protocol (ACP).
 
-When the IPC / MCP bridge is used, the library runs a small HTTP server bound to loopback (`127.0.0.1`) on an ephemeral port, guarded by a per-session secret. It is not exposed to the network.
+When the IPC / MCP bridge is used, the library runs a small HTTP server bound to loopback (`127.0.0.1`) on an ephemeral port, guarded by a per-session secret. It is not exposed to the network. Bridge code comes only from the SDK's adjacent file or embedded source; for extracted copies, the `node` launcher (Node.js or Bun acting as `node`) checks the size and SHA-256 of the bytes it reads and executes exactly those bytes. Filesystem ACLs are not audited.
+
+Bridge MCP entries clear `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, and `BUN_OPTIONS` before launch without changing the host environment. This does not isolate runtime configuration files in the process working directory.
 
 Out of scope:
 
