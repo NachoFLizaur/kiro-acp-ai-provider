@@ -24,7 +24,7 @@ for (const window of [undefined, 100000]) for (const reported of [false, true]) 
   const provider = createKiroAcp({ cwd: h.cwd, agent: "code", engine: "v3", contextWindow: window, stall: { afterMs: 0 } })
   try {
     const parts: any[] = []
-    for await (const part of (await provider("model").doStream({ prompt, tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }] })).stream) parts.push(part)
+    for await (const part of (await provider("model").doStream({ prompt, headers: { "x-session-affinity": "usage" }, tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }] })).stream) parts.push(part)
     const finish = parts.find(p => p.type === "finish"), known = window ?? (reported ? 200000 : undefined)
     const input = known === undefined ? undefined : known * 0.05 - 100
     expect(finish.usage.inputTokens).toEqual({ total: input, noCache: input, cacheRead: undefined, cacheWrite: undefined })

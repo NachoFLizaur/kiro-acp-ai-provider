@@ -899,6 +899,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    */
   private ephemeralModel: KiroACPLanguageModel | null = null
   private readonly onSessionRetired = (sessionId: string, keepTurn: boolean): void => {
+    this.oneShotSessions.delete(sessionId)
     this.sessionToolsFiles.delete(sessionId)
     this.sideSessions.delete(sessionId)
     this.promptAborts.delete(sessionId)
@@ -910,6 +911,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.pendingTurns.delete(sessionId)
     }
   }
+
+  private readonly oneShotSessions = new Set<string>()
 
   constructor(modelId: string, config: KiroACPModelConfig) {
     this.modelId = modelId
@@ -1136,8 +1139,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const candidate = preferredSessionId ?? (configured && (!persisted || compatible && persistedId === configured) ? configured : compatible ? persistedId : undefined)
     if (candidate) this.client.assertSessionIdle(candidate)
     let path = candidate ? this.client.getSessionToolsFilePath(candidate) : undefined
+    const previousPath = path
+    let provisional: ACPSession | undefined
     const generation = randomBytes(16).toString("hex")
     let names = ""
+    try {
     if (tools?.length || path) {
       path ??= this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
       names = this.writeToolsToFile(path, tools ?? [], generation)
@@ -1171,14 +1177,25 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
     }
     const session = path ? await this.client.createSessionWithToolsPath(path) : await this.client.createSession()
+    provisional = session
     if (signal?.aborted) { await retireSession(this.client, session.sessionId, { affinityId, keepTurn: false }); signal.throwIfAborted() }
     await this.ensureSessionMode(session)
     if (path) this.sessionToolsFiles.set(session.sessionId, { filePath: path, toolNames: names, generation })
     if (affinityId) this.persistSessionBinding(session.sessionId, affinityId)
     return { session, created: true, replacedSessionId }
+    } catch (error) {
+      if (provisional) await retireSession(this.client, provisional.sessionId, { affinityId, keepTurn: false })
+      if (path && path !== previousPath) this.client.removeSessionToolsFile(path)
+      throw error
+    }
   }
 
   private cleanupAfterStream(sessionId: string, affinityId: string | undefined): void {
+    // Only final/error cleanup reaches here; a tool-call segment retains its request lifetime until continuation completes.
+    if (engineFor(this.client).scopedTools && this.oneShotSessions.delete(sessionId)) {
+      void retireSession(this.client, sessionId, { keepTurn: false }).catch(() => {})
+      return
+    }
     if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) {
       this.persistSessionBinding(sessionId, affinityId)
     } else {
@@ -2919,9 +2936,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (options.abortSignal?.aborted) return this.cancelledStreamResult()
         if (recoveryBudget > 0) return this.startFreshPrompt(options, true, undefined, recoveryBudget - 1, recoveryImages)
       }
+      if (engineFor(this.client).scopedTools && acquired?.created) await retireSession(this.client, acquired.session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
       throw error
     }
     const { session, created, replacedSessionId } = acquired
+    try {
+    if (engineFor(this.client).scopedTools && created && !sessionAffinity && !this.config.sessionId && !preferredSessionId) this.oneShotSessions.add(session.sessionId)
     const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) ||
       (!!replacedSessionId && consumeLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
     if (beside) this.sideSessions.add(session.sessionId)
@@ -3066,6 +3086,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       stream: readable,
       request: { body: bodyText },
       response: { headers: {} },
+    }
+    } catch (error) {
+      if (engineFor(this.client).scopedTools && created) await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
+      throw error
     }
   }
 

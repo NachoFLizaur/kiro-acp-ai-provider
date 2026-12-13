@@ -71,7 +71,8 @@ test("anonymous healthy settlement reuses its exact session without a saved affi
     for await (const part of result.stream) expect(part.type).not.toBe("error")
     const messages = h.processes[0]!.messages.slice(before)
     expect(messages.filter(m => m.method === "session/prompt").map(m => m.params.sessionId)).toEqual([h.previous])
-    expect(messages.some(m => m.method === "session/new" || m.method === "session/close")).toBe(false)
+    expect(messages.some(m => m.method === "session/new")).toBe(false)
+    expect(messages.filter(m => m.method === "session/close").map(m => m.params.sessionId)).toEqual([h.previous])
     expect(result.request?.body).not.toContain("<context>")
   } finally { await h.dispose() }
 })
