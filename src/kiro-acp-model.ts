@@ -32,6 +32,7 @@ import { writeTrackedToolsFile } from "./client-tools"
 import { consumeLostPrompt, hasLostProcess } from "./client-failure"
 import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
+import { engineFor, inlineAgentId } from "./kiro-engine"
 
 // ---------------------------------------------------------------------------
 // Data conversion helpers
@@ -993,7 +994,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // re-read from `this.currentAffinityId` after an await: another concurrent
     // doStream() on the same model instance may have overwritten that field.
     let replacedSessionId: string | undefined
-    const agentName = this.client.getAgentName()
+    const agentName = this.storedAgentName()
     // An explicit id is the caller's resume request, not a hint dependent on
     // our optional mapping. Runtime profile proof still applies to every load.
     if (this.config.sessionId) {
@@ -1055,18 +1056,36 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (affinityId) {
-      persistSession(this.client.getCwd(), session.sessionId, affinityId, this.client.getAgentName())
+      persistSession(this.client.getCwd(), session.sessionId, affinityId, this.storedAgentName())
     }
 
     return { session, created: true, replacedSessionId }
   }
 
   // Only the saved mapping's current session may refresh it; others just drop their tools file
+  private storedAgentName(): string | undefined {
+    return engineFor(this.client).scopedTools ? inlineAgentId(this.client.getOptions()) : this.client.getAgentName()
+  }
+
   private cleanupAfterStream(sessionId: string, affinityId: string | undefined): void {
     if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) {
-      persistSession(this.client.getCwd(), sessionId, affinityId, this.client.getAgentName())
+      persistSession(this.client.getCwd(), sessionId, affinityId, this.storedAgentName())
     } else {
       this.cleanupSessionToolsFile(sessionId)
+    }
+  }
+
+  /**
+   * Ensure a session uses the correct agent mode.
+   *
+   * Only the first session inherits the `--agent` flag's mode.
+   * Subsequent sessions default to `kiro_default`, so we explicitly
+   * set the mode after creation/loading.
+   */
+  private async ensureSessionMode(session: ACPSession): Promise<void> {
+    if (engineFor(this.client).scopedTools) {
+      engineFor(this.client).checkSessionMode(session, this.client.getOptions())
+      return
     }
   }
 

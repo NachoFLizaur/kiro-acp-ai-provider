@@ -3,6 +3,7 @@ import type { KiroEffort } from "./kiro-effort"
 
 export interface ListModelsOptions {
   cwd?: string
+  engine?: "v2" | "v3"
 }
 
 /** A normalized runtime `Model` plus its discovered effort options. */
@@ -16,6 +17,8 @@ export async function listModels(options?: ListModelsOptions): Promise<ModelWith
   const client = new ACPClient({
     cwd: options?.cwd ?? process.cwd(),
     agent: "kiro-acp-model-catalog",
+    privateSessionCwd: true,
+    engine: options?.engine,
   })
   let sessionId: string | undefined
   let originalModelId: string | undefined

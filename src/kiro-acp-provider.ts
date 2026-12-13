@@ -13,6 +13,7 @@ import { observeSubClients } from "./subclient-lifecycle"
 
 export interface KiroACPProviderSettings {
   cwd?: string
+  engine?: "v2" | "v3"
   model?: string
   agent?: string
   /** Adds blanket CLI trust only for agentless sessions; ignored with an agent. */
@@ -89,6 +90,7 @@ export interface KiroACPProvider {
 export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPProvider {
   const clientOptions: ACPClientOptions = {
     cwd: settings.cwd ?? process.cwd(),
+    engine: settings.engine,
     agent: settings.agent,
     trustAllTools: settings.trustAllTools,
     agentPrompt: settings.agentPrompt,

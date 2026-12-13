@@ -25,7 +25,7 @@ import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
-import { bindEngine, engineFor, v2Engine } from "./kiro-engine"
+import { bindEngine, engineFor, selectEngine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
 export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 
 // ---------------------------------------------------------------------------
@@ -56,6 +56,7 @@ export interface ACPSession {
   sessionId: string
   modes: { currentModeId: string; availableModes: Mode[] }
   models: { currentModelId: string; availableModels: Model[] }
+  configOptions?: Array<{ id: string; currentValue: string; options?: unknown[] }>
 }
 
 export interface SessionUpdate {
@@ -139,6 +140,7 @@ export interface SessionMetadata {
 
 export interface ACPClientOptions {
   cwd: string
+  engine?: "v2" | "v3"
   agent?: string
   /** Adds blanket CLI trust only for agentless sessions; ignored with an agent. */
   trustAllTools?: boolean
@@ -151,6 +153,8 @@ export interface ACPClientOptions {
   clientInfo?: { name: string; version: string; title?: string }
   /** Time limit for one tool call, in minutes (default: 45). */
   mcpTimeout?: number
+  /** Internal marker for the toolless catalogue agent identity. */
+  privateSessionCwd?: boolean
 }
 
 export interface PromptOptions {
@@ -382,6 +386,7 @@ export class ACPClient {
   private agentDescription?: string
 
   private readonly sessionToolsFiles = toolsFilesFor(this)
+  private compatibilityObserver?: (method: string, params: Record<string, unknown>) => void
 
   private privateAgent?: PrivateAgent
   private privateSessionDirectory?: SessionDirectory
@@ -418,7 +423,7 @@ export class ACPClient {
 
   constructor(options: ACPClientOptions) {
     this.options = options
-    bindEngine(this, v2Engine)
+    bindEngine(this, selectEngine(options.engine))
     observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
   }
@@ -439,6 +444,18 @@ export class ACPClient {
     }
     this.agentFailure = undefined
     if (hasLostProcess(this)) await this.ipcServer?.stop()
+    if (engineFor(this).scopedTools) {
+      try {
+        const initialized = await this.startProcess(toolsFilePath, true)
+        await this.checkV3Compatibility()
+        return initialized
+      } catch (error) {
+        const rejected = error instanceof KiroACPConnectionError && /Process exited|Process error/.test(error.message)
+        await this.stop()
+        if (rejected) throw new KiroV3CompatibilityError("launch flags rejected")
+        throw error
+      }
+    }
     try {
       return await this.startProcess(toolsFilePath, true)
     } catch (error) {
@@ -477,19 +494,25 @@ export class ACPClient {
     this.ipcServer = createIPCServer({ callMs: this.limits.callMs })
     this.ipcPort = await this.ipcServer.start()
 
-    if (this.options.agent) {
+    if (this.options.agent && !engineFor(this).scopedTools) {
       cleanupLegacyAgentConfigs(cwd)
       try { this.setupAgentConfig(toolsFilePath) } catch (error) {
         await this.stop()
         throw new KiroACPConnectionError(`Private agent profile verification failed: ${(error as Error).message}`)
       }
     }
+    if (engineFor(this).scopedTools && this.options.privateSessionCwd) this.privateSessionDirectory ??= createSessionDirectory(cwd)
 
-    const args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
-    if (this.options.agent) {
-      args.push("--agent", this.agentName)
+    let args: string[]
+    if (engineFor(this).scopedTools) {
+      args = ["acp", "--agent-engine", "v3", "--workspace-trust", "untrusted"]
+    } else {
+      args = ["acp", ...(pinEngine ? ["--agent-engine", "v2"] : [])]
+      if (this.options.agent) {
+        args.push("--agent", this.agentName)
+      }
+      if (this.options.trustAllTools && !this.options.agent) args.push("--trust-all-tools")
     }
-    if (this.options.trustAllTools && !this.options.agent) args.push("--trust-all-tools")
 
     // A crash/error restart calls start() without releaseResources(). Proof
     // must therefore change generation on every spawn, not just on stop().
@@ -595,13 +618,76 @@ export class ACPClient {
 
     const initResult = result as InitializeResult
     const initializeError = engineFor(this).checkInitialize(result)
-    if (initializeError) throw new KiroACPError(initializeError, -1)
+    if (initializeError) {
+      if (engineFor(this).scopedTools) throw new KiroV3CompatibilityError(initializeError)
+      throw new KiroACPError(initializeError, -1)
+    }
     if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
     try { this.privateAgent?.verify() } catch (error) {
       throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
     }
     processFailed(this, false)
     return initResult
+  }
+
+  private async checkV3Compatibility(): Promise<void> {
+    const options = { ...this.options, agent: undefined, agentPrompt: undefined }
+    let sessionId: string | undefined
+    const observations: Array<{ sessionId: string; valid: boolean }> = []
+    let overflow = false
+    let changed = () => {}
+    this.compatibilityObserver = (method, params) => {
+      if (typeof params.sessionId !== "string") return
+      if (method !== "_kiro/customAgent/not_found" && method !== "_kiro/tools/didChange") return
+      const tags = params.tags
+      const valid = method === "_kiro/tools/didChange" && Array.isArray(tags) && tags.every(tag => {
+        if (typeof tag !== "object" || tag === null || Array.isArray(tag)) return false
+        const entry = tag as { tag?: unknown; source?: unknown }
+        return entry.source === "builtin" && (entry.tag === "load_resource" || entry.tag === "tool_call")
+      })
+      if (observations.length < 64) observations.push({ sessionId: params.sessionId, valid })
+      else overflow = true
+      changed()
+    }
+    try {
+      const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(options, []), INITIALIZE_TIMEOUT_MS)
+      const session = result as ACPSession | null
+      if (!session || typeof session.sessionId !== "string" || !session.sessionId) {
+        throw new KiroV3CompatibilityError("malformed probe reply")
+      }
+      sessionId = session.sessionId
+      if (!session.modes || typeof session.modes.currentModeId !== "string" || !Array.isArray(session.configOptions) ||
+        !session.configOptions.some(option => option?.id === "mode" && typeof option.currentValue === "string")) {
+        throw new KiroV3CompatibilityError("malformed probe reply")
+      }
+      try { engineFor(this).checkSessionMode(session, options) }
+      catch { throw new KiroV3CompatibilityError("inline agent ignored") }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new KiroV3CompatibilityError("inline agent ignored")), 5000)
+        changed = () => {
+          const own = observations.filter(observation => observation.sessionId === sessionId)
+          if (overflow || own.some(observation => !observation.valid)) {
+            clearTimeout(timer)
+            reject(new KiroV3CompatibilityError("inline agent ignored"))
+          } else if (own.length) {
+            clearTimeout(timer)
+            resolve()
+          }
+        }
+        changed()
+      })
+    } catch (error) {
+      if (error instanceof KiroACPError && (error.code === -32601 || error.code === -32602)) {
+        throw new KiroV3CompatibilityError("unsupported session operation")
+      }
+      throw error
+    } finally {
+      this.compatibilityObserver = undefined
+      if (sessionId) {
+        try { await this.sendRequest("session/close", { sessionId }, 5000) }
+        catch { throw new KiroV3CompatibilityError("probe cleanup failed") }
+      }
+    }
   }
 
   /**
@@ -691,6 +777,7 @@ export class ACPClient {
     this.availableTools = []
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
+    this.compatibilityObserver = undefined
     if (this.temporaryBridgeDirectory) {
       this.temporaryBridgeDirectory = undefined
       this.resolvedBridgePath = undefined
@@ -739,7 +826,8 @@ export class ACPClient {
     if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
       throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
     }
-    this.verifySessionAgent(session)
+    if (engineFor(this).scopedTools) await this.checkCreatedSessionMode(session)
+    else this.verifySessionAgent(session)
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
     return session
   }
@@ -755,7 +843,8 @@ export class ACPClient {
       throw new KiroACPError("Invalid response from session/load: expected object", -1)
     }
     if (!session.sessionId) session.sessionId = sessionId
-    this.verifySessionAgent(session)
+    if (engineFor(this).scopedTools) await this.checkCreatedSessionMode(session)
+    else this.verifySessionAgent(session)
     this.sessionMcpEntries.set(session.sessionId, mcpServers)
     return session
   }
@@ -801,6 +890,14 @@ export class ACPClient {
     }
     if (invalid || unexpected.length) {
       throw this.failAgent(`kiro-cli ${this.kiroVersion} did not expose an isolated private agent directory: missing or invalid profile proof, or unexpected mode ids: ${unexpected.length ? unexpected.join(", ") : "none (invalid inventory or private profile nonce)"}. ${PRIVATE_AGENT_UPDATE_HINT}`)
+    }
+  }
+
+  private async checkCreatedSessionMode(session: ACPSession): Promise<void> {
+    try { engineFor(this).checkSessionMode(session, this.options) }
+    catch (error) {
+      try { await this.sendRequest("session/close", { sessionId: session.sessionId }, 5000) } catch {}
+      throw error
     }
   }
 
@@ -851,6 +948,7 @@ export class ACPClient {
 
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
+    if (engineFor(this).scopedTools && !this.sessionMcpEntries.has(sessionId)) throw new KiroModeError("unknown session")
 
     const token = Symbol()
     this.promptTokens.set(sessionId, token)
@@ -927,7 +1025,7 @@ export class ACPClient {
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
-    if (this.options.agent && modeId !== this.agentName) throw this.failAgent("Refusing to switch away from the private agent")
+    if (!engineFor(this).scopedTools && this.options.agent && modeId !== this.agentName) throw this.failAgent("Refusing to switch away from the private agent")
     await this.sendRequest("session/set_mode", { sessionId, modeId })
   }
 
@@ -1340,7 +1438,7 @@ export class ACPClient {
       }
 
       // Check immediately before each session request; this cannot preempt Kiro's own file watcher between checks.
-      if (this.options.agent && ["session/new", "session/load", "session/prompt"].includes(method)) {
+      if (!engineFor(this).scopedTools && this.options.agent && ["session/new", "session/load", "session/prompt"].includes(method)) {
         try {
           if (!this.privateAgent) throw new Error("Private agent directory is missing")
           this.privateAgent.verify()
@@ -1486,7 +1584,9 @@ export class ACPClient {
       return
     }
 
-    if (this.options.onPermission) {
+    if (engineFor(this).scopedTools) {
+      this.sendResponse(id, ACPClient.selectPermissionDecision(request, "reject_once"))
+    } else if (this.options.onPermission) {
       const decision = this.options.onPermission(request)
       this.sendResponse(id, decision)
     } else {
@@ -1519,10 +1619,11 @@ export class ACPClient {
 
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
+    this.compatibilityObserver?.(msg.method, params)
 
     switch (msg.method) {
       case "_kiro.dev/agent/not_found":
-        if (this.options.agent) this.failAgent(`kiro-cli ${this.kiroVersion} could not find the private agent "${this.agentName}". Refusing to use a fallback agent. ${PRIVATE_AGENT_UPDATE_HINT}`)
+        if (!engineFor(this).scopedTools && this.options.agent) this.failAgent(`kiro-cli ${this.kiroVersion} could not find the private agent "${this.agentName}". Refusing to use a fallback agent. ${PRIVATE_AGENT_UPDATE_HINT}`)
         break
       case "session/update":
         this.handleSessionUpdate(params)
