@@ -102,6 +102,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     clientInfo: settings.clientInfo,
     mcpTimeout: settings.mcpTimeout,
     onToolCallCancelled: callId => { for (const listener of [...cancellationListeners]) { try { listener(callId) } catch {} } },
+    onSessionReplaced: (_previous, _replacement, affinities) => { for (const affinity of affinities) affinityPrompts.set(affinity, []) },
   }
 
   const client = new ACPClient(clientOptions)

@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { v3Harness } from "./v3-fixtures"
 import { deadline } from "./v3-call-fixture"
+import type { TurnRegistry } from "../src/turn-registry"
 
-export async function lostTurnFixture(requestHeaders: Record<string, string> = { "x-session-affinity": "lost-conversation", "x-opencode-session-id": "host" }) {
+export async function lostTurnFixture(requestHeaders: Record<string, string> = { "x-session-affinity": "lost-conversation", "x-opencode-session-id": "host" }, turns?: TurnRegistry) {
   const h = v3Harness()
   let held: Promise<Response> | undefined, previous = "", promptId = 0
   const tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
@@ -23,7 +24,7 @@ export async function lostTurnFixture(requestHeaders: Record<string, string> = {
     held = fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${ipc.getSecret()}` }, body: JSON.stringify({ callId: "host-call", toolName: "echo", args: { key: "value" }, laneId: path, laneGeneration: file.laneGeneration }) })
     return true
   })
-  const model = new KiroACPLanguageModel("model", { client: h.client, contextWindow: 10000, stall: { afterMs: 0 } })
+  const model = new KiroACPLanguageModel("model", { client: h.client, turns, contextWindow: 10000, stall: { afterMs: 0 } })
   const first: any[] = []
   for await (const part of (await model.doStream({ tools, headers, prompt: history })).stream) first.push(part)
   history.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: "host-call", toolName: "echo", input: { key: "value" } }] },

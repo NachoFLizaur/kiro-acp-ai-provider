@@ -18,7 +18,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
-import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
+import { persistSession, loadPersistedSession, clearPersistedSession, persistClearPrefix, loadClearBoundary, type ClearBoundary } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
@@ -123,6 +123,7 @@ const MAX_SETTLED_TURNS = 64
 const MAX_RETIRED_CALL_IDS = 1_000
 interface ModelDelivery { assertCurrent(callId: string): void; cancel(callId: string): void }
 const modelDeliveries = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, () => ModelDelivery | undefined>()
+const preparedClearPrompts = new WeakSet<LanguageModelV3Prompt>()
 
 interface TurnCarry {
   events: CarriedEvent[]
@@ -422,6 +423,7 @@ function formatReasonSuffix(reason: string | undefined): string {
 // ---------------------------------------------------------------------------
 
 function buildStreamError(err: unknown, env?: Record<string, string>): Error {
+  if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === "session-closed") return err
   if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON) {
     return new KiroACPError(NOT_LOGGED_IN_MESSAGE, err.code, err.data)
   }
@@ -1111,16 +1113,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private persistSessionBinding(sessionId: string, affinityId: string): void {
     const superseded = this.config.sessionId && this.config.sessionId !== sessionId ? this.config.sessionId : undefined
     persistSession(this.client.getCwd(), sessionId, affinityId, this.storedAgentName(), engineFor(this.client).id, superseded)
-    if (engineFor(this.client).scopedTools) rememberSessionMapping(this.client, sessionId, affinityId)
+    if (engineFor(this.client).scopedTools) {
+      rememberSessionMapping(this.client, sessionId, affinityId)
+      const cached = this.client.getClearPrefix(sessionId)
+      const boundary = cached !== undefined ? cached ?? {} : loadClearBoundary(this.client.getCwd(), affinityId)
+      if (boundary) {
+        this.client.setClearPrefix(sessionId, boundary)
+        persistClearPrefix(this.client.getCwd(), affinityId, sessionId, boundary)
+      }
+    }
   }
 
   private async acquireV3Session(tools: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool> | undefined, affinityId?: string, signal?: AbortSignal, preferredSessionId?: string): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
     signal?.throwIfAborted()
     const persisted = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     const compatible = persisted?.engine === "v3" && persisted.agentName === this.storedAgentName()
-    const configured = this.config.sessionId && !sessionSuperseded(this.client, this.config.sessionId) && persisted?.supersededSessionId !== this.config.sessionId
-      ? this.config.sessionId : undefined
-    const candidate = preferredSessionId ?? (configured && (!persisted || compatible && persisted.kiroSessionId === configured) ? configured : compatible ? persisted.kiroSessionId : undefined)
+    const configuredId = this.config.sessionId ? this.client.getSessionReplacement(this.config.sessionId) : undefined
+    const configured = configuredId && !sessionSuperseded(this.client, configuredId) && persisted?.supersededSessionId !== configuredId
+      ? configuredId : undefined
+    const persistedId = persisted ? this.client.getSessionReplacement(persisted.kiroSessionId) : undefined
+    const candidate = preferredSessionId ?? (configured && (!persisted || compatible && persistedId === configured) ? configured : compatible ? persistedId : undefined)
     if (candidate) this.client.assertSessionIdle(candidate)
     let path = candidate ? this.client.getSessionToolsFilePath(candidate) : undefined
     const generation = randomBytes(16).toString("hex")
@@ -1302,6 +1314,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       ...(engineFor(this.client).scopedTools ? { refreshOnCall: true, laneGeneration: generation } : {}),
     }
     writeTrackedToolsFile(this.client, toolsFilePath, JSON.stringify(toolsData, null, 2))
+    if (engineFor(this.client).scopedTools) this.client.cacheToolsFile(toolsFilePath, newTools)
     return toolNames
   }
 
@@ -1565,6 +1578,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const childAffinity = affinity === `${key}:ephemeral` ? affinity : key
       options = { ...options, headers: { ...options.headers, "x-session-affinity": childAffinity } }
     }
+    options = this.applyClearBoundary(options)
     if (!this.config.affinityPrompts) return options
     const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts, this.config.affinityStore)
     const affinityId = affinityFromOptions(intercepted)
@@ -1573,6 +1587,48 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     debugLogIntercept(this.modelId, options, intercepted)
     return intercepted
+  }
+
+  private applyClearBoundary(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
+    /* Before interception, verify saved prefix/start hashes; absent clear intent bypasses, while invalid or changed proof keeps only the latest query. */
+    if (!engineFor(this.client).scopedTools || preparedClearPrompts.has(options.prompt)) return options
+    const affinity = affinityFromOptions(options)
+    const key = affinity && this.config.affinityPrompts && !(options.tools ?? []).length ? `${affinity}:ephemeral` : affinity
+    const saved = key ? loadPersistedSession(this.client.getCwd(), key) : null
+    const id = saved ? this.client.getSessionReplacement(saved.kiroSessionId) : this.config.sessionId ? this.client.getSessionReplacement(this.config.sessionId) : undefined
+    const cached = id ? this.client.getClearPrefix(id) : undefined
+    const marker = key && (!saved || saved.engine === "v3") ? loadClearBoundary(this.client.getCwd(), key) : undefined
+    let boundary: ClearBoundary | undefined = marker ?? (saved?.engine === "v3" && saved.cleared ? { prefix: saved.clearPrefix, start: saved.clearStart } : cached === null ? {} : cached)
+    if (!boundary) return options
+    if (boundary.prefix !== undefined && (!Array.isArray(boundary.prefix) || !boundary.prefix.every(hash => typeof hash === "string" && /^[a-f0-9]{40}$/.test(hash))) ||
+      boundary.start !== undefined && (typeof boundary.start !== "string" || !/^[a-f0-9]{40}$/.test(boundary.start))) boundary = {}
+    const hashes = hashPromptMessages(options.prompt)
+    let count = boundary.prefix?.length ?? -1
+    const matches = count >= 0 && boundary.prefix!.every((hash, index) => hashes[index] === hash) && hashes[count] === boundary.start
+    if (!matches) {
+      const matchesStart = boundary.start ? hashes.flatMap((hash, index) => hash === boundary!.start ? [index] : []) : []
+      if (matchesStart.length === 1) count = matchesStart[0]!
+      else {
+        const last = options.prompt.length - 1
+        if (options.prompt[last]?.role !== "user" || isToolMediaMessage(options.prompt, last)) return options
+        count = hashPromptMessages(options.prompt.slice(0, userQueryIndexes(options.prompt)[0] ?? last)).length
+      }
+      boundary = { prefix: hashes.slice(0, count), start: hashes[count] }
+      if (key) {
+        this.config.affinityPrompts?.set(key, [])
+        this.steeringLedger.reset(`affinity:${key}`)
+        persistClearPrefix(this.client.getCwd(), key, id ?? "", boundary)
+      }
+      if (id) this.client.setClearPrefix(id, boundary)
+    }
+    let removed = 0
+    const prompt = options.prompt.filter(message => message.role === "system" || removed++ >= count)
+    const tracked = key ? this.config.affinityPrompts?.get(key) : undefined
+    if (key && tracked?.length && boundary.prefix && tracked.slice(0, count).every((hash, index) => hash === boundary!.prefix![index])) {
+      this.config.affinityPrompts?.set(key, tracked.slice(count))
+    }
+    preparedClearPrompts.add(prompt)
+    return { ...options, prompt }
   }
 
   private childSessionKey(options: LanguageModelV3CallOptions): string | undefined {
@@ -1633,6 +1689,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (engineFor(this.client).scopedTools) {
+      this.client.assertHistoryIdle(affinityFromOptions(options))
       const pending = this.findPendingTurnForResults(this.extractToolResults(options.prompt), options)
       if (pending) {
         const turn = pending.state
@@ -1971,7 +2028,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     initialStall?: { stalledMs: number; hint: string | undefined; reason: string | undefined }
     initialCarry?: TurnCarry
     initialSettled?: PendingTurnState["settled"]
-    recoverPrompt?: (error: unknown) => Promise<LanguageModelV3StreamResult | undefined>
+    recoverPrompt?: (error: unknown, partial?: string) => Promise<LanguageModelV3StreamResult | undefined>
+    recoverAfterOutput?: boolean
     /** Called when tool calls are flushed to save/update pending turn state. */
     savePendingTurn: (state: {
       pendingToolCalls: Map<string, PendingToolCall>
@@ -2009,6 +2067,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let textStarted = false
     let reasoningStarted = false
     let outputCharCount = initialOutputCharCount
+    let recoveryText = "", recoveryTextTruncated = false
     let streamClosed = false
     const carry: TurnCarry = { events: [], chars: 0 }
     const carryEvent = (event: CarriedEvent): void => {
@@ -2459,6 +2518,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onUpdate = (update: SessionUpdate): void => {
+      /* Steering/image recovery retains only a bounded answer-text tail before replay; reasoning is not copied into history. */
+      if (params.recoverAfterOutput && update.sessionUpdate === "agent_message_chunk") {
+        const text = (update.content as { text?: unknown } | undefined)?.text
+        if (typeof text === "string") {
+          recoveryText += text
+          if (recoveryText.length > MAX_CARRIED_CHARS) {
+            recoveryTextTruncated = true
+            recoveryText = recoveryText.slice(-MAX_CARRIED_CHARS)
+            if (/^[\uDC00-\uDFFF]/.test(recoveryText)) recoveryText = recoveryText.slice(1)
+          }
+        }
+      }
       const meta = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
       if (engineFor(this.client).scopedTools && update.sessionUpdate === "session_info_update" && meta?.kind === "context_usage" &&
         !("breakdown" in meta) && !streamClosed) {
@@ -2697,20 +2768,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (engineFor(this.client).scopedTools && (textStarted || reasoningStarted) && sessionNeedsRecovery(this.client, sessionId, err)) {
             await retireSession(this.client, sessionId, { affinityId })
           }
-          if (!streamClosed && params.recoverPrompt && !promptAbort.signal.aborted && !textStarted && !reasoningStarted) {
+          if (!streamClosed && params.recoverPrompt && !promptAbort.signal.aborted && (params.recoverAfterOutput || !textStarted && !reasoningStarted)) {
             try {
-              const replacement = await params.recoverPrompt(err)
+              const partial = recoveryText ? `${recoveryTextTruncated ? "[Earlier partial response truncated.]\n" : ""}${recoveryText}` : undefined
+              const replacement = await params.recoverPrompt(err, partial)
               if (replacement) {
+                if (reasoningStarted) { writePart({ type: "reasoning-end", id: reasoningId }); reasoningStarted = false }
+                if (textStarted) { writePart({ type: "text-end", id: textId }); textStarted = false }
                 finishStallTracking(() => undefined)
                 if (debounceTimer) clearTimeout(debounceTimer)
                 removeAbortListener()
+                const prefix = `recovered-${randomBytes(4).toString("hex")}-`
                 for await (const part of replacement.stream) {
                   if (part.type === "stream-start") {
                     if (streamStarted) continue
                     streamStarted = true
                   }
                   currentDelivery = modelDeliveries.get(replacement.stream)?.()
-                  writePart(part)
+                  const forwarded = part.type === "text-start" || part.type === "text-delta" || part.type === "text-end" ||
+                    part.type === "reasoning-start" || part.type === "reasoning-delta" || part.type === "reasoning-end" ? { ...part, id: `${prefix}${part.id}` } : part
+                  writePart(forwarded)
                 }
                 this.config.turns?.release(promptAbort)
                 streamClosed = true
@@ -2992,17 +3069,19 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
 
   private async recoverPromptStream(sessionId: string, options: LanguageModelV3CallOptions, abort: AbortController, error: unknown,
-    budget = 1, images: ContentBlock[] = []): Promise<LanguageModelV3StreamResult | undefined> {
+    budget = 1, images: ContentBlock[] = [], partial?: string): Promise<LanguageModelV3StreamResult | undefined> {
     if (!sessionNeedsRecovery(this.client, sessionId, error)) return
     const pending = this.pendingTurns.get(sessionId)
     if (pending?.promptAbort === abort) this.pendingTurns.delete(sessionId)
     const affinity = affinityFromOptions(options)
     await retireSession(this.client, sessionId, { affinityId: affinity })
+    this.steeringLedger.reset(affinity ? `affinity:${affinity}` : `session:${sessionId}`)
     if (budget <= 0) return
     const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, abort.signal]) : abort.signal
     const host = hostSessionFromOptions(options)
     const key = affinity ? `affinity:${affinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
-    try { return await withConversationLock(this.client, key, signal, () => this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, budget - 1, images)) }
+    const replay = partial ? { ...options, prompt: [...options.prompt, { role: "assistant" as const, content: [{ type: "text" as const, text: partial }] }] } : options
+    try { return await withConversationLock(this.client, key, signal, () => this.startFreshPrompt({ ...replay, abortSignal: signal }, true, undefined, budget - 1, images)) }
     catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
   }
 
@@ -3042,7 +3121,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         initialStall: { stalledMs: turn.stalledMs, hint: turn.stallHint, reason: turn.stallReason },
         initialCarry: turn.carry,
         initialSettled: turn.settled,
-        recoverPrompt: engineFor(this.client).scopedTools ? error => this.recoverPromptStream(sessionId, options, turn.promptAbort, error) : undefined,
+        recoverPrompt: engineFor(this.client).scopedTools ? (error, partial) => this.recoverPromptStream(sessionId, options, turn.promptAbort, error, 1, [], partial) : undefined,
+        recoverAfterOutput: engineFor(this.client).scopedTools,
         savePendingTurn: (state) => {
           turn.pendingToolCalls = state.pendingToolCalls
           turn.outputCharCount = state.outputCharCount
@@ -3121,16 +3201,19 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (this.discardedTurns.has(turn.promptAbort) || this.discardedTurns.has(promptAbort) || options.abortSignal?.aborted) {
+      this.config.turns?.release(turn.promptAbort)
       this.config.turns?.release(promptAbort)
       return this.cancelledStreamResult()
     }
 
     // 4. Clean up the pending turn
     this.pendingTurns.delete(sessionId)
+    this.config.turns?.release(turn.promptAbort)
 
     // 5. Create a NEW prompt stream for the follow-up with images
     if (engineFor(this.client).scopedTools && !this.client.sessionUsable(sessionId, "prompt")) {
       await retireSession(this.client, sessionId, { affinityId: turn.affinityId })
+      this.steeringLedger.reset(steeringKey)
       const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, promptAbort.signal]) : promptAbort.signal
       try { return await this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, 1, imageBlocks) }
       catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
@@ -3156,7 +3239,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialOutputCharCount: 0,
       streamSegment: 0,
       options,
-      recoverPrompt: engineFor(this.client).scopedTools ? error => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, imageBlocks) : undefined,
+      recoverPrompt: engineFor(this.client).scopedTools ? (error, partial) => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, imageBlocks, partial) : undefined,
+      recoverAfterOutput: engineFor(this.client).scopedTools,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
           sessionGeneration: engineFor(this.client).scopedTools ? this.client.getSessionGeneration(sessionId) : undefined,

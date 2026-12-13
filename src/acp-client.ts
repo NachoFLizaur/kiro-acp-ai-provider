@@ -12,7 +12,9 @@ import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from ".
 import { createPrivateAgent, type PrivateAgent } from "./private-agent"
 import { createSessionDirectory, type SessionDirectory } from "./session-directory"
 import { createPrivateProcessDirectory, type PrivateProcessDirectory } from "./private-process-directory"
-import { registerRetirementOwner, retireSession } from "./v3-turn-recovery"
+import { registerRetirementOwner, retireSession, sessionMappingKeys, rememberSessionMapping } from "./v3-turn-recovery"
+import { replacePersistedSessions, type ClearBoundary } from "./session-storage"
+import type { MCPToolDefinition } from "./mcp-bridge-tools"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
 import { kiroLaunch, resolveKiroExecutable } from "./kiro-command"
 import { externalAgentNames } from "./agent-inventory"
@@ -172,6 +174,8 @@ export interface ACPClientOptions {
   privateSessionCwd?: boolean
   /** Observe v3 call cancellation before host work starts; cloned clients retain this optional hook. */
   onToolCallCancelled?: (callId: string) => void
+  /** Observe client-owned clear rebinding, independent of request-model lifetime. */
+  onSessionReplaced?: (previous: string, replacement: string, affinities: string[]) => void
 }
 
 export interface PromptOptions {
@@ -425,6 +429,11 @@ export class ACPClient {
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
+  private readonly toolsSnapshots = new Map<string, MCPToolDefinition[]>()
+  private readonly historyTools = new Map<string, MCPToolDefinition[]>()
+  private readonly sessionReplacements = new Map<string, string>()
+  private readonly clearedPrefixes = new Map<string, ClearBoundary | null>()
+  private readonly clearingSessions = new Set<string>()
 
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
@@ -888,6 +897,10 @@ export class ACPClient {
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
     this.sessionBridgePaths.clear()
+    this.toolsSnapshots.clear()
+    this.historyTools.clear()
+    this.sessionReplacements.clear()
+    this.clearedPrefixes.clear()
     this.v3Sessions.clear()
     this.compatibilityObserver = undefined
     this.v3StartupReady = false
@@ -952,6 +965,7 @@ export class ACPClient {
       if (!scoped) this.verifySessionAgent(session)
       registration = entry
       if (entry && toolsFilePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, toolsFilePath)
+      if (entry) this.rememberHistoryTools(sessionId, toolsFilePath)
       if (entry) this.v3Sessions.complete(entry, session)
       else engineFor(this).checkSessionMode(session, this.options)
       this.sessionMcpEntries.set(sessionId, mcpServers)
@@ -998,6 +1012,7 @@ export class ACPClient {
       if (entry) this.v3Sessions.complete(entry, session)
       else engineFor(this).checkSessionMode(session, this.options)
       this.sessionMcpEntries.set(session.sessionId, mcpServers)
+      if (entry) this.rememberHistoryTools(sessionId, effectivePath)
       if (entry) {
         await this.v3Sessions.waitForReady(entry)
         this.publishSessionTools(sessionId)
@@ -1057,12 +1072,12 @@ export class ACPClient {
     }
   }
 
-  /** Read only cached startup and session state; v2 bypasses this gate and host work still requires a configured agent. */
+  /** Read cached startup/session/clear state; v2 bypasses, while host work requires a configured agent and no clear in progress. */
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!engineFor(this).scopedTools) return true
     const entry = this.v3Sessions.get(sessionId)
     return this.running && this.v3StartupReady && entry?.status.kind === "ready" &&
-      (action === "prompt" || (!!this.options.agent && !!entry.serverName))
+      (action === "prompt" || (!!this.options.agent && !!entry.serverName && !this.clearingSessions.has(sessionId)))
   }
 
   /** Refuse an unusable session without repair, asynchronous work or filesystem access. */
@@ -1086,12 +1101,13 @@ export class ACPClient {
 
   /** Return an idle, ready resident session without reading Kiro or the filesystem. */
   getResidentSession(sessionId: string): ACPSession | undefined {
-    return this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId) ? this.v3Sessions.get(sessionId)?.session : undefined
+    return this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId) && !this.clearingSessions.has(sessionId) ? this.v3Sessions.get(sessionId)?.session : undefined
   }
 
   /** Refuse a busy v3 turn before any bridge tools-file refresh; legacy sessions retain their existing path. */
   assertSessionIdle(sessionId: string): void {
     if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
+    if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
   }
 
   /** Read the retained tools path only for an idle, ready v3 session. */
@@ -1130,7 +1146,7 @@ export class ACPClient {
 
   /** Close a registered v3 session and forget its local state, even when Kiro refuses the close. */
   async closeSession(sessionId: string): Promise<void> {
-    await retireSession(this, sessionId)
+    await retireSession(this, sessionId, { keepTurn: false, error: new KiroACPError("Session was closed", -1, { reason: "session-closed" }) })
   }
 
   private forgetSession(sessionId: string): void {
@@ -1234,6 +1250,7 @@ export class ACPClient {
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
     this.assertV3Started()
+    if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
     this.assertSessionMode(sessionId)
     if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
     if (engineFor(this).scopedTools) {
@@ -1433,6 +1450,15 @@ export class ACPClient {
     command: string,
     args: Record<string, unknown> = {},
   ): Promise<CommandResult> {
+    const history = engineFor(this).historyCommand?.(command, sessionId)
+    if (history?.kind === "clear") return this.clearSession(sessionId)
+    if (history?.kind === "compact") {
+      const result = await this.sendSessionRequest(history.method, history.params)
+      if (!isRecord(result) || result.success !== undefined && typeof result.success !== "boolean") {
+        throw new KiroACPError("Invalid response from session compact: invalid success field", -1)
+      }
+      return { ...result, success: result.success !== false, message: typeof result.message === "string" ? result.message : "" }
+    }
     const result = await this.sendSessionRequest("_kiro.dev/commands/execute", {
       sessionId,
       command: { command, args },
@@ -1442,6 +1468,84 @@ export class ACPClient {
       throw new KiroACPError("Invalid response from commands/execute: missing success field", -1)
     }
     return commandResult
+  }
+
+  /** Resolve a clear replacement without loading the superseded session. */
+  getSessionReplacement(sessionId: string): string { return this.sessionReplacements.get(sessionId) ?? sessionId }
+
+  /** Refuse conversation setup from cached clear ownership before it can race the user's history reset. */
+  assertHistoryIdle(affinityId?: string): void {
+    if (!engineFor(this).scopedTools || !affinityId) return
+    for (const id of this.clearingSessions) {
+      if (sessionMappingKeys(this, id).includes(affinityId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
+    }
+  }
+
+  /** Read the client-owned clear boundary; undefined is not cleared and null has not yet received its first query. */
+  getClearPrefix(sessionId: string): ClearBoundary | null | undefined { return this.clearedPrefixes.get(sessionId) }
+
+  /** Keep only hashes of pre-clear history for anonymous/configured requests. */
+  setClearPrefix(sessionId: string, boundary: ClearBoundary): void {
+    this.clearedPrefixes.set(sessionId, boundary)
+    if (this.clearedPrefixes.size > 1024) this.clearedPrefixes.delete(this.clearedPrefixes.keys().next().value!)
+  }
+
+  /** Cache SDK tool definitions before retirement can remove the bridge file; snapshots never admit a tool call. */
+  cacheToolsFile(path: string, tools: MCPToolDefinition[]): void {
+    if (!engineFor(this).scopedTools) return
+    this.toolsSnapshots.set(path, tools)
+    for (const [id, owned] of this.sessionBridgePaths) if (owned === path) this.rememberHistoryTools(id, path)
+  }
+
+  private rememberHistoryTools(sessionId: string, path?: string): void {
+    /* Capture SDK definitions before retirement removes the file; missing proof yields empty definitions, with at most 1024 session snapshots. */
+    let tools = path ? this.toolsSnapshots.get(path) : undefined
+    if (path && !tools) {
+      try { const file = JSON.parse(readFileSync(path, "utf8")); if (Array.isArray(file.tools)) tools = file.tools } catch {}
+    }
+    this.historyTools.delete(sessionId)
+    this.historyTools.set(sessionId, tools ?? [])
+    if (this.historyTools.size > 1024) this.historyTools.delete(this.historyTools.keys().next().value!)
+  }
+
+  private async clearSession(requested: string): Promise<CommandResult> {
+    const previous = this.getSessionReplacement(requested)
+    const bridge = this.sessionBridgePaths.get(previous)
+    /* Read prompt/bridge/clear ownership before mutation; busy refuses locally, while an invalidated old generation never cancels the user's clear. */
+    if (this.promptTokens.has(previous) || this.clearingSessions.has(previous) || bridge && this.ipcServer?.hasPendingLane?.(bridge)) throw new KiroACPError("Cannot clear a session while a prompt/tool is running or clear is in progress", -1, { reason: "session-busy" })
+    const tools = this.historyTools.get(previous) ?? [], affinities = sessionMappingKeys(this, previous)
+    this.clearingSessions.add(previous)
+    let replacement: string | undefined
+    try {
+      await this.withEnsureClientLock(async () => { if (!this.running) await this.start() })
+      this.clearingSessions.add(previous)
+      let session: ACPSession | undefined
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const path = this.options.agent ? this.createSessionToolsFilePath(randomBytes(4).toString("hex")) : undefined
+        if (path) {
+          writeTrackedToolsFile(this, path, JSON.stringify({ tools, cwd: this.options.cwd, ipcPort: this.ipcPort, ipcSecret: this.ipcServer?.getSecret(),
+            refreshOnCall: true, laneGeneration: randomBytes(16).toString("hex") }))
+          this.cacheToolsFile(path, tools)
+        }
+        try { session = path ? await this.createSessionWithToolsPath(path) : await this.createSession(); break }
+        catch (error) { if (path) this.removeSessionToolsFile(path); if (!(error instanceof KiroModeError) || attempt > 0) throw error }
+      }
+      replacement = session!.sessionId
+      this.clearingSessions.add(replacement)
+      const changed = replacePersistedSessions(this.options.cwd, previous, replacement, inlineAgentId(this.options), affinities)
+      for (const affinity of changed) rememberSessionMapping(this, replacement, affinity)
+      for (const [id, current] of this.sessionReplacements) if (current === previous) this.sessionReplacements.set(id, replacement)
+      this.sessionReplacements.set(previous, replacement)
+      this.clearedPrefixes.set(replacement, null)
+      if (this.sessionReplacements.size > 1024) this.sessionReplacements.delete(this.sessionReplacements.keys().next().value!)
+      if (this.clearedPrefixes.size > 1024) this.clearedPrefixes.delete(this.clearedPrefixes.keys().next().value!)
+      try { this.options.onSessionReplaced?.(previous, replacement, changed) } catch {}
+      await retireSession(this, previous, { keepTurn: false })
+      return { success: true, message: "", data: { sessionId: replacement } }
+    } finally {
+      this.clearingSessions.delete(previous)
+      if (replacement) this.clearingSessions.delete(replacement)
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1565,6 +1669,7 @@ export class ACPClient {
   }
 
   removeSessionToolsFile(filePath: string): void {
+    this.toolsSnapshots.delete(filePath)
     removeTrackedToolsFile(this, filePath)
   }
 

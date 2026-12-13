@@ -64,6 +64,8 @@ export interface IPCServerOptions {
 }
 
 export interface IPCServer {
+  /** Read pending work for one bridge without coupling unrelated sessions or retaining another call store. */
+  hasPendingLane?(laneId: string): boolean
   /** Cancel the selected bridge generation, or all its pending calls when no generation is supplied. */
   cancelLane?(laneId: string, generation?: string): void
   /** Observe unmarked pending-request disconnects using their captured generation. */
@@ -234,6 +236,11 @@ class IPCServerImpl implements IPCServer {
 
   getPendingCount(): number {
     return this.pendingCalls.size
+  }
+
+  hasPendingLane(laneId: string): boolean {
+    for (const call of this.pendingCalls.values()) if (call.laneId === laneId) return true
+    return false
   }
 
   hasPendingCall(callId: string): boolean {

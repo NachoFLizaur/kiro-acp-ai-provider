@@ -14,6 +14,7 @@ export interface KiroEngine {
   logDir(result: unknown): string | undefined
   stallLog(logDir?: string): { path: string; format: "text" | "jsonl" } | undefined
   usageEvent?(update: SessionUpdate): KiroUsageEvent | undefined
+  historyCommand?(command: string, sessionId: string): { kind: "clear" } | { kind: "compact"; method: string; params: { sessionId: string } } | undefined
   newSessionParams(options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   loadParams(sessionId: string, options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   checkSessionMode(session: ACPSession, options: ACPClientOptions): void
@@ -117,6 +118,10 @@ export const v3Engine: KiroEngine = {
   id: "v3",
   scopedTools: true,
   toolDebounceMs: 1500,
+  historyCommand(command, sessionId) {
+    if (command === "clear") return { kind: "clear" }
+    if (command === "compact") return { kind: "compact", method: "_kiro/session/compact", params: { sessionId } }
+  },
   /* Read only the initialized process's advertised absolute path before enabling JSONL reads; missing/relative paths disable hints. */
   logDir(result) {
     if (!record(result) || !record(result.agentCapabilities)) return
