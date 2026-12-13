@@ -13,7 +13,7 @@ test("v3 initializes without agentInfo and launches untrusted without v2 flags o
   } finally { await h.dispose() }
 })
 
-test("the provider propagates v3 and leaves v2 as the default", async () => {
+test("the provider preserves explicit engine options and leaves default selection unconfigured", async () => {
   for (const engine of [undefined, "v2", "v3"] as const) {
     const provider = createKiroAcp({ engine })
     expect(provider.getClient().getOptions().engine).toBe(engine)

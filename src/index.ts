@@ -17,6 +17,7 @@ export {
   type PermissionRequest,
   type PermissionDecision,
   type InitializeResult,
+  type KiroEngineStatus,
   type CommandResult,
   type EffortOptionsResult,
   type SessionMetadata,

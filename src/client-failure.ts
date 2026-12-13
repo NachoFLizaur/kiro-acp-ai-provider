@@ -34,3 +34,17 @@ export function consumeLostPrompt(client: ACPClient, sessionId: string): boolean
 export function forgetLostPrompts(client: ACPClient): void {
   interrupted.delete(client)
 }
+
+/** Keep scoped crash markers across pre-conversation fallback teardown; ordinary stop still forgets them, and the existing 64-id limit applies. */
+export async function preserveLostPrompts(client: ACPClient, action: () => Promise<void>): Promise<void> {
+  const previous = interrupted.get(client)
+  try { await action() }
+  finally {
+    const current = interrupted.get(client)
+    if (previous && previous !== current) {
+      for (const id of current ?? []) previous.add(id)
+      while (previous.size > MAX_INTERRUPTED_SESSIONS) previous.delete(previous.values().next().value!)
+      if (previous.size) interrupted.set(client, previous)
+    }
+  }
+}

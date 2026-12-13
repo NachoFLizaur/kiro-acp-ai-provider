@@ -267,7 +267,7 @@ export const v3Engine: KiroEngine = {
   },
 }
 
-export const engineDefaults: { value: "v2" | "v3" } = { value: "v2" }
+export const engineDefaults: { value: "v2" | "v3" } = { value: "v3" }
 
 /** Select an adapter before startup; unsupported values never reach process creation. */
 export function selectEngine(value: unknown): KiroEngine {

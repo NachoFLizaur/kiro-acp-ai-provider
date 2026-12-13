@@ -6,12 +6,12 @@
     "test/ipc-server.test.ts",
     "test/lane-router.test.ts",
     "test/delivery-ledger.test.ts",
-    "test/steering-ledger.test.ts",
     "test/tool-time-limit.test.ts",
     "test/tool-result-pager-bounds.test.ts",
     "test/replay-tool-calls.test.ts"
   ],
   "exclusions": {
-    "initial-envelope": "The first matrix covers exports, storage, delivery, routing, timing, paging and paired replay. Startup-sensitive and model-stub suites are evaluated separately before widening."
+    "initial-envelope": "The first matrix covers exports, storage, delivery, routing, timing, paging and paired replay. Startup-sensitive and model-stub suites are evaluated separately before widening.",
+    "test/steering-ledger.test.ts": "Injects notifications directly into an unregistered real client; v3 must reject those. Ledger/state bounds still run in the pinned full suite."
   }
 }

@@ -24,7 +24,7 @@ import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { embeddedBridge } from "./bridge-launch"
-import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
+import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed, preserveLostPrompts } from "./client-failure"
 import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./client-tools"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
@@ -129,6 +129,14 @@ export interface PermissionDecision {
 export interface InitializeResult {
   agentInfo: { name: string; version: string }
   agentCapabilities: Record<string, unknown>
+}
+
+/** Main-client engine selection; process readiness is not per-session tool authorization. */
+export interface KiroEngineStatus {
+  readonly engine: "v2" | "v3"
+  readonly selection: "default" | "explicit"
+  readonly ready: boolean
+  readonly fallbackReason?: string
 }
 
 export interface CommandResult {
@@ -417,6 +425,9 @@ export class ACPClient {
   private readonly sessionToolsFiles = toolsFilesFor(this)
   private compatibilityObserver?: (method: string, params: Record<string, unknown>) => void
   private engineCommitted = false
+  private startupReady = false
+  private engineSelection: "default" | "explicit"
+  private fallbackReason?: string
   private v3StartupReady = false
   private readonly explicitEngine: boolean
   private readonly v3Sessions = new V3SessionRegistry()
@@ -465,6 +476,7 @@ export class ACPClient {
   constructor(options: ACPClientOptions) {
     this.options = options
     this.explicitEngine = options.engine !== undefined
+    this.engineSelection = this.explicitEngine ? "explicit" : "default"
     bindEngine(this, selectEngine(options.engine))
     observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
@@ -481,12 +493,20 @@ export class ACPClient {
     return this.limits
   }
 
+  /** Report a detached main-client status; ready requires successful startup and fallbackReason records a successful default fallback. */
+  getEngineStatus(): KiroEngineStatus {
+    return { engine: engineFor(this).id, selection: this.engineSelection, ready: this.running && this.startupReady,
+      ...(this.fallbackReason === undefined ? {} : { fallbackReason: this.fallbackReason }),
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Lifecycle
   // -------------------------------------------------------------------------
 
   async start(toolsFilePath?: string): Promise<InitializeResult> {
     if (this.running) throw new KiroACPConnectionError("Client is already running")
+    this.startupReady = false
     await this.agentTeardown
     if (this.process && !await this.terminateProcess(this.process, false)) {
       throw new KiroACPConnectionError("Previous kiro-cli did not close after SIGKILL; refusing to start another process")
@@ -506,18 +526,22 @@ export class ACPClient {
         initialized ??= await this.startV3Process(toolsFilePath)
         this.engineCommitted = true
         this.v3StartupReady = true
+        this.startupReady = true
         return initialized
       } catch (error) {
         if (error instanceof KiroV3CompatibilityError) cacheEngineIncompatibility(identity, error.compatibilityCause)
         // Read construction selection and the lifetime latch before cleanup; explicit or committed clients cannot downgrade.
         const fallback = error instanceof KiroV3CompatibilityError && !this.explicitEngine && !this.engineCommitted
           ? error.compatibilityCause : undefined
-        await this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.stop())
+        const cleanup = () => this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.stop())
+        if (fallback !== undefined) await preserveLostPrompts(this, cleanup)
+        else await cleanup()
         if (fallback !== undefined) {
           const selected = engineFor(this)
           bindEngine(this, v2Engine)
           try {
             const initialized = await this.start(toolsFilePath)
+            this.fallbackReason = fallback
             warnEngineFallback(fallback)
             return initialized
           } catch (fallbackError) {
@@ -535,6 +559,7 @@ export class ACPClient {
     try {
       const initialized = await this.startProcess(toolsFilePath, true, evidence)
       this.engineCommitted = true
+      this.startupReady = true
       return initialized
     } catch (error) {
       const refusal = this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn && !evidence.prerequisiteFailure()
@@ -555,6 +580,7 @@ export class ACPClient {
       this.ipcPort = null
       const initialized = await this.startProcess(toolsFilePath, false)
       this.engineCommitted = true
+      this.startupReady = true
       return initialized
     }
   }
@@ -931,6 +957,7 @@ export class ACPClient {
    * failure in one cannot prevent the others from running.
    */
   private async releaseResources(): Promise<void> {
+    this.startupReady = false
     const processDirectory = this.privateProcessDirectory
     this.privateProcessDirectory = undefined
     const privateAgent = this.privateAgent
@@ -1696,6 +1723,8 @@ export class ACPClient {
     if (this.engineCommitted) {
       bindEngine(clone, engineFor(this))
       clone.engineCommitted = true
+      clone.engineSelection = this.engineSelection
+      clone.fallbackReason = this.fallbackReason
     }
     return clone
   }

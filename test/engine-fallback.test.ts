@@ -92,7 +92,7 @@ test("a running default-selected v3 conversation never downgrades on restart", a
   } finally { warning.mockRestore(); await h.dispose() }
 })
 
-test("the shipped v2 default does not probe or warn", async () => {
+test("the pinned v2 test default does not probe or warn", async () => {
   const h = v3Harness({ engine: undefined })
   const warning = spyOn(console, "warn").mockImplementation(() => {})
   try {
