@@ -623,8 +623,8 @@ function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(p
   }
 }
 
-// Created and reset sessions need ordered history before the current query.
-function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[], includeCalls = false, historyStart = 0): string {
+/** Render ordered conversation history before the current query on a fresh session. */
+export function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[], historyStart = 0): string {
   const systemParts: string[] = []
   const historyParts: string[] = []
   const queryIndexes = query ?? userQueryIndexes(prompt)
@@ -635,6 +635,13 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
     .some((m) => m.role === "assistant" || m.role === "tool")
   const queryOnly = new Set(midTurn ? [] : queryIndexes)
   const queryMessages: string[] = []
+  const results = new Map<string, number>()
+  for (const [index, message] of prompt.entries()) {
+    if (index < historyStart || message.role !== "tool") continue
+    for (const part of message.content) {
+      if (part.type === "tool-result") results.set(JSON.stringify([part.toolCallId, part.toolName]), index)
+    }
+  }
 
   for (const [index, message] of prompt.entries()) {
     if (message.role === "system") {
@@ -672,8 +679,9 @@ function formatConversationReplay(prompt: LanguageModelV3Prompt, query?: number[
         if (part.type === "text") {
           parts.push(part.text)
         }
-        // Include calls only when carrying an unmatched result as replay data.
-        if (includeCalls && part.type === "tool-call") parts.push(`Earlier tool call: ${part.toolName} ${JSON.stringify(part.input)}`)
+        if (part.type === "tool-call" && (results.get(JSON.stringify([part.toolCallId, part.toolName])) ?? -1) > index) {
+          parts.push(`Earlier tool call: ${part.toolName} ${JSON.stringify(part.input)}`)
+        }
       }
       if (parts.length > 0) {
         historyParts.push(`Assistant: ${parts.join("\n")}`)
@@ -2526,7 +2534,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     if (hasHistory) {
       const historyStart = created || reset ? 0 : Math.max(0, options.prompt.findLastIndex((message, index) => message.role === "user" && !isToolMediaMessage(options.prompt, index)))
-      const compositeText = formatConversationReplay(options.prompt, query, recoveringCrash && unmatched, historyStart)
+      const compositeText = formatConversationReplay(options.prompt, query, historyStart)
       // Replay placeholders do not carry the current query's image bytes.
       const imageBlocks = userParts.filter((p) => p.type === "image")
       promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks]
