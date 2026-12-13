@@ -27,6 +27,9 @@ import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./deli
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
 import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback } from "./engine-selection"
+import { V3SessionRegistry } from "./v3-session-registry"
+import type { V3SessionCause } from "./acp-errors"
+import { inlineAgentId } from "./kiro-engine"
 export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 
 // ---------------------------------------------------------------------------
@@ -391,6 +394,7 @@ export class ACPClient {
   private engineCommitted = false
   private v3StartupReady = false
   private readonly explicitEngine: boolean
+  private readonly v3Sessions = new V3SessionRegistry()
 
   private privateAgent?: PrivateAgent
   private privateSessionDirectory?: SessionDirectory
@@ -824,6 +828,7 @@ export class ACPClient {
     this.availableTools = []
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
+    this.v3Sessions.clear()
     this.compatibilityObserver = undefined
     this.v3StartupReady = false
     if (this.temporaryBridgeDirectory) {
@@ -870,15 +875,31 @@ export class ACPClient {
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
     this.assertV3Started()
-    const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(this.sessionOptions(), mcpServers))
-    const session = result as ACPSession
-    if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
-      throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
+    const scoped = engineFor(this).scopedTools
+    const ticket = scoped ? this.v3Sessions.beginCreation() : undefined
+    let sessionId: string | undefined
+    try {
+      const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(this.sessionOptions(), mcpServers))
+      const session = result as ACPSession
+      if (!session || typeof session !== "object" || typeof session.sessionId !== "string" || (scoped && !session.sessionId)) {
+        throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
+      }
+      sessionId = session.sessionId
+      const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, false, ticket) : undefined
+      if (!scoped) this.verifySessionAgent(session)
+      engineFor(this).checkSessionMode(session, this.options)
+      if (entry) this.v3Sessions.complete(entry, session)
+      this.sessionMcpEntries.set(sessionId, mcpServers)
+      return session
+    } catch (error) {
+      if (scoped && sessionId) {
+        if (error instanceof KiroModeError) this.v3Sessions.fail(sessionId, error.modeCause)
+        await this.closeSession(sessionId)
+      }
+      throw error
+    } finally {
+      if (ticket) this.v3Sessions.endCreation(ticket)
     }
-    if (engineFor(this).scopedTools) await this.checkCreatedSessionMode(session)
-    else this.verifySessionAgent(session)
-    this.sessionMcpEntries.set(session.sessionId, mcpServers)
-    return session
   }
 
   // Restate this session's recorded bridge unless a new tools file replaces it.
@@ -887,16 +908,28 @@ export class ACPClient {
     const mcpServers: AcpStdioMcpServer[] = toolsFilePath
       ? this.mcpEntriesForToolsFile(toolsFilePath)
       : (this.sessionMcpEntries.get(sessionId) ?? [])
-    const result = await this.sendRequest("session/load", engineFor(this).loadParams(sessionId, this.sessionOptions(), mcpServers))
-    const session = result as ACPSession
-    if (!session || typeof session !== "object") {
-      throw new KiroACPError("Invalid response from session/load: expected object", -1)
+    const scoped = engineFor(this).scopedTools
+    if (scoped && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
+    const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, true) : undefined
+    try {
+      const result = await this.sendRequest("session/load", engineFor(this).loadParams(sessionId, this.sessionOptions(), mcpServers))
+      const session = result as ACPSession
+      if (!session || typeof session !== "object") throw new KiroACPError("Invalid response from session/load: expected object", -1)
+      if (!session.sessionId) session.sessionId = sessionId
+      if (scoped && session.sessionId !== sessionId) throw new KiroModeError("registration-conflict")
+      if (!scoped) this.verifySessionAgent(session)
+      engineFor(this).checkSessionMode(session, this.options)
+      if (entry) this.v3Sessions.complete(entry, session)
+      this.sessionMcpEntries.set(session.sessionId, mcpServers)
+      return session
     }
-    if (!session.sessionId) session.sessionId = sessionId
-    if (engineFor(this).scopedTools) await this.checkCreatedSessionMode(session)
-    else this.verifySessionAgent(session)
-    this.sessionMcpEntries.set(session.sessionId, mcpServers)
-    return session
+    catch (error) {
+      if (scoped) {
+        if (error instanceof KiroModeError) this.v3Sessions.fail(sessionId, error.modeCause)
+        await this.closeSession(sessionId)
+      }
+      throw error
+    }
   }
 
   private failAgent(message: string): KiroACPConnectionError {
@@ -943,17 +976,84 @@ export class ACPClient {
     }
   }
 
-  private async checkCreatedSessionMode(session: ACPSession): Promise<void> {
-    try { engineFor(this).checkSessionMode(session, this.options) }
-    catch (error) {
-      try { await this.sendRequest("session/close", { sessionId: session.sessionId }, 5000) } catch {}
-      throw error
+  /** Read only cached startup and session state; v2 bypasses this gate and host work still requires a configured agent. */
+  sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
+    if (!engineFor(this).scopedTools) return true
+    return this.running && this.v3StartupReady && this.v3Sessions.isReady(sessionId) && (action === "prompt" || !!this.options.agent)
+  }
+
+  /** Refuse an unusable session without repair, asynchronous work or filesystem access. */
+  assertSessionMode(sessionId: string): void {
+    if (engineFor(this).scopedTools && !this.sessionUsable(sessionId, "prompt")) throw this.v3Sessions.error(sessionId)
+  }
+
+  /** Capture the registered identity before an operation can wait. */
+  getSessionGeneration(sessionId: string): object | undefined { return this.v3Sessions.get(sessionId) }
+
+  /** Recheck cached identity before accepting a delayed action result; replaced registrations always refuse. */
+  assertSessionAction(sessionId: string, generation: object | undefined): void {
+    if (!engineFor(this).scopedTools) return
+    this.assertSessionMode(sessionId)
+    if (!generation || generation !== this.v3Sessions.get(sessionId)) throw new KiroModeError("registration-conflict")
+  }
+
+  /** Return an idle, ready resident session without reading Kiro or the filesystem. */
+  getResidentSession(sessionId: string): ACPSession | undefined {
+    return this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId) ? this.v3Sessions.get(sessionId)?.session : undefined
+  }
+
+  /** Close a registered v3 session and forget its local state, even when Kiro refuses the close. */
+  async closeSession(sessionId: string): Promise<void> {
+    if (!engineFor(this).scopedTools || !this.v3Sessions.close(sessionId)) return
+    if (this.promptTokens.has(sessionId)) this.sendNotification("session/cancel", { sessionId })
+    this.rejectSessionRequests(sessionId, new KiroModeError("closed-session"))
+    try { if (this.running) await this.sendRequest("session/close", { sessionId }, 5000) }
+    catch {} finally { this.forgetSession(sessionId) }
+  }
+
+  private forgetSession(sessionId: string): void {
+    this.v3Sessions.forget(sessionId)
+    this.instructionDelivery.forget(sessionId)
+    this.promptCallbacks.delete(sessionId)
+    this.promptTokens.delete(sessionId)
+    this.metadata.delete(sessionId)
+    this.sessionMcpEntries.delete(sessionId)
+    this.sessionTools.delete(sessionId)
+    this.availableTools = [...this.sessionTools.values()].flat()
+  }
+
+  private rejectSessionRequests(sessionId: string, error: Error): void {
+    for (const [id, pending] of this.pending) {
+      if (pending.sessionId !== sessionId || pending.method === "session/close") continue
+      this.pending.delete(id)
+      clearTimeout(pending.timer ?? undefined)
+      pending.reject(error)
     }
+  }
+
+  private invalidateSession(sessionId: string, cause: V3SessionCause): void {
+    const entry = this.v3Sessions.get(sessionId)
+    if (!entry || entry.status.kind === "closing") return
+    this.v3Sessions.fail(sessionId, cause)
+    this.invalidateInstructions(sessionId)
+    this.rejectSessionRequests(sessionId, this.v3Sessions.error(sessionId))
+    void this.closeSession(sessionId)
+  }
+
+  private sendSessionRequest(method: string, params: { sessionId: string; [key: string]: unknown }, timeoutMs?: number): Promise<unknown> {
+    const send = () => timeoutMs === undefined ? this.sendRequest(method, params) : this.sendRequest(method, params, timeoutMs)
+    if (!engineFor(this).scopedTools) return send()
+    this.assertSessionMode(params.sessionId)
+    const generation = this.getSessionGeneration(params.sessionId)
+    return send().then(result => {
+      this.assertSessionAction(params.sessionId, generation)
+      return result
+    })
   }
 
   // Read startup proof before session operations; incomplete or reset proof refuses v3 sends, without an override.
   private assertV3Started(): void {
-    if (engineFor(this).scopedTools && !this.v3StartupReady) throw new KiroModeError("startup check incomplete")
+    if (engineFor(this).scopedTools && !this.v3StartupReady) throw new KiroModeError("startup-incomplete")
   }
 
   // -------------------------------------------------------------------------
@@ -1004,7 +1104,8 @@ export class ACPClient {
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
     this.assertV3Started()
-    if (engineFor(this).scopedTools && !this.sessionMcpEntries.has(sessionId)) throw new KiroModeError("unknown session")
+    this.assertSessionMode(sessionId)
+    if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
 
     const token = Symbol()
     this.promptTokens.set(sessionId, token)
@@ -1041,6 +1142,7 @@ export class ACPClient {
         0,
       )
       const promptResult = result as { stopReason: string }
+      this.assertSessionMode(sessionId)
       if (!promptResult || typeof promptResult !== "object" || typeof promptResult.stopReason !== "string") {
         throw new KiroACPError("Invalid response from session/prompt: missing stopReason", -1)
       }
@@ -1072,7 +1174,7 @@ export class ACPClient {
   async requestEffortOptions(
     sessionId: string,
   ): Promise<EffortOptionsResult | undefined> {
-    const result = await this.sendRequest("_kiro.dev/commands/options", {
+    const result = await this.sendSessionRequest("_kiro.dev/commands/options", {
       sessionId,
       command: "effort",
       partial: "",
@@ -1082,16 +1184,20 @@ export class ACPClient {
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
     if (!engineFor(this).scopedTools && this.options.agent && modeId !== this.agentName) throw this.failAgent("Refusing to switch away from the private agent")
-    await this.sendRequest("session/set_mode", { sessionId, modeId })
+    if (engineFor(this).scopedTools) {
+      this.assertSessionMode(sessionId)
+      if (modeId !== this.v3Sessions.get(sessionId)?.modeId) throw new KiroModeError("foreign-mode-selection")
+    }
+    await this.sendSessionRequest("session/set_mode", { sessionId, modeId })
   }
 
   async steer(sessionId: string, text: string): Promise<boolean> {
-    const result = await this.sendRequest("_session/steer", { sessionId, message: text }, 10_000)
+    const result = await this.sendSessionRequest("_session/steer", { sessionId, message: text }, 10_000)
     return typeof result === "object" && result !== null && (result as { queued?: unknown }).queued === true
   }
 
   async clearSteers(sessionId: string): Promise<void> {
-    await this.sendRequest("_session/steer/clear", { sessionId }, 10_000)
+    await this.sendSessionRequest("_session/steer/clear", { sessionId }, 10_000)
   }
 
   onSteeringInjected(listener: (sessionId: string, text: string) => void): () => void {
@@ -1108,7 +1214,7 @@ export class ACPClient {
     command: string,
     args: Record<string, unknown> = {},
   ): Promise<CommandResult> {
-    const result = await this.sendRequest("_kiro.dev/commands/execute", {
+    const result = await this.sendSessionRequest("_kiro.dev/commands/execute", {
       sessionId,
       command: { command, args },
     })
@@ -1639,6 +1745,7 @@ export class ACPClient {
     if (
       typeof request?.sessionId === "string" &&
       typeof serverName === "string" &&
+      (!engineFor(this).scopedTools || this.sessionUsable(request.sessionId, "approve")) &&
       this.sessionMcpEntries.get(request.sessionId)?.some((entry) => entry.name === serverName)
     ) {
       this.sendResponse(id, ACPClient.selectPermissionDecision(request, "allow_once"))
@@ -1681,6 +1788,13 @@ export class ACPClient {
   private handleNotification(msg: JsonRpcNotification): void {
     const params = (msg.params ?? {}) as Record<string, unknown>
     this.compatibilityObserver?.(msg.method, params)
+    if (engineFor(this).scopedTools && typeof params.sessionId === "string") {
+      const event = engineFor(this).sessionEvent?.(msg.method, params)
+      if (event) {
+        const cause = this.v3Sessions.observe(params.sessionId, event)
+        if (cause) this.invalidateSession(params.sessionId, cause)
+      }
+    }
 
     switch (msg.method) {
       case "_kiro.dev/agent/not_found":
@@ -1745,6 +1859,7 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
+    if (engineFor(this).scopedTools && (!sessionId || !this.sessionUsable(sessionId, "prompt"))) return
 
     const injected = steeringInjectedContent(update)
     if (sessionId && injected !== undefined) {

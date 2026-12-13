@@ -1,6 +1,9 @@
 import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionRequest } from "./acp-client"
 import { createHash } from "node:crypto"
 import { KiroACPError } from "./acp-errors"
+import { KiroModeError } from "./acp-errors"
+import type { V3SessionEvent } from "./v3-session-registry"
+export { KiroModeError } from "./acp-errors"
 
 export interface KiroEngine {
   readonly id: "v2" | "v3"
@@ -10,6 +13,7 @@ export interface KiroEngine {
   loadParams(sessionId: string, options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   checkSessionMode(session: ACPSession, options: ACPClientOptions): void
   permissionServerName(request: PermissionRequest): unknown
+  sessionEvent?(method: string, params: Record<string, unknown>): V3SessionEvent | undefined
 }
 
 export const v2Engine: KiroEngine = {
@@ -24,12 +28,6 @@ export const v2Engine: KiroEngine = {
   loadParams(sessionId, options, mcpServers) { return { sessionId, cwd: options.cwd, mcpServers } },
   checkSessionMode() {},
   permissionServerName(request) { return request?._meta?.mcpToolIdentity?.serverName },
-}
-
-export class KiroModeError extends KiroACPError {
-  constructor(cause: string) {
-    super(`Kiro did not activate the configured agent mode: ${cause}`, -1, { reason: "agent-mode-not-confirmed" })
-  }
 }
 
 export class KiroV3CompatibilityError extends KiroACPError {
@@ -92,13 +90,35 @@ export const v3Engine: KiroEngine = {
   checkSessionMode(session, options) {
     // Compare both reply modes with the stable identity before registration or prompting; mismatches refuse without repair.
     const expected = inlineAgentId(options)
-    if (session.modes?.currentModeId !== expected) throw new KiroModeError("session mode mismatch")
-    const mode = Array.isArray(session.configOptions) ? session.configOptions.find(option => option?.id === "mode") : undefined
-    if (mode?.currentValue !== expected) throw new KiroModeError("config mode mismatch")
+    if (session.modes?.currentModeId !== expected) throw new KiroModeError("reply-mode-mismatch")
+    const modes = Array.isArray(session.configOptions) ? session.configOptions.filter(option => option?.id === "mode") : []
+    if (modes.length !== 1 || modes[0]?.currentValue !== expected) throw new KiroModeError("reply-config-mismatch")
   },
   permissionServerName(request) {
     const kiro = request?._meta?.kiro as { mcpTool?: { identity?: { serverName?: unknown } } } | undefined
     return kiro?.mcpTool?.identity?.serverName
+  },
+  sessionEvent(method, params) {
+    if (method === "_kiro/customAgent/not_found") return { kind: "failure", cause: "agent-not-found" }
+    if (method !== "session/update" && method !== "_kiro.dev/session/update") return
+    const update = params.update
+    if (!record(update) || typeof update.sessionUpdate !== "string") return { kind: "failure", cause: "malformed-update" }
+    if (update.sessionUpdate === "current_mode_update") {
+      return typeof update.currentModeId === "string" && update.currentModeId.length > 0
+        ? { kind: "mode", modeId: update.currentModeId } : { kind: "failure", cause: "malformed-mode" }
+    }
+    if (update.sessionUpdate === "config_option_update") {
+      const options = update.configOptions
+      if (!Array.isArray(options) || options.some(option => !record(option) || typeof option.id !== "string")) {
+        return { kind: "failure", cause: "malformed-config" }
+      }
+      const modes = options.filter(option => option.id === "mode")
+      if (!modes.length) return
+      if (modes.length !== 1 || typeof modes[0].currentValue !== "string" || !modes[0].currentValue) {
+        return { kind: "failure", cause: "malformed-config" }
+      }
+      return { kind: "mode", modeId: modes[0].currentValue }
+    }
   },
 }
 

@@ -9,3 +9,37 @@ export class KiroACPConnectionError extends Error {
   readonly name = "KiroACPConnectionError" as const
   constructor(message: string, readonly reason?: "agent-isolation") { super(message) }
 }
+
+export const V3_SESSION_CAUSES = {
+  "startup-incomplete": "startup check incomplete",
+  "unknown-session": "unknown session",
+  "closed-session": "session was closed",
+  "registration-incomplete": "session registration incomplete",
+  "load-incomplete": "session load incomplete",
+  "registration-conflict": "session registration superseded",
+  "registration-overflow": "registration notification overflow",
+  "reply-mode-mismatch": "session mode mismatch",
+  "reply-config-mismatch": "config mode mismatch",
+  "agent-not-found": "inline agent not found",
+  "foreign-mode": "agent mode changed",
+  "foreign-mode-selection": "foreign mode selection refused",
+  "malformed-mode": "malformed mode notification",
+  "malformed-config": "malformed config notification",
+  "malformed-update": "malformed session update",
+  "malformed-tools": "malformed tools notification",
+  "foreign-tool": "foreign tool tag",
+  "unknown-tool-source": "unknown tool tag source",
+  "readiness-timeout": "session tools readiness timed out",
+  "tools-unobserved": "session tools were not observed",
+  "own-tools-missing": "own bridge tags missing",
+} as const
+
+export type V3SessionCause = keyof typeof V3_SESSION_CAUSES
+
+/** A cached session-safety refusal with a distinct cause and a stable retry-guard prefix. */
+export class KiroModeError extends KiroACPError {
+  constructor(readonly modeCause: V3SessionCause) {
+    super(`Kiro did not activate the configured agent mode: ${V3_SESSION_CAUSES[modeCause]}`, -1,
+      { reason: `agent-mode-not-confirmed/${modeCause}`, cause: modeCause })
+  }
+}
