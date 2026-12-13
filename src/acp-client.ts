@@ -25,7 +25,8 @@ import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
-import { bindEngine, engineFor, selectEngine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
+import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
+import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback } from "./engine-selection"
 export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 
 // ---------------------------------------------------------------------------
@@ -387,6 +388,9 @@ export class ACPClient {
 
   private readonly sessionToolsFiles = toolsFilesFor(this)
   private compatibilityObserver?: (method: string, params: Record<string, unknown>) => void
+  private engineCommitted = false
+  private v3StartupReady = false
+  private readonly explicitEngine: boolean
 
   private privateAgent?: PrivateAgent
   private privateSessionDirectory?: SessionDirectory
@@ -423,6 +427,7 @@ export class ACPClient {
 
   constructor(options: ACPClientOptions) {
     this.options = options
+    this.explicitEngine = options.engine !== undefined
     bindEngine(this, selectEngine(options.engine))
     observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
@@ -445,19 +450,35 @@ export class ACPClient {
     this.agentFailure = undefined
     if (hasLostProcess(this)) await this.ipcServer?.stop()
     if (engineFor(this).scopedTools) {
+      this.v3StartupReady = false
+      if (this.process || this.ipcServer) await this.preserveStartupTools(toolsFilePath, () => this.releaseResources())
       try {
-        const initialized = await this.startProcess(toolsFilePath, true)
-        await this.checkV3Compatibility()
+        let initialized: InitializeResult | undefined
+        await checkEngineCompatibility(kiroCliIdentity(this.options), async () => {
+          initialized = await this.startV3Process(toolsFilePath)
+          await this.checkV3Compatibility()
+        })
+        initialized ??= await this.startV3Process(toolsFilePath)
+        this.engineCommitted = true
+        this.v3StartupReady = true
         return initialized
       } catch (error) {
-        const rejected = error instanceof KiroACPConnectionError && /Process exited|Process error/.test(error.message)
-        await this.stop()
-        if (rejected) throw new KiroV3CompatibilityError("launch flags rejected")
+        // Read construction selection and the lifetime latch before cleanup; explicit or committed clients cannot downgrade.
+        const fallback = error instanceof KiroV3CompatibilityError && !this.explicitEngine && !this.engineCommitted
+          ? error.compatibilityCause : undefined
+        await this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.stop())
+        if (fallback !== undefined) {
+          bindEngine(this, v2Engine)
+          warnEngineFallback(fallback)
+          return this.start(toolsFilePath)
+        }
         throw error
       }
     }
     try {
-      return await this.startProcess(toolsFilePath, true)
+      const initialized = await this.startProcess(toolsFilePath, true)
+      this.engineCommitted = true
+      return initialized
     } catch (error) {
       if (!(error instanceof KiroACPConnectionError) ||
         !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize")) throw error
@@ -473,7 +494,32 @@ export class ACPClient {
       await this.ipcServer?.stop()
       this.ipcServer = null
       this.ipcPort = null
-      return this.startProcess(toolsFilePath, false)
+      const initialized = await this.startProcess(toolsFilePath, false)
+      this.engineCommitted = true
+      return initialized
+    }
+  }
+
+  private async startV3Process(toolsFilePath?: string): Promise<InitializeResult> {
+    try { return await this.startProcess(toolsFilePath, true) }
+    catch (error) {
+      if (error instanceof KiroACPConnectionError && /Process exited|Process error/.test(error.message)) {
+        throw new KiroV3CompatibilityError("launch flags rejected")
+      }
+      throw error
+    }
+  }
+
+  // Detach the incoming file's ownership before teardown and restore it afterward; its bytes survive for the next request.
+  // Without an incoming path, teardown is unchanged.
+  private async preserveStartupTools(path: string | undefined, teardown: () => Promise<void>): Promise<void> {
+    const sessionFile = path ? this.sessionToolsFiles.delete(path) : false
+    const clientFile = path !== undefined && this.toolsFilePath === path
+    if (clientFile) this.toolsFilePath = null
+    try { await teardown() }
+    finally {
+      if (sessionFile) this.sessionToolsFiles.add(path!)
+      if (clientFile) this.toolsFilePath = path!
     }
   }
 
@@ -631,6 +677,7 @@ export class ACPClient {
   }
 
   private async checkV3Compatibility(): Promise<void> {
+    // Read scoped probe evidence before exposing sessions; missing, foreign or overflowing observations refuse startup.
     const options = { ...this.options, agent: undefined, agentPrompt: undefined }
     let sessionId: string | undefined
     const observations: Array<{ sessionId: string; valid: boolean }> = []
@@ -778,6 +825,7 @@ export class ACPClient {
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
     this.compatibilityObserver = undefined
+    this.v3StartupReady = false
     if (this.temporaryBridgeDirectory) {
       this.temporaryBridgeDirectory = undefined
       this.resolvedBridgePath = undefined
@@ -821,6 +869,7 @@ export class ACPClient {
   }
 
   private async sendNewSession(mcpServers: AcpStdioMcpServer[] = []): Promise<ACPSession> {
+    this.assertV3Started()
     const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(this.sessionOptions(), mcpServers))
     const session = result as ACPSession
     if (!session || typeof session !== "object" || typeof session.sessionId !== "string") {
@@ -834,6 +883,7 @@ export class ACPClient {
 
   // Restate this session's recorded bridge unless a new tools file replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
+    this.assertV3Started()
     const mcpServers: AcpStdioMcpServer[] = toolsFilePath
       ? this.mcpEntriesForToolsFile(toolsFilePath)
       : (this.sessionMcpEntries.get(sessionId) ?? [])
@@ -901,6 +951,11 @@ export class ACPClient {
     }
   }
 
+  // Read startup proof before session operations; incomplete or reset proof refuses v3 sends, without an override.
+  private assertV3Started(): void {
+    if (engineFor(this).scopedTools && !this.v3StartupReady) throw new KiroModeError("startup check incomplete")
+  }
+
   // -------------------------------------------------------------------------
   // Prompting
   // -------------------------------------------------------------------------
@@ -948,6 +1003,7 @@ export class ACPClient {
 
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
+    this.assertV3Started()
     if (engineFor(this).scopedTools && !this.sessionMcpEntries.has(sessionId)) throw new KiroModeError("unknown session")
 
     const token = Symbol()
@@ -1128,7 +1184,12 @@ export class ACPClient {
    * `start()` separately.
    */
   clone(): ACPClient {
-    return new ACPClient(this.getOptions())
+    const clone = new ACPClient(this.getOptions())
+    if (this.engineCommitted) {
+      bindEngine(clone, engineFor(this))
+      clone.engineCommitted = true
+    }
+    return clone
   }
 
   getAvailableTools(): AvailableTool[] {

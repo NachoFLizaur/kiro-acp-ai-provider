@@ -7,6 +7,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { ACPClient, type ACPClientOptions } from "../src/acp-client"
 import { isolateSessionStorage } from "./session-test-storage"
+import { resetEngineCompatibility } from "../src/engine-selection"
 
 export const v3Initialize = {
   protocolVersion: 1,
@@ -46,7 +47,8 @@ export class FakeACPProcess extends EventEmitter {
   kill() { this.exit(0); return true }
 }
 
-export function v3Harness(options: Partial<ACPClientOptions> = {}) {
+export function v3Harness(options: Partial<ACPClientOptions> = {}, resetCompatibility = true) {
+  if (resetCompatibility) resetEngineCompatibility()
   const cwd = mkdtempSync(join(tmpdir(), "v3-client-"))
   const storage = isolateSessionStorage(cwd)
   const bridge = spyOn(ACPClient.prototype as any, "resolveBridgePath").mockReturnValue(join(cwd, "mcp-bridge.mjs"))
@@ -60,14 +62,14 @@ export function v3Harness(options: Partial<ACPClientOptions> = {}) {
     const proc = new FakeACPProcess((message, proc) => {
       if (handler(message, proc)) return
       switch (message.method) {
-        case "initialize": proc.reply(message.id, v3Initialize); break
+        case "initialize": proc.reply(message.id, legacy ? { agentInfo: { name: "kiro-cli", version: "3.10.2" }, agentCapabilities: {} } : v3Initialize); break
         case "session/new":
         case "session/load": {
           const sessionId = message.params.sessionId ?? `session-${++sessions}`
-          const mode = message.params._meta?.kiro?.modeId ?? "vibe"
+          const mode = message.params._meta?.kiro?.modeId ?? (legacy ? (argv.includes("--agent") ? argv[argv.indexOf("--agent") + 1] : "kiro_default") : "vibe")
           proc.notify("_kiro/tools/didChange", { sessionId, tags: (message.params.mcpServers ?? []).map((s: any) => ({ tag: `@${s.name}/echo`, source: "mcp" })) })
           proc.reply(message.id, { sessionId,
-            modes: { currentModeId: mode, availableModes: [] },
+            modes: { currentModeId: mode, availableModes: legacy ? [{ id: mode, name: "Agent" }] : [] },
             models: { currentModelId: "model", availableModels: [] },
             configOptions: [{ id: "mode", currentValue: mode, options: [] }],
           }); break

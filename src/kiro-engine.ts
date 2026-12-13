@@ -45,7 +45,7 @@ export function inlineAgentId(options: Pick<ACPClientOptions, "agent" | "private
     : "kiro-acp-sdk-toolless"
 }
 
-/** Build a session-local inline agent with no workspace configuration inheritance. */
+/** Build a session-local agent without workspace inheritance; a missing or blank prompt always gets a non-empty fallback. */
 export function inlineAgent(options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown> {
   return {
     id: inlineAgentId(options),
@@ -67,6 +67,7 @@ export const v3Engine: KiroEngine = {
   id: "v3",
   scopedTools: true,
   checkInitialize(result) {
+    // Inspect the initialize reply before probing; malformed replies or missing operations always refuse v3 startup.
     if (!record(result) || result.protocolVersion !== 1 || !record(result.agentCapabilities)) {
       return "malformed initialize reply"
     }
@@ -89,6 +90,7 @@ export const v3Engine: KiroEngine = {
     } } }
   },
   checkSessionMode(session, options) {
+    // Compare both reply modes with the stable identity before registration or prompting; mismatches refuse without repair.
     const expected = inlineAgentId(options)
     if (session.modes?.currentModeId !== expected) throw new KiroModeError("session mode mismatch")
     const mode = Array.isArray(session.configOptions) ? session.configOptions.find(option => option?.id === "mode") : undefined
@@ -100,9 +102,12 @@ export const v3Engine: KiroEngine = {
   },
 }
 
+export const engineDefaults: { value: "v2" | "v3" } = { value: "v2" }
+
 /** Select an adapter before startup; unsupported values never reach process creation. */
 export function selectEngine(value: unknown): KiroEngine {
-  if (value === undefined || value === "v2") return v2Engine
+  if (value === undefined) value = engineDefaults.value
+  if (value === "v2") return v2Engine
   if (value === "v3") return v3Engine
   throw new TypeError("Engine must be v2 or v3")
 }
