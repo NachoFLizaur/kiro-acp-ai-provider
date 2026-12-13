@@ -1,5 +1,5 @@
 import { realpathSync, statSync } from "node:fs"
-import { delimiter, resolve } from "node:path"
+import { delimiter, resolve, isAbsolute } from "node:path"
 import type { ACPClientOptions } from "./acp-client"
 import { KiroV3CompatibilityError } from "./kiro-engine"
 
@@ -7,12 +7,12 @@ type Compatibility = { supported: true } | { supported: false; cause: string }
 const compatibility = new Map<string, Promise<Compatibility>>()
 let warned = false
 
-/** Read executable metadata before startup; an unresolved identity disables cache reuse, never the compatibility check. */
+/** Read executable metadata before startup; unresolved or cwd-relative PATH identity disables cache reuse, never the compatibility check. */
 export function kiroCliIdentity(options: ACPClientOptions): string | undefined {
   const env = { ...process.env, ...options.env }
   const paths = (env.PATH ?? "").split(delimiter)
+  if (paths.some(path => !isAbsolute(path))) return
   const extensions = process.platform === "win32" ? ["", ...(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";")] : [""]
-  if (process.platform === "win32") paths.unshift(options.cwd)
   for (const directory of paths) for (const extension of extensions) {
     try {
       const path = realpathSync(resolve(options.cwd, directory, `kiro-cli${extension}`))
@@ -21,6 +21,13 @@ export function kiroCliIdentity(options: ACPClientOptions): string | undefined {
       return JSON.stringify([path, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String))
     } catch {}
   }
+}
+
+/** Cache only an evidenced compatibility refusal; transient failures never enter this path. */
+export function cacheEngineIncompatibility(identity: string | undefined, cause: string): void {
+  if (!identity) return
+  compatibility.set(identity, Promise.resolve({ supported: false, cause }))
+  if (compatibility.size > 32) compatibility.delete(compatibility.keys().next().value!)
 }
 
 /** Read cached executable support before startup; incompatibility refuses, and an unknown identity always rechecks.

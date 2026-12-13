@@ -30,7 +30,8 @@ import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
-import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback } from "./engine-selection"
+import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback, cacheEngineIncompatibility } from "./engine-selection"
+import { EngineLaunchEvidence, KiroV2CompatibilityError, documentedEngineRefusal, isEnginePrerequisiteFailure, isUnauthenticatedInitialize } from "./engine-startup"
 import { V3SessionRegistry, type V3SessionEntry } from "./v3-session-registry"
 import type { V3SessionCause } from "./acp-errors"
 import { inlineAgentId } from "./kiro-engine"
@@ -376,6 +377,7 @@ export class ACPClient {
   private readlineClosed = true
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
+  private readonly rpcFailures = new WeakMap<KiroACPError, { method: string; process: WeakRef<childProcess.ChildProcess>; message?: string }>()
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
   private logDirectory?: string
@@ -492,11 +494,12 @@ export class ACPClient {
     this.agentFailure = undefined
     if (hasLostProcess(this)) await this.ipcServer?.stop()
     if (engineFor(this).scopedTools) {
+      const identity = kiroCliIdentity(this.options)
       this.v3StartupReady = false
       if (this.process || this.ipcServer) await this.preserveStartupTools(toolsFilePath, () => this.releaseResources())
       try {
         let initialized: InitializeResult | undefined
-        await checkEngineCompatibility(kiroCliIdentity(this.options), async () => {
+        await checkEngineCompatibility(identity, async () => {
           initialized = await this.startV3Process(toolsFilePath)
           await this.checkV3Compatibility()
         })
@@ -505,31 +508,45 @@ export class ACPClient {
         this.v3StartupReady = true
         return initialized
       } catch (error) {
+        if (error instanceof KiroV3CompatibilityError) cacheEngineIncompatibility(identity, error.compatibilityCause)
         // Read construction selection and the lifetime latch before cleanup; explicit or committed clients cannot downgrade.
         const fallback = error instanceof KiroV3CompatibilityError && !this.explicitEngine && !this.engineCommitted
           ? error.compatibilityCause : undefined
         await this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.stop())
         if (fallback !== undefined) {
+          const selected = engineFor(this)
           bindEngine(this, v2Engine)
-          warnEngineFallback(fallback)
-          return this.start(toolsFilePath)
+          try {
+            const initialized = await this.start(toolsFilePath)
+            warnEngineFallback(fallback)
+            return initialized
+          } catch (fallbackError) {
+            await this.stop()
+            bindEngine(this, selected)
+            if (fallbackError instanceof KiroV2CompatibilityError) throw new KiroACPError(`No supported Kiro engine: v3: ${fallback}; v2: ${fallbackError.compatibilityCause}`, -1,
+              { reason: "engines-unavailable", v3Cause: fallback, v2Cause: fallbackError.compatibilityCause })
+            throw fallbackError
+          }
         }
         throw error
       }
     }
+    const evidence = new EngineLaunchEvidence()
     try {
-      const initialized = await this.startProcess(toolsFilePath, true)
+      const initialized = await this.startProcess(toolsFilePath, true, evidence)
       this.engineCommitted = true
       return initialized
     } catch (error) {
-      if (!(error instanceof KiroACPConnectionError) ||
-        !error.message.includes("Process exited (code=2, signal=null) while waiting for initialize")) throw error
-      // Read rejection stderr only after close; a missing close refuses retry after one second.
-      const closed = await new Promise<boolean>(resolve => {
-        const timer = setTimeout(() => resolve(false), PROCESS_CLOSE_TIMEOUT_MS)
-        void this.processClosed.then(() => { clearTimeout(timer); resolve(true) })
-      })
-      if (!closed || !/unexpected argument ['"]--agent-engine['"]/.test(this.stderrBuffer)) throw error
+      const refusal = this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn && !evidence.prerequisiteFailure()
+        ? documentedEngineRefusal("v2", this.rpcFailures.get(error)?.message) : undefined
+      if (refusal) { await this.stop(); throw new KiroV2CompatibilityError(refusal) }
+      if (!(error instanceof KiroACPConnectionError)) throw error
+      await this.waitForLaunchClose(evidence)
+      const unavailable = evidence.unavailable("v2")
+      if (unavailable) { await this.stop(); throw new KiroV2CompatibilityError(unavailable) }
+      const rejection = evidence?.rejection("v2")
+      if (rejection === "v2 value rejected") throw new KiroV2CompatibilityError("v2 engine value rejected")
+      if (rejection !== "engine flag rejected") throw error
       this.readline?.close()
       this.readline = null
       this.process = null
@@ -543,13 +560,32 @@ export class ACPClient {
   }
 
   private async startV3Process(toolsFilePath?: string): Promise<InitializeResult> {
-    try { return await this.startProcess(toolsFilePath, true) }
+    const evidence = new EngineLaunchEvidence()
+    try { return await this.startProcess(toolsFilePath, true, evidence) }
     catch (error) {
-      if (error instanceof KiroACPConnectionError && /Process exited|Process error/.test(error.message)) {
-        throw new KiroV3CompatibilityError("launch flags rejected")
+      if (isKiroNotLoggedInError(error) || isEnginePrerequisiteFailure(error instanceof Error ? error.message : undefined) || evidence.prerequisiteFailure()) throw error
+      const refusal = this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn ? documentedEngineRefusal("v3", this.rpcFailures.get(error)?.message) : undefined
+      if (refusal) throw new KiroV3CompatibilityError(refusal)
+      if (this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn &&
+        (error.code === -32601 || error.code === -32602)) throw new KiroV3CompatibilityError(`unsupported session operation: ${error.code === -32601 ? "initialize missing" : "initialize parameters rejected"}`)
+      if (error instanceof KiroACPConnectionError) {
+        await this.waitForLaunchClose(evidence)
+        const unavailable = evidence.unavailable("v3")
+        if (unavailable) throw new KiroV3CompatibilityError(unavailable)
+        const rejection = evidence?.rejection("v3")
+        if (rejection) throw new KiroV3CompatibilityError(`launch flags rejected: ${rejection}`)
       }
       throw error
     }
+  }
+
+  private async waitForLaunchClose(evidence: EngineLaunchEvidence | undefined): Promise<void> {
+    /* Wait at most one second for complete launch stderr; the captured evidence, never error-message wording, decides classification afterward. */
+    if (!evidence || evidence.failedToSpawn || evidence.initialized) return
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, PROCESS_CLOSE_TIMEOUT_MS)
+      void this.processClosed.then(() => { clearTimeout(timer); resolve() })
+    })
   }
 
   // Detach the incoming file's ownership before teardown and restore it afterward; its bytes survive for the next request.
@@ -565,7 +601,7 @@ export class ACPClient {
     }
   }
 
-  private async startProcess(toolsFilePath: string | undefined, pinEngine: boolean): Promise<InitializeResult> {
+  private async startProcess(toolsFilePath: string | undefined, pinEngine: boolean, evidence = new EngineLaunchEvidence()): Promise<InitializeResult> {
     this.stderrBuffer = ""
     this.kiroVersion = "unknown"
 
@@ -646,6 +682,7 @@ export class ACPClient {
     })
     this.processClosed = new Promise(resolve => { proc.once("close", () => {
       this.closedProcesses.add(proc)
+      evidence.close()
       processDirectory?.cleanup()
       if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
       resolve()
@@ -654,6 +691,7 @@ export class ACPClient {
     this.running = true
 
     proc.stderr?.on("data", (chunk: Buffer) => {
+      evidence.stderr(chunk)
       if (this.process !== proc) return
       this.stderrBuffer += chunk.toString()
       if (this.stderrBuffer.length > 4096) {
@@ -665,6 +703,7 @@ export class ACPClient {
     // rejecting pending requests — the process can write a valid response
     // to stdout and then exit.
     proc.on("exit", (code, signal) => {
+      evidence.exit(code, signal)
       if (this.process !== proc) return
       const unexpected = this.running
       if (unexpected) processFailed(this, true)
@@ -694,6 +733,7 @@ export class ACPClient {
     })
 
     proc.on("error", (err) => {
+      evidence.failedToSpawn = true
       processDirectory?.cleanup()
       if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
       if (this.process !== proc) return
@@ -730,16 +770,27 @@ export class ACPClient {
     )
 
     const initResult = result as InitializeResult
+    evidence.initialized = true
+    if (isUnauthenticatedInitialize(result)) {
+      await this.stop()
+      throw new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON })
+    }
+    if (evidence.prerequisiteFailure()) {
+      const error = new KiroACPConnectionError(`Kiro startup prerequisite failed${this.formatRecentStderr()}`)
+      await this.stop()
+      throw error
+    }
     const initializeError = engineFor(this).checkInitialize(result)
     if (initializeError) {
       if (engineFor(this).scopedTools) throw new KiroV3CompatibilityError(initializeError)
-      throw new KiroACPError(initializeError, -1)
+      throw new KiroV2CompatibilityError(initializeError)
     }
     this.logDirectory = engineFor(this).logDir(result)
     if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
     try { this.privateAgent?.verify() } catch (error) {
       throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
     }
+    if (!this.running || this.process !== proc) throw new KiroACPConnectionError("Process exited during initialize")
     processFailed(this, false)
     return initResult
   }
@@ -748,8 +799,10 @@ export class ACPClient {
     // Read scoped probe evidence before exposing sessions; missing, foreign or overflowing observations refuse startup.
     const options = { ...this.sessionOptions(), agent: undefined, agentPrompt: undefined }
     let sessionId: string | undefined
-    const observations: Array<{ sessionId: string; valid: boolean }> = []
+    const observations: Array<{ sessionId: string; cause?: string }> = []
+    let observationBytes = 0
     let overflow = false
+    let primaryFailure: unknown
     let changed = () => {}
     this.compatibilityObserver = (method, params) => {
       if (typeof params.sessionId !== "string") return
@@ -760,7 +813,13 @@ export class ACPClient {
         const entry = tag as { tag?: unknown; source?: unknown }
         return entry.source === "builtin" && (entry.tag === "load_resource" || entry.tag === "tool_call")
       })
-      if (observations.length < 64) observations.push({ sessionId: params.sessionId, valid })
+      const cause = method === "_kiro/customAgent/not_found" ? "inline agent ignored: custom agent not found" :
+        !Array.isArray(tags) ? "inline agent ignored: malformed probe tools" : !valid ? "inline agent ignored: unexpected probe tools" : undefined
+      const bytes = Buffer.byteLength(params.sessionId) + (cause?.length ?? 0)
+      if (observations.length < 64 && observationBytes + bytes <= 65536) {
+        observationBytes += bytes
+        observations.push({ sessionId: params.sessionId, cause })
+      }
       else overflow = true
       changed()
     }
@@ -775,15 +834,18 @@ export class ACPClient {
         !session.configOptions.some(option => option?.id === "mode" && typeof option.currentValue === "string")) {
         throw new KiroV3CompatibilityError("malformed probe reply")
       }
+      const refused = observations.find(observation => observation.sessionId === sessionId && observation.cause)
+      if (refused?.cause) throw new KiroV3CompatibilityError(refused.cause)
+      if (session.modes.currentModeId !== inlineAgentId(options)) throw new KiroV3CompatibilityError(`inline agent ignored: ${session.modes.currentModeId === "vibe" ? "vibe mode" : "foreign mode"}`)
       try { engineFor(this).checkSessionMode(session, options) }
-      catch { throw new KiroV3CompatibilityError("inline agent ignored") }
+      catch { throw new KiroV3CompatibilityError("inline agent ignored: config mode mismatch") }
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new KiroV3CompatibilityError("inline agent ignored")), 5000)
+        const timer = setTimeout(() => reject(new KiroACPError("Request timed out after 5000ms: startup tools observation", -1)), 5000)
         changed = () => {
           const own = observations.filter(observation => observation.sessionId === sessionId)
-          if (overflow || own.some(observation => !observation.valid)) {
+          if (overflow || own.some(observation => observation.cause)) {
             clearTimeout(timer)
-            reject(new KiroV3CompatibilityError("inline agent ignored"))
+            reject(overflow ? new KiroACPError("Startup probe notification limit exceeded", -1) : new KiroV3CompatibilityError(own.find(observation => observation.cause)!.cause!))
           } else if (own.length) {
             clearTimeout(timer)
             resolve()
@@ -792,15 +854,23 @@ export class ACPClient {
         changed()
       })
     } catch (error) {
-      if (error instanceof KiroACPError && (error.code === -32601 || error.code === -32602)) {
-        throw new KiroV3CompatibilityError("unsupported session operation")
-      }
-      throw error
+      const refusal = this.isStartupRPCFailure(error, "session/new") && !isKiroNotLoggedInError(error) && !isEnginePrerequisiteFailure(error.message)
+        ? documentedEngineRefusal("v3", this.rpcFailures.get(error)?.message) : undefined
+      primaryFailure = refusal ? new KiroV3CompatibilityError(refusal) : this.isStartupRPCFailure(error, "session/new") &&
+        !isKiroNotLoggedInError(error) && !isEnginePrerequisiteFailure(error.message) && (error.code === -32601 || error.code === -32602)
+        ? new KiroV3CompatibilityError(`unsupported session operation: ${error.code === -32601 ? "session/new missing" : "inline agent parameters rejected"}`) : error
+      throw primaryFailure
     } finally {
       this.compatibilityObserver = undefined
       if (sessionId) {
         try { await retireSession(this, sessionId, { probe: true }) }
-        catch { throw new KiroV3CompatibilityError("probe cleanup failed") }
+        catch (error) {
+          if (primaryFailure && !(primaryFailure instanceof KiroV3CompatibilityError)) throw primaryFailure
+          if (this.isStartupRPCFailure(error, "session/close") && (error.code === -32601 || error.code === -32602)) {
+            throw primaryFailure ?? new KiroV3CompatibilityError("probe cleanup failed: session close rejected")
+          }
+          throw error
+        }
       }
     }
   }
@@ -2084,10 +2154,20 @@ export class ACPClient {
       const loggedOut = msg.error.code === -32000 && containsNotLoggedInPhrase(errorMessage) &&
         ["initialize", "session/new", "session/prompt"].includes(pending.method)
       const data = loggedOut ? { ...(typeof msg.error.data === "object" && msg.error.data !== null ? msg.error.data : {}), reason: KIRO_NOT_LOGGED_IN_REASON } : msg.error.data
-      pending.reject(new KiroACPError(errorMessage, msg.error.code, data))
+      const error = new KiroACPError(errorMessage, msg.error.code, data)
+      const message = typeof msg.error.message === "string" && msg.error.message.length <= 4096 && Buffer.byteLength(msg.error.message) <= 4096 ? msg.error.message : undefined
+      if (this.process) this.rpcFailures.set(error, { method: pending.method, process: new WeakRef(this.process), message })
+      pending.reject(error)
     } else {
       pending.resolve(msg.result)
     }
+  }
+
+  /* Read response provenance before startup classification; local errors never gain remote refusal authority.
+     A missing request, different method or replaced child fails closed without changing compatibility state. */
+  private isStartupRPCFailure(error: unknown, method: string): error is KiroACPError {
+    const proof = error instanceof KiroACPError ? this.rpcFailures.get(error) : undefined
+    return proof !== undefined && proof.method === method && this.process !== null && proof.process.deref() === this.process
   }
 
   private handleServerRequest(msg: JsonRpcServerRequest): void {

@@ -48,7 +48,7 @@ test("the default-selected engine falls back once across clients and restarts", 
     expect(engineFor(clone).id).toBe("v2")
     await clone.start()
     expect(warning).toHaveBeenCalledTimes(1)
-    expect(warning.mock.calls[0]?.[0]).toBe("Kiro v3 unavailable: unsupported session operation; using v2 instead.")
+    expect(warning.mock.calls[0]?.[0]).toBe("Kiro v3 unavailable: unsupported session operation: loadSession missing; using v2 instead.")
     expect(h.processes.filter(p => p.argv.includes("v3"))).toHaveLength(1)
     expect(h.processes.flatMap(p => p.messages).filter(m => m.method === "session/prompt")).toEqual([])
   } finally { await clone?.stop(); await other.stop(); warning.mockRestore(); await h.dispose() }

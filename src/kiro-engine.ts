@@ -156,9 +156,9 @@ export const v3Engine: KiroEngine = {
     const capabilities = result.agentCapabilities
     const meta = record(capabilities._meta) && record(capabilities._meta.kiro) ? capabilities._meta.kiro : undefined
     const sessions = capabilities.sessionCapabilities
-    if (capabilities.loadSession !== true || meta?.strictSessionLoad !== true || !record(sessions) || !record(sessions.close)) {
-      return "unsupported session operation"
-    }
+    if (capabilities.loadSession !== true) return "unsupported session operation: loadSession missing"
+    if (meta?.strictSessionLoad !== true) return "unsupported session operation: strictSessionLoad missing"
+    if (!record(sessions) || !record(sessions.close)) return "unsupported session operation: session close missing"
   },
   newSessionParams(options, mcpServers) {
     return { cwd: options.cwd, mcpServers, _meta: { kiro: {

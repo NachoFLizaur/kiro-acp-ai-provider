@@ -78,7 +78,7 @@ test("a missing tools observation cannot establish startup compatibility", async
     return true
   })
   try {
-    await expect(h.client.start()).rejects.toThrow("inline agent ignored")
+    await expect(h.client.start()).rejects.toThrow("timed out after 5000ms: startup tools observation")
     expect(h.processes[0]!.messages.filter(m => m.method === "session/close")).toHaveLength(1)
     noPrompts(h.processes[0]!.messages)
   } finally { await h.dispose() }
