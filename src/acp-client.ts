@@ -669,7 +669,7 @@ export class ACPClient {
         throw new KiroACPConnectionError(`Private agent profile verification failed: ${(error as Error).message}`)
       }
     }
-    if (engineFor(this).scopedTools && this.options.privateSessionCwd) this.privateSessionDirectory ??= createSessionDirectory(cwd)
+    if (engineFor(this).scopedTools) this.privateSessionDirectory ??= createSessionDirectory(cwd)
 
     let args: string[]
     if (engineFor(this).scopedTools) {
@@ -1041,7 +1041,6 @@ export class ACPClient {
   }
 
   private sessionOptions(): ACPClientOptions {
-    if (engineFor(this).scopedTools && this.options.privateSessionCwd) return { ...this.options, cwd: this.privateProcessDirectory!.directory }
     return { ...this.options, cwd: this.privateSessionDirectory?.directory ?? this.options.cwd }
   }
 
@@ -2052,6 +2051,15 @@ export class ACPClient {
       }
 
       // Check immediately before each session request; this cannot preempt Kiro's own file watcher between checks.
+      if (engineFor(this).scopedTools && ["session/new", "session/load", "session/prompt"].includes(method)) {
+        try {
+          if (!this.privateSessionDirectory) throw new Error("Private session cwd is missing")
+          this.privateSessionDirectory.verify()
+        } catch (error) {
+          reject(this.failAgent(`Private session cwd verification failed before ${method}: ${(error as Error).message}`))
+          return
+        }
+      }
       if (!engineFor(this).scopedTools && this.options.agent && ["session/new", "session/load", "session/prompt"].includes(method)) {
         try {
           if (!this.privateAgent) throw new Error("Private agent directory is missing")

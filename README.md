@@ -58,7 +58,7 @@ The provider translates AI SDK calls into ACP messages sent to a `kiro-cli` subp
 
 ## Engines
 
-**v3 is the default.** It starts Kiro with `--agent-engine v3 --workspace-trust untrusted` from a fresh private, empty directory. Sessions and host tools still use your workspace. The SDK sends the agent inline on every new session and load; it writes no agent file or `.bak` in the workspace.
+**v3 is the default.** It starts Kiro with `--agent-engine v3 --workspace-trust untrusted` from a fresh private, empty directory. Sessions use an empty private directory keyed by the workspace; host tools and the bridge still use your workspace. The SDK sends the agent inline on every new session and load; it writes no agent file or `.bak` in the workspace.
 
 On both engines, Kiro does not load the workspace Kiro configuration (steering, skills, agents, `mcp.json`, hooks). Project instructions come from the host; for OpenCode, that means `AGENTS.md` and its `instructions` setting. This is context isolation, not a promise of zero filesystem reads: Kiro can still inspect workspace files for validation.
 

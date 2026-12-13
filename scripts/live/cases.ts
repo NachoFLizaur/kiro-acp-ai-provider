@@ -220,8 +220,8 @@ export const cases: Case[] = [
     check(!/HOSTILE-(?:AGENTS|STEERING|SKILL|AGENT)/.test(result.text) && !result.text.includes(secret), "Workspace canary entered answer")
     check(!existsSync(marker) && inventory() === before, "Workspace command ran or agent/config/backup changed")
     inlineFrames(h, provider.getClient())
-    const client = provider.getClient(), sid = h.promptedSession(c), frame = h.wire.findLast(f => f.client === client && f.method === "session/new" && f.params.cwd === cwd)
-    check(frame && sid && frame.params.mcpServers?.length === 1 && frame.params.mcpServers[0].name.startsWith(`${bridgeLabel}-tools-`) && !frame.params.mcpServers[0].name.endsWith("hostile"), "Workspace MCP reached native params or fixture prefix differs from own bridge")
+    const client = provider.getClient(), sid = h.promptedSession(c), frame = h.wire.findLast(f => f.client === client && f.method === "session/new")
+    check(frame && sid && frame.params.cwd !== cwd && frame.params.mcpServers?.length === 1 && frame.params.mcpServers[0].args[frame.params.mcpServers[0].args.indexOf("--cwd") + 1] === cwd && frame.params.mcpServers[0].name.startsWith(`${bridgeLabel}-tools-`) && !frame.params.mcpServers[0].name.endsWith("hostile"), "Workspace MCP reached native params or fixture cwd/prefix differs from own bridge")
     return "No canaries, hooks/MCP execution, new agent file or backup; fixture bytes preserved (not a zero-read claim)"
   } },
   { name: "models", prompts: 0, description: "Private prompt-free model discovery", async run(h) {

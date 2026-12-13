@@ -1210,13 +1210,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (affinityId && this.promptAborts.get(sessionId) === abort && engineFor(this.client).scopedTools && this.client.sessionUsable(sessionId, "prompt")) this.config.affinityStore?.markCancelled?.(affinityId, sessionId)
   }
 
-  /**
-   * Ensure a session uses the correct agent mode.
-   *
-   * Only the first session inherits the `--agent` flag's mode.
-   * Subsequent sessions default to `kiro_default`, so we explicitly
-   * set the mode after creation/loading.
-   */
+  // v2 origin is checked by the client; v3 also checks the inline reply without switching modes.
   private async ensureSessionMode(session: ACPSession): Promise<void> {
     if (engineFor(this.client).scopedTools) {
       engineFor(this.client).checkSessionMode(session, this.client.getOptions())
