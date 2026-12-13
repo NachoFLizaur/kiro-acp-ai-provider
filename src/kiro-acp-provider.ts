@@ -71,7 +71,7 @@ export interface KiroACPProvider {
   getTotalCredits(): number
   /** Cancel open or held turns by x-opencode-session-id; return true if any local cancel was issued. */
   cancelTurn(options: CancelTurnOptions): boolean
-  /** Subscribe before starting host work; v3 cancellations report the affected call id. Returns an unsubscribe function. */
+  /** Subscribe before starting host work; either engine reports cancelled bridge-call ids. Returns an unsubscribe function. */
   onToolCallCancelled(listener: (callId: string) => void): () => void
 }
 

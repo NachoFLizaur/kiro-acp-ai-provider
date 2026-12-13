@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/bridge-cancellation-hooks.test.ts",
     "test/model-catalogue-validation.test.ts",
     "test/stream-output-backlog.test.ts",
     "test/output-delivery-backpressure.test.ts",

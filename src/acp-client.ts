@@ -181,7 +181,7 @@ export interface ACPClientOptions {
   mcpTimeout?: number
   /** Internal marker for the toolless catalogue agent identity. */
   privateSessionCwd?: boolean
-  /** Observe v3 call cancellation before host work starts; cloned clients retain this optional hook. */
+  /** Observe bridge-call cancellation on either engine; cloned clients retain this optional hook. */
   onToolCallCancelled?: (callId: string) => void
   /** Observe client-owned clear rebinding, independent of request-model lifetime. */
   onSessionReplaced?: (previous: string, replacement: string, affinities: string[]) => void
@@ -643,9 +643,9 @@ export class ACPClient {
     // IPC server must start BEFORE setupAgentConfig so we have the port
     if (engineFor(this).scopedTools) this.retiredToolCalls ??= new Set<string>()
     const server: IPCServer = createIPCServer({ callMs: this.limits.callMs,
+      onToolCallCancelled: (callId: string) => this.options.onToolCallCancelled?.(callId),
       ...(engineFor(this).scopedTools ? {
         canDeliverResult: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => this.ipcServer === server && this.bridgeCallUsable(call),
-        onToolCallCancelled: (callId: string) => this.options.onToolCallCancelled?.(callId),
         retiredCallIds: this.retiredToolCalls,
       } : {}),
     })
@@ -734,7 +734,7 @@ export class ACPClient {
       const unexpected = this.running
       if (unexpected) processFailed(this, true)
       this.running = false
-      if (engineFor(this).scopedTools) for (const sessionId of this.sessionBridgePaths.keys()) this.cancelSessionCalls(sessionId)
+      if (unexpected || engineFor(this).scopedTools) for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()])) this.cancelSessionCalls(sessionId)
 
       const rejectPending = () => {
         if (this.process !== proc) return
@@ -765,7 +765,7 @@ export class ACPClient {
       if (this.process !== proc) return
       processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
       this.running = false
-      if (engineFor(this).scopedTools) for (const sessionId of this.sessionBridgePaths.keys()) this.cancelSessionCalls(sessionId)
+      for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()])) this.cancelSessionCalls(sessionId)
       for (const [id, pending] of this.pending) {
         const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
         pending.reject(new KiroACPConnectionError(`Process error: ${err.message}${detail}`))
@@ -1236,7 +1236,14 @@ export class ACPClient {
   }
 
   private cancelSessionCalls(sessionId: string): void {
-    if (!engineFor(this).scopedTools) return
+    if (!engineFor(this).scopedTools) {
+      for (const server of this.sessionMcpEntries.get(sessionId) ?? []) {
+        const index = server.args.indexOf("--tools")
+        const path = index >= 0 ? server.args[index + 1] : undefined
+        if (path) this.ipcServer?.cancelLane?.(path)
+      }
+      return
+    }
     const path = this.sessionBridgePaths.get(sessionId)
     if (path) this.ipcServer?.cancelLane?.(path, this.v3Sessions.get(sessionId)?.bridgeGeneration)
   }

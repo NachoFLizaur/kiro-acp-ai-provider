@@ -143,7 +143,7 @@ Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-op
 
 This cancels held bridge calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. A healthy session can be reused; an unusable v3 session is retired and continued on a new confirmed session with bounded replay. Late results are not sent to the old session.
 
-Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled(callId => { /* stop matching host work */ })`; it returns an unsubscribe function. The SDK settles its bridge exchange and reports the id. The host must bind that notification to its own tool cancellation; notification alone does not prove a running host tool stopped.
+Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled(callId => { /* stop matching host work */ })`; it returns an unsubscribe function. On both engines, the SDK settles its cancelled bridge exchange and reports the id. The host must bind that notification to its own tool cancellation; notification alone does not prove a running host tool stopped.
 
 ### Session Reset (Revert / Fork)
 

@@ -201,6 +201,7 @@ class IPCServerImpl implements IPCServer {
     if (this.canDeliverResult) for (const id of this.pendingCalls.keys()) this.cancelToolCall(id)
     for (const [callId, entry] of this.pendingCalls) {
       clearTimeout(entry.timer)
+      this.retireCall(callId)
       entry.resolve({
         status: "error",
         error: "IPC server shutting down",
