@@ -1206,6 +1206,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
   }
 
+  private markCancelledTurn(sessionId: string, affinityId: string | undefined, abort: AbortController): void {
+    if (affinityId && this.promptAborts.get(sessionId) === abort && engineFor(this.client).scopedTools && this.client.sessionUsable(sessionId, "prompt")) this.config.affinityStore?.markCancelled?.(affinityId, sessionId)
+  }
+
   /**
    * Ensure a session uses the correct agent mode.
    *
@@ -2479,6 +2483,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const laneGeneration = this.sessionToolsFiles.get(sessionId)?.generation
     const trackedTurn = !this.sideSessions.has(sessionId) && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
+          this.markCancelledTurn(sessionId, affinityId, promptAbort)
           this.discardedTurns.add(promptAbort)
           if (debounceTimer) clearTimeout(debounceTimer)
           debounceTimer = null
@@ -2729,6 +2734,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const attachPromise = (promptPromise: Promise<{ stopReason: string }>): void => {
       promptPromise
         .then(async (result) => {
+          if (result.stopReason === "cancelled") this.markCancelledTurn(sessionId, affinityId, promptAbort)
           if (streamClosed) {
             const turn = this.pendingTurns.get(sessionId)
             let retained = false

@@ -21,7 +21,7 @@ test("a persisted tool-result prefix followed by a new query does not request re
   expect(midTurn.headers?.["x-session-reset"]).toBe("true")
 })
 
-test("healthy host cancellation keeps its mapping and restart loads after an ignored late result", async () => {
+for (const submitLate of [true, false]) test(`healthy host cancellation keeps its mapping and restart loads, late result submitted=${submitLate}`, async () => {
   const h = v3Harness(), provider = createKiroAcp({ cwd: h.cwd, engine: "v3", agent: "code", stall: { afterMs: 0 } })
   const client = provider.getClient(), headers = { "x-session-affinity": "conversation", "x-opencode-session-id": "host" }
   let promptId = 0, previous = "", held: Promise<Response> | undefined
@@ -49,8 +49,10 @@ test("healthy host cancellation keeps its mapping and restart loads after an ign
     await new Promise<void>(resolve => setImmediate(resolve))
     expect(client.sessionUsable(previous, "prompt")).toBe(true)
     expect(loadPersistedSession(h.cwd, "conversation")?.kiroSessionId).toBe(previous)
-    const late = await model.doStream({ tools, headers, prompt: prefix })
-    for await (const _ of late.stream) {}
+    if (submitLate) {
+      const late = await model.doStream({ tools, headers, prompt: prefix })
+      for await (const _ of late.stream) {}
+    }
     expect(loadPersistedSession(h.cwd, "conversation")?.kiroSessionId).toBe(previous)
     await provider.shutdown()
     restarted = createKiroAcp({ cwd: h.cwd, engine: "v3", agent: "code", stall: { afterMs: 0 } })

@@ -165,6 +165,7 @@ interface PersistedPromptHashes {
   cleared?: true
   clearPrefix?: string[]
   clearStart?: string
+  cancelledSession?: string
 }
 
 function getPromptHashesFilePath(cwd: string, affinityId: string): string {
@@ -172,11 +173,12 @@ function getPromptHashesFilePath(cwd: string, affinityId: string): string {
 }
 
 /** Persist restart-continuation fingerprints without storing message text. */
-export function persistPromptHashes(cwd: string, affinityId: string, hashes: string[]): void {
+export function persistPromptHashes(cwd: string, affinityId: string, hashes: string[], cancelledSession?: string): void {
   try {
     const filePath = getPromptHashesFilePath(cwd, affinityId)
     mkdirSync(join(filePath, ".."), { recursive: true, mode: 0o700 })
     const data: PersistedPromptHashes = { hashes, lastUsed: Date.now() }
+    if (cancelledSession) data.cancelledSession = createHash("sha256").update(cancelledSession).digest("hex")
     /* Preserve clear intent when fingerprints advance; expired proof becomes an empty boundary, never old message text. */
     try {
       const previous = JSON.parse(readFileSync(filePath, "utf8")) as PersistedPromptHashes
@@ -188,6 +190,16 @@ export function persistPromptHashes(cwd: string, affinityId: string, hashes: str
   } catch {
     // Best-effort
   }
+}
+
+/** Read fresh matching fingerprints and the current saved owner before trusting cancellation; missing or changed proof disables restoration. */
+export function loadPromptCancellation(cwd: string, affinityId: string, hashes: string[]): boolean {
+  try {
+    const data = JSON.parse(readFileSync(getPromptHashesFilePath(cwd, affinityId), "utf8")) as PersistedPromptHashes
+    const saved = loadPersistedSession(cwd, affinityId)
+    return !!saved && hasFreshTimestamp(data.lastUsed) && Array.isArray(data.hashes) && data.hashes.length === hashes.length && data.hashes.every((hash, index) => hash === hashes[index]) &&
+      data.cancelledSession === createHash("sha256").update(saved.kiroSessionId).digest("hex")
+  } catch { return false }
 }
 
 /** Always reject disk timestamps outside the past 24 hours before restoration; return null. */

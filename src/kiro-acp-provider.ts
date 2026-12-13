@@ -4,7 +4,7 @@ import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-mode
 import type { KiroEffort } from "./kiro-effort"
 import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
-import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "./session-storage"
+import { loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation } from "./session-storage"
 import { observeSubClients } from "./subclient-lifecycle"
 
 // ---------------------------------------------------------------------------
@@ -133,6 +133,12 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       ? loadPromptHashes(clientOptions.cwd, key) ?? undefined
       : undefined,
     save: (key, hashes) => persistPromptHashes(clientOptions.cwd, key, hashes),
+    cancelled: (key, hashes) => loadPromptCancellation(clientOptions.cwd, key, hashes),
+    markCancelled: (key, sessionId) => {
+      if (loadPersistedSession(clientOptions.cwd, key)?.kiroSessionId !== sessionId) return
+      const hashes = loadPromptHashes(clientOptions.cwd, key)
+      if (hashes) persistPromptHashes(clientOptions.cwd, key, hashes, sessionId)
+    },
   }
 
   const createModel = (modelId: string, overrides?: KiroACPModelOverrides): LanguageModelV3 => {
