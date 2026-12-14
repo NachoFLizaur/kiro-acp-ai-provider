@@ -23,7 +23,7 @@ import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } 
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
-import { ToolAnnouncements } from "./tool-announcements"
+import { ToolAnnouncements, TOOL_ANNOUNCEMENT_LIMITS } from "./tool-announcements"
 import { captureContinuationHistory, compatibleContinuation, continuationIdentityMatches, type ContinuationHistory } from "./continuation-history"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
@@ -2549,7 +2549,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const flushToolCalls = async (): Promise<void> => {
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       if (streamClosed || flushingToolCalls || bufferedToolCalls.length === 0) return
-      if (!engineFor(this.client).scopedTools) bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
+      bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
       if (bufferedToolCalls.length === 0) return
       flushingToolCalls = true
 
@@ -2651,6 +2651,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onUpdate = (update: SessionUpdate): void => {
+      if (update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string" && (update.status === "completed" || update.status === "failed")) {
+        announcements.release(update.toolCallId)
+        announcedHostCalls.delete(update.toolCallId)
+        if (!engineFor(this.client).scopedTools) laneRouter?.forgetToolCall(sessionId, update.toolCallId)
+      }
       const held = this.pendingTurns.get(sessionId)
       if (streamClosed && (engineFor(this.client).scopedTools || held?.promptAbort !== promptAbort || held.settled)) {
         if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
@@ -2672,11 +2677,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
       }
       const meta = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
-      if (update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string" && (update.status === "completed" || update.status === "failed")) {
-        announcements.release(update.toolCallId)
-        announcedHostCalls.delete(update.toolCallId)
-        if (!engineFor(this.client).scopedTools) laneRouter?.forgetToolCall(sessionId, update.toolCallId)
-      }
       if (engineFor(this.client).scopedTools && update.sessionUpdate === "session_info_update" && meta?.kind === "context_usage" &&
         !("breakdown" in meta) && !streamClosed) {
         boundaryCalls = announcedHostCalls.size || bufferedToolCalls.length
@@ -2693,7 +2693,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           try {
             announcements.accept(toolCallId, toolName, cleanArgs, serverName)
             laneRouter?.correlate(sessionId, toolCallId!, toolName, cleanArgs, engineFor(this.client).scopedTools ? serverName : undefined)
-            if (engineFor(this.client).scopedTools && options.tools?.some(tool => tool.type === "function" && tool.name === toolName)) announcedHostCalls.add(toolCallId!)
+            if (engineFor(this.client).scopedTools && options.tools?.some(tool => tool.type === "function" && tool.name === toolName)) {
+              if (!announcedHostCalls.has(toolCallId!) && announcedHostCalls.size >= TOOL_ANNOUNCEMENT_LIMITS.count) throw new KiroACPError("Tool announcement budget exceeded", -1, { reason: "tool-announcement-overflow" })
+              announcedHostCalls.add(toolCallId!)
+            }
           } catch (error) { abortOutput(error); return }
         }
       }
@@ -3180,8 +3183,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const laneRouter = this.client.getLaneRouter()
     const lane = this.sessionToolsFiles.get(sessionId)
-    if (lane?.generation !== undefined) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation)
-    else laneRouter?.register(sessionId, onToolCall, lane?.filePath)
+    if (lane?.generation !== undefined) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation, this.announcementBudgets.get(promptAbort))
+    else laneRouter?.register(sessionId, onToolCall, lane?.filePath, undefined, this.announcementBudgets.get(promptAbort))
 
     // Start the prompt after stream infrastructure is ready so onUpdate
     // can receive synchronous callbacks from client.prompt().
@@ -3459,7 +3462,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const laneRouter = this.client.getLaneRouter()
     const lane = this.sessionToolsFiles.get(sessionId)
-    if (engineFor(this.client).scopedTools && lane) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation)
+    if (engineFor(this.client).scopedTools && lane) laneRouter?.register(sessionId, onToolCall, lane.filePath, lane.generation, this.announcementBudgets.get(promptAbort))
     else laneRouter?.updateHandler(sessionId, onToolCall)
     this.client.setPromptCallback(sessionId, onUpdate)
 
@@ -3508,7 +3511,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       throw new Error("IPC server not available for sending tool result")
     }
 
-    ipcServer.resolveToolResult({ callId, result, isError, ...(content ? { content } : {}) })
+    const resolve = () => ipcServer.resolveToolResult({ callId, result, isError, ...(content ? { content } : {}) })
+    const router = this.client.getLaneRouter()
+    if (router?.settle) router.settle(callId, resolve)
+    else resolve()
   }
 
   // -------------------------------------------------------------------------

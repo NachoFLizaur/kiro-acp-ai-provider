@@ -90,22 +90,65 @@ export interface IPCServer {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function readBody(req: http.IncomingMessage): Promise<string> {
+/* Charge shared intake bytes before buffering on every route; over-limit uploads are destroyed.
+   Completion or failure detaches reader listeners and releases chunks/charges before the held phase. */
+function readBody(req: http.IncomingMessage, intake: { bytes: number }): Promise<string>
+function readBody<T>(req: http.IncomingMessage, intake: { bytes: number }, decode: (raw: string) => T): Promise<T>
+function readBody(req: http.IncomingMessage, intake: { bytes: number }, decode: (raw: string) => unknown = raw => raw): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let settled = false
     const chunks: Buffer[] = []
     let totalSize = 0
-    req.on("data", (chunk: Buffer) => {
-      totalSize += chunk.length
-      if (totalSize > MAX_BODY_SIZE) {
-        if (!settled) { settled = true; reject(new Error("PAYLOAD_TOO_LARGE")) }
+    const cleanup = () => {
+      req.off("data", onData)
+      req.off("end", onEnd)
+      req.off("error", onError)
+      req.off("aborted", onAborted)
+      req.off("close", onClose)
+      chunks.length = 0
+      intake.bytes -= totalSize
+      totalSize = 0
+    }
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    const onData = (chunk: Buffer) => {
+      if (totalSize + chunk.length > MAX_BODY_SIZE || intake.bytes + chunk.length > MAX_BODY_INTAKE) {
+        fail(new Error("PAYLOAD_TOO_LARGE"))
         req.destroy()
         return
       }
+      totalSize += chunk.length
+      intake.bytes += chunk.length
       chunks.push(chunk)
-    })
-    req.on("end", () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString("utf-8")) } })
-    req.on("error", (err) => { if (!settled) { settled = true; reject(err) } })
+    }
+    const onEnd = () => {
+      if (settled) return
+      settled = true
+      try { resolve(decode(Buffer.concat(chunks).toString("utf-8"))) }
+      catch (error) { reject(error) }
+      finally { cleanup() }
+    }
+    const onError = (error: Error) => fail(error)
+    const onAborted = () => fail(new Error("Request body aborted"))
+    const onClose = () => { if (!req.complete) fail(new Error("Request body closed")) }
+    req.on("data", onData)
+    req.on("end", onEnd)
+    req.on("error", onError)
+    req.on("aborted", onAborted)
+    req.on("close", onClose)
+  })
+}
+
+function readPendingBody(req: http.IncomingMessage, intake: { bytes: number }): Promise<Partial<PendingToolCall>> {
+  return readBody(req, intake, raw => {
+    const body = JSON.parse(raw)
+    return { callId: body.callId, toolName: body.toolName, args: body.args,
+      ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}),
+      ...(typeof body.laneGeneration === "string" ? { laneGeneration: body.laneGeneration } : {}) }
   })
 }
 
@@ -132,6 +175,7 @@ interface PendingCallEntry {
 }
 
 const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
+const MAX_BODY_INTAKE = 64 * 1024 * 1024
 const MAX_PENDING_CALLS = 1_000
 const MAX_RETIRED_CALL_IDS = 1_000
 const CANCELLED_RESULT: ToolExecuteResponse = { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" }
@@ -143,6 +187,7 @@ class IPCServerImpl implements IPCServer {
   private readonly callMs: number
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
+  private readonly bodyIntake = { bytes: 0 }
   private readonly retiredCallIds: Set<string>
   private readonly laneRouter: LaneRouter
   private readonly secret: string
@@ -154,7 +199,7 @@ class IPCServerImpl implements IPCServer {
     this.laneRouter = new LaneRouter(call => this.cancelToolCall(call.callId), options.laneOwner, call => {
       const pending = this.pendingCalls.get(call.callId)
       return pending !== undefined && pending.laneId === call.laneId && pending.laneGeneration === call.laneGeneration && this.callAllowed(call.callId, pending)
-    })
+    }, call => { this.cancelToolCall(call.callId) })
     this.host = options.host ?? "127.0.0.1"
     this.callMs = options.callMs ?? deriveToolTimeLimits().callMs
     this.secret = randomBytes(32).toString("hex")
@@ -366,8 +411,7 @@ class IPCServerImpl implements IPCServer {
   ): Promise<void> {
     let body: { callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string; laneGeneration?: string }
     try {
-      const raw = await readBody(req)
-      body = JSON.parse(raw) as typeof body
+      body = await readPendingBody(req, this.bodyIntake)
     } catch {
       respond(res, 400, {
         status: "error",
@@ -386,7 +430,7 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
-    const { callId, toolName, args = {} } = body
+    const { callId, toolName } = body
     if (this.canDeliverResult && (typeof callId !== "string" || typeof toolName !== "string")) {
       respond(res, 400, { status: "error", error: "Invalid call identity", code: "INVALID_REQUEST" })
       return
@@ -409,6 +453,15 @@ class IPCServerImpl implements IPCServer {
         error: "Too many pending tool calls",
         code: "TOO_MANY_PENDING",
       })
+      return
+    }
+
+    const pendingCall: PendingToolCall = { callId, toolName, args: body.args ?? {}, ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}),
+      ...(typeof body.laneGeneration === "string" ? { laneGeneration: body.laneGeneration } : {}),
+    }
+    body.args = undefined
+    if (!this.laneRouter.admit(pendingCall)) {
+      respond(res, 503, { status: "error", error: "Pending tool call exceeds the admission limits", code: "PENDING_ARGUMENT_LIMIT" })
       return
     }
 
@@ -447,9 +500,6 @@ class IPCServerImpl implements IPCServer {
     }
     res.once("close", release)
 
-    const pendingCall: PendingToolCall = { callId, toolName, args, ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}),
-      ...(typeof body.laneGeneration === "string" ? { laneGeneration: body.laneGeneration } : {}),
-    }
     if (res.destroyed || req.socket.destroyed) release()
     else this.laneRouter.route(pendingCall)
 
@@ -468,7 +518,7 @@ class IPCServerImpl implements IPCServer {
   ): Promise<void> {
     let body: ToolResultRequest
     try {
-      const raw = await readBody(req)
+      const raw = await readBody(req, this.bodyIntake)
       body = JSON.parse(raw) as ToolResultRequest
     } catch {
       respond(res, 400, {
@@ -513,7 +563,7 @@ class IPCServerImpl implements IPCServer {
   ): Promise<void> {
     let body: { callId?: string; reason?: string; laneId?: string; laneGeneration?: string }
     try {
-      const raw = await readBody(req)
+      const raw = await readBody(req, this.bodyIntake)
       body = JSON.parse(raw) as typeof body
     } catch {
       respond(res, 400, { error: "Invalid JSON in request body" })

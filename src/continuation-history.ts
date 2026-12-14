@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { PendingToolCall } from "./ipc-server"
 import { normalizeUserText } from "./user-message"
+import { toolCallArgumentsMatch } from "./tool-call-identity"
 
 const MAX_MESSAGES = 4096
 
@@ -94,7 +95,7 @@ function checkContinuation(history: ContinuationHistory | undefined, prompt: Lan
         const call = calls.get(part.toolCallId)!
         if (part.toolName !== call.toolName && !(part.type === "tool-result" && mediaResults.has(index) && announced.has(part.toolCallId))) return false
         if (part.type === "tool-call") {
-          if (announced.has(part.toolCallId) || digest(toolInput(part.input)) !== digest(call.args)) return false
+          if (announced.has(part.toolCallId) || !toolCallArgumentsMatch(call, toolInput(part.input))) return false
           announced.set(part.toolCallId, index)
         } else {
           if (results.has(part.toolCallId)) return false

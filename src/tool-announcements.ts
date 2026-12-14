@@ -1,6 +1,6 @@
 import { KiroACPError } from "./acp-errors"
 
-/** Fixed per-turn limits, checked before retaining tool identities or argument correlations. */
+/** Fixed retained-announcement limits, checked before retaining tool identities or argument correlations. */
 export const TOOL_ANNOUNCEMENT_LIMITS = Object.freeze({ count: 4096, bytes: 64 * 1024 * 1024, callBytes: 10 * 1024 * 1024 + 32 * 1024, idBytes: 1024 })
 
 /** Check serialized identity/argument charges before retention; invalid input or overflow fails closed without bypass.
