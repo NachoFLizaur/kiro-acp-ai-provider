@@ -60,7 +60,7 @@ The provider translates AI SDK calls into ACP messages sent to a `kiro-cli` subp
 
 **v3 is the default.** It starts Kiro with `--agent-engine v3 --workspace-trust untrusted` from a fresh private, empty directory. Sessions use an empty private directory keyed by the workspace; host tools and the bridge still use your workspace. The SDK sends the agent inline on every new session and load; it writes no agent file or `.bak` in the workspace.
 
-On both engines, Kiro does not load the workspace Kiro configuration (steering, skills, agents, `mcp.json`, hooks). Project instructions come from the host; for OpenCode, that means `AGENTS.md` and its `instructions` setting. This is context isolation, not a promise of zero filesystem reads: Kiro can still inspect workspace files for validation.
+On v3 and on v2 with an `agent`, Kiro does not load the workspace Kiro configuration (steering, skills, agents, `mcp.json`, hooks). Project instructions come from the host; for OpenCode, that means `AGENTS.md` and its `instructions` setting. This is context isolation, not a promise of zero filesystem reads: Kiro can still inspect workspace files for validation.
 
 Each bridge call asks for permission. The SDK answers only for that ready session's exact bridge, using an offered one-time option; it never selects an always-allow option. Built-in tools are denied.
 
@@ -88,7 +88,7 @@ Read the main client's selected engine after startup with `kiro.getClient().getE
 
 With an `agent`, v2 uses a fresh read-only private profile outside the workspace and sets `KIRO_AGENT_CONFIG_DIR`. The SDK checks its bytes and directory inventory before launch, after initialization and before new/load/prompt requests. Active mode and a per-launch description prove the private origin; listed workspace/global agents are refused. Process, profile and session cwd stay outside the workspace. Stop/restart removes known private files and retains unexpected content. Windows checks links, types, bytes and read-only files, but does not audit ownership or DACLs.
 
-Configured v2 also excludes global agent definitions. The SDK does not change your Kiro settings. Agentless **v2** chat keeps Kiro-native behavior. Model discovery uses private process and session directories on both engines.
+Configured v2 also excludes global agent definitions. The SDK does not change your Kiro settings. Agentless **v2** chat keeps Kiro-native behavior and uses the workspace as its process and session directory. Use `engine: "v2"` for Kiro-native agentless behavior; the v3 default denies built-in tools even without an agent. Model discovery uses private process and session directories on both engines.
 
 An explicit v2 `sessionId` is loaded independently of saved mappings; only an agent-isolation refusal replaces it and replays history. Other load errors propagate. On POSIX, legacy cleanup removes only recognized generated profiles older than seven days and not in use; when the workspace is home, this includes matching old files in `~/.kiro/agents`.
 

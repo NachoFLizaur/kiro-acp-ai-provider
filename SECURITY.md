@@ -14,7 +14,7 @@ Bridge MCP entries clear `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE
 
 v3 is the default: untrusted workspace launch, a fresh private process cwd, an inline agent on every new/load request, built-in denies, and no workspace agent file. Mode and tools readiness must be confirmed before prompts or approvals. Only that session's exact bridge may receive an offered one-time approval; always approvals and workspace hooks are not enabled. Unsupported startup can fall back to v2 with one warning; unclassified crashes, login failures and timeouts do not authorize fallback. Explicit v3 refuses instead.
 
-On both engines, Kiro does not load workspace Kiro configuration. Project instructions come from the host. Kiro can still inspect files for validation; this is not a zero-filesystem-read guarantee. User-global Kiro configuration remains Kiro's own input.
+On v3 and configured-agent v2, Kiro does not load workspace Kiro configuration. Project instructions come from the host. Kiro can still inspect files for validation; this is not a zero-filesystem-read guarantee. User-global Kiro configuration remains Kiro's own input.
 
 Configured-agent v2 uses verified private profile, process and session directories, excludes workspace Kiro configuration and global agent definitions, and refuses unproven origins with no blanket tool trust. Agentless v2 retains Kiro-native behavior. Windows ownership and DACLs are not audited.
 
