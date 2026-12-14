@@ -6,6 +6,7 @@ import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation } from "./session-storage"
 import { observeSubClients } from "./subclient-lifecycle"
+import { engineFor } from "./kiro-engine"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -134,6 +135,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       : undefined,
     save: (key, hashes) => persistPromptHashes(clientOptions.cwd, key, hashes),
     cancelled: (key, hashes) => loadPromptCancellation(clientOptions.cwd, key, hashes),
+    canRestoreToolResults: key => engineFor(client).id === "v3" && loadPersistedSession(clientOptions.cwd, key)?.engine === "v3",
     markCancelled: (key, sessionId) => {
       if (loadPersistedSession(clientOptions.cwd, key)?.kiroSessionId !== sessionId) return
       const hashes = loadPromptHashes(clientOptions.cwd, key)

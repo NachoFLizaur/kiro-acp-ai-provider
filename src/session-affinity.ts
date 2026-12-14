@@ -86,6 +86,7 @@ export interface AffinityHashStore {
   save(key: string, hashes: string[]): void
   cancelled?(key: string, hashes: string[]): boolean
   markCancelled?(key: string, sessionId: string): void
+  canRestoreToolResults?(key: string): boolean
 }
 
 function restoredPrefix(
@@ -93,14 +94,15 @@ function restoredPrefix(
   prompt: LanguageModelV3Prompt,
   msgs: string[],
   cancelled = false,
+  restoreToolResults = false,
 ): string[] | undefined {
   if (!stored || stored.length === 0 || diverged(stored, msgs)) return undefined
   const turn = prompt.filter((m) => m.role !== "system")
   let i = turn.length - 1
   if (i < 0 || turn[i].role !== "user") return undefined
   while (i >= 0 && turn[i].role === "user") i--
-  // Tool-result restoration needs a matching stored prefix or saved healthy-cancellation proof; other new mid-turn history resets.
-  return i < 0 || turn[i].role === "assistant" || turn[i].role === "tool" && (stored.length > i || cancelled) ? stored : undefined
+  // Only eligible v3 stores restore tool-result suffixes; interception hashes do not prove v2 delivery.
+  return i < 0 || turn[i].role === "assistant" || turn[i].role === "tool" && restoreToolResults && (stored.length > i || cancelled) ? stored : undefined
 }
 
 /** Restore stored prefixes before mutation; invalid prefixes use first-call resets.
@@ -121,7 +123,8 @@ export function interceptSessionAffinity(
   const msgs = hashPromptMessages(options.prompt)
   const memory = prompts.get(key)
   const stored = memory === undefined && !ephemeral ? store?.load(key) : undefined
-  const prev = memory ?? restoredPrefix(stored, options.prompt, msgs, !!stored && store?.cancelled?.(key, stored) === true)
+  const restoreTools = !!stored && store?.canRestoreToolResults?.(key) === true
+  const prev = memory ?? restoredPrefix(stored, options.prompt, msgs, restoreTools && store?.cancelled?.(key, stored!) === true, restoreTools)
   const hasHistory = options.prompt.some((m) => m.role === "assistant" || m.role === "tool")
   const reset = prev ? diverged(prev, msgs) : hasHistory || (stored !== undefined && stored.length > 0 && diverged(stored, msgs))
   prompts.set(key, msgs)

@@ -13,7 +13,7 @@ const prefix: any[] = [user("first"), { role: "assistant", content: [{ type: "to
   { role: "tool", content: [{ type: "tool-result", toolCallId: "held", toolName: "echo", output: { type: "text", value: "late" } }] }]
 
 test("a persisted tool-result prefix followed by a new query does not request reset", () => {
-  const result = interceptSessionAffinity({ headers: { "x-session-affinity": "conversation" }, tools, prompt: [...prefix, user("next")] }, new Map(), { load: () => hashPromptMessages(prefix), save() {} })
+  const result = interceptSessionAffinity({ headers: { "x-session-affinity": "conversation" }, tools, prompt: [...prefix, user("next")] }, new Map(), { load: () => hashPromptMessages(prefix), save() {}, canRestoreToolResults: () => true })
   expect(result.headers?.["x-session-reset"]).toBeUndefined()
   const changed = interceptSessionAffinity({ headers: { "x-session-affinity": "conversation" }, tools, prompt: [user("changed"), ...prefix.slice(1), user("next")] }, new Map(), { load: () => hashPromptMessages(prefix), save() {} })
   expect(changed.headers?.["x-session-reset"]).toBe("true")

@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/affinity-tool-delivery-proof.test.ts",
     "test/image-cancellation-settlement.test.ts",
     "test/image-shared-process.test.ts",
     "test/history-command-serialization.test.ts",
@@ -62,7 +63,8 @@
     "test/replay-tool-calls.test.ts",
     "test/output-backlog-gaps.test.ts",
     "test/frame-reader-batch-end.test.ts",
-    "test/lane-call-binding.test.ts"
+    "test/lane-call-binding.test.ts",
+    "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
     "test/bridge-workspace-config.test.ts": "Bridge runtime configuration checks run in the full suite.",
