@@ -2194,8 +2194,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       for (let i = outputIndex; i < outputQueue.length; i++) if (outputQueue[i]) releaseOutput(outputQueue[i]!)
       outputQueue.length = 0
       outputIndex = 0
-      if (this.promptAborts.get(sessionId) !== promptAbort) { void writer.abort(error).catch(() => {}); return }
+      // Abort the linked recovery chain before checking the original session's owner; stale ids still cannot mutate current session state.
       promptAbort.abort(error)
+      if (this.promptAborts.get(sessionId) !== promptAbort) { void writer.abort(error).catch(() => {}); return }
       clearStallTimer()
       if (debounceTimer) clearTimeout(debounceTimer)
       removeAbortListener()
