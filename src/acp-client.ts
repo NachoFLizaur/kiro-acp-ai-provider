@@ -645,6 +645,11 @@ export class ACPClient {
     const server: IPCServer = createIPCServer({ callMs: this.limits.callMs,
       onToolCallCancelled: (callId: string) => this.options.onToolCallCancelled?.(callId),
       ...(engineFor(this).scopedTools ? {
+        laneOwner: (sessionId: string) => {
+          const entry = this.v3Sessions.get(sessionId), laneId = this.sessionBridgePaths.get(sessionId)
+          return this.ipcServer === server && this.sessionUsable(sessionId, "tool") && entry?.serverName && laneId && entry.bridgeGeneration !== undefined
+            ? { serverName: entry.serverName, laneId, generation: entry.bridgeGeneration } : undefined
+        },
         canDeliverResult: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => this.ipcServer === server && this.bridgeCallUsable(call),
         retiredCallIds: this.retiredToolCalls,
       } : {}),
@@ -2455,12 +2460,20 @@ export class ACPClient {
       }
     }
     if (engineFor(this).scopedTools && sessionId && update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string") {
-      const entry = this.v3Sessions.get(sessionId)
       const kiro = isRecord(update._meta) && isRecord(update._meta.kiro) ? update._meta.kiro : undefined
-      const own = typeof kiro?.serverName === "string" && kiro.serverName === entry?.serverName ||
-        (!!entry?.serverName && this.ipcServer?.getLaneRouter().hasToolCall(sessionId, update.toolCallId, entry.serverName))
-      if (own && update.status === "failed") this.cancelSessionCalls(sessionId)
-      if (update.status === "failed" || update.status === "completed") this.ipcServer?.getLaneRouter().forgetToolCall(sessionId, update.toolCallId)
+      const malformed = update._meta !== undefined && (!isRecord(update._meta) || ("kiro" in update._meta && !isRecord(update._meta.kiro)))
+      const identity = { present: malformed || !!kiro && "serverName" in kiro, value: kiro?.serverName }
+      const router = this.ipcServer?.getLaneRouter()
+      const callId = router?.getOwnedHostCallId(sessionId, update.toolCallId, identity)
+      if (callId && update.status === "failed") {
+          /* Read bounded reasons only for owned pending calls; absent, invalid and unknown values remain generic failures.
+             Only exact cancellation retires that call; never broaden to its lane or generation. */
+          const reason = kiro?.failureReason
+          const failureReason = typeof reason === "string" && reason.length <= 32 && Buffer.byteLength(reason) <= 32 ? reason : undefined
+          if (failureReason === "cancelled") this.ipcServer?.cancelToolCall(callId)
+          else this.ipcServer?.resolveToolResult({ callId, result: "Kiro reported tool failure", isError: true })
+      }
+      if (callId && (update.status === "failed" || update.status === "completed")) router?.forgetToolCall(sessionId, update.toolCallId)
     }
     if (engineFor(this).isInternalToolCall?.(update)) return
 

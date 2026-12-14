@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { activeCallFixture, deadline } from "./v3-call-fixture"
 
-for (const action of ["abort", "close", "turn cancelled", "failed own call"]) test(`${action} settles pending work, retires once and notifies the optional host hook`, async () => {
+for (const action of ["abort", "close", "turn cancelled"]) test(`${action} settles pending work, retires once and notifies the optional host hook`, async () => {
   const h = await activeCallFixture(), notifications: string[] = []
   const host = new AbortController(), abort = new AbortController()
   const off = h.provider.onToolCallCancelled(id => { notifications.push(id); host.abort() })
@@ -13,11 +13,6 @@ for (const action of ["abort", "close", "turn cancelled", "failed own call"]) te
     if (action === "abort") abort.abort()
     if (action === "close") await h.client.closeSession(h.session.sessionId)
     if (action === "turn cancelled") h.processes[0]!.reply(h.processes[0]!.messages.find(m => m.method === "session/prompt").id, { stopReason: "cancelled" })
-    if (action === "failed own call") {
-      const own = Reflect.get(h.client, "sessionMcpEntries").get(h.session.sessionId)[0].name
-      h.server.getLaneRouter().correlate(h.session.sessionId, "kiro-call", "echo", {}, own)
-      h.processes[0]!.notify("session/update", { sessionId: h.session.sessionId, update: { sessionUpdate: "tool_call_update", toolCallId: "kiro-call", status: "failed", _meta: { kiro: {} } } })
-    }
     expect(await (await deadline(held)).json()).toEqual({ status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
     expect(h.server.hasRetiredCall("pending")).toBe(true)
     expect(host.signal.aborted).toBe(true)

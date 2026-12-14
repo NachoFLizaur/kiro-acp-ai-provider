@@ -53,6 +53,8 @@ export interface ToolExecuteResponse {
 }
 
 export interface IPCServerOptions {
+  /** @internal Resolve the currently registered v3 bridge rather than trusting incoming tool identity. */
+  laneOwner?: (sessionId: string) => { serverName: string; laneId: string; generation: string } | undefined
   host?: string
   callMs?: number
   /** Read cached ownership at admission, settlement and held-response write; false or throw cancels. Omit for legacy delivery. */
@@ -142,13 +144,17 @@ class IPCServerImpl implements IPCServer {
   private startTime: number = 0
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
   private readonly retiredCallIds: Set<string>
-  private readonly laneRouter = new LaneRouter((call) => this.cancelToolCall(call.callId))
+  private readonly laneRouter: LaneRouter
   private readonly secret: string
   private readonly canDeliverResult: IPCServerOptions["canDeliverResult"]
   private readonly onToolCallCancelled: IPCServerOptions["onToolCallCancelled"]
   private readonly disconnectListeners = new Set<(laneId: string, generation?: string) => void>()
 
   constructor(options: IPCServerOptions = {}) {
+    this.laneRouter = new LaneRouter(call => this.cancelToolCall(call.callId), options.laneOwner, call => {
+      const pending = this.pendingCalls.get(call.callId)
+      return pending !== undefined && pending.laneId === call.laneId && pending.laneGeneration === call.laneGeneration && this.callAllowed(call.callId, pending)
+    })
     this.host = options.host ?? "127.0.0.1"
     this.callMs = options.callMs ?? deriveToolTimeLimits().callMs
     this.secret = randomBytes(32).toString("hex")

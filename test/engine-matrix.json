@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/failed-call-isolation.test.ts",
     "test/tool-result-error-semantics.test.ts",
     "test/recovered-output-cancellation.test.ts",
     "test/bridge-cancellation-hooks.test.ts",
@@ -55,7 +56,8 @@
     "test/engine-status-types-compile.test.ts",
     "test/replay-tool-calls.test.ts",
     "test/output-backlog-gaps.test.ts",
-    "test/frame-reader-batch-end.test.ts"
+    "test/frame-reader-batch-end.test.ts",
+    "test/lane-call-binding.test.ts"
   ],
   "exclusions": {
     "test/bridge-workspace-config.test.ts": "Bridge runtime configuration checks run in the full suite.",
