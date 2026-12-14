@@ -1686,13 +1686,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (!engineFor(this.client).scopedTools) return this.doStreamUnlocked(options)
     const host = hostSessionFromOptions(options), affinity = affinityFromOptions(options)
     const key = affinity ? `affinity:${affinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
-    try { return await withConversationLock(this.client, key, options.abortSignal, () => this.doStreamUnlocked(options)) }
+    try {
+      this.client.assertHistoryIdle(affinity)
+      return await withConversationLock(this.client, key, options.abortSignal, () => this.doStreamUnlocked(options))
+    }
     catch (error) { if (options.abortSignal?.aborted) return this.cancelledStreamResult(); throw error }
   }
 
   private async doStreamUnlocked(
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
+    if (engineFor(this.client).scopedTools) options = this.applyClearBoundary({ ...options, prompt: [...options.prompt] })
     const affinityId = affinityFromOptions(options)
     const isChild = typeof options.headers?.["x-parent-session-id"] === "string"
     if (isChild) {
@@ -3031,8 +3035,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let acquired: Awaited<ReturnType<KiroACPLanguageModel["acquireSession"]>> | undefined
     try {
       acquired = await this.acquireSession(options.tools, sessionAffinity, options.abortSignal, preferredSessionId)
+      this.assertHistoryCurrent(acquired.session.sessionId)
       await this.ensureModel(acquired.session)
       await this.ensureEffort(acquired.session, this.resolveRequestedEffort(options))
+      this.assertHistoryCurrent(acquired.session.sessionId)
       const lane = this.sessionToolsFiles.get(acquired.session.sessionId)
       if (engineFor(this.client).scopedTools && lane?.generation) this.client.bindBridgeGeneration(acquired.session.sessionId, lane.generation)
     } catch (error) {
@@ -3202,9 +3208,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // Resumption flow — doStream() called with tool results
   // -------------------------------------------------------------------------
 
+  private assertHistoryCurrent(sessionId: string): void {
+    if (!engineFor(this.client).scopedTools) return
+    if (this.client.getSessionReplacement(sessionId) !== sessionId) throw new KiroACPError("Session was cleared during the request", -1, { reason: "session-cleared" })
+    this.client.assertSessionIdle(sessionId)
+  }
+
   private async recoverPromptStream(sessionId: string, options: LanguageModelV3CallOptions, abort: AbortController, error: unknown,
     budget = 1, images: ContentBlock[] = [], partial?: string): Promise<LanguageModelV3StreamResult | undefined> {
     if (!sessionNeedsRecovery(this.client, sessionId, error)) return
+    this.assertHistoryCurrent(sessionId)
     const pending = this.pendingTurns.get(sessionId)
     if (pending?.promptAbort === abort) this.pendingTurns.delete(sessionId)
     const affinity = affinityFromOptions(options)
@@ -3218,7 +3231,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const host = hostSessionFromOptions(options)
     const key = affinity ? `affinity:${affinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined
     const replay = partial ? { ...options, prompt: [...options.prompt, { role: "assistant" as const, content: [{ type: "text" as const, text: partial }] }] } : options
-    try { return await withConversationLock(this.client, key, signal, () => this.startFreshPrompt({ ...replay, abortSignal: signal }, true, undefined, budget - 1, images)) }
+    try { return await withConversationLock(this.client, key, signal, () => {
+      this.assertHistoryCurrent(sessionId)
+      return this.startFreshPrompt({ ...replay, abortSignal: signal }, true, undefined, budget - 1, images)
+    }) }
     catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
   }
 

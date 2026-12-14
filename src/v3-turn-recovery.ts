@@ -65,7 +65,7 @@ export function sessionSuperseded(owner: object, sessionId: string): boolean { r
 export function sessionNeedsRecovery(owner: object, sessionId: string, error: unknown): boolean {
   const context = owners.get(owner)
   if (!context?.enabled()) return false
-  if (error instanceof KiroACPError && (error.data as { reason?: unknown } | undefined)?.reason === "session-closed") return false
+  if (error instanceof KiroACPError && ["session-closed", "session-cleared"].includes((error.data as { reason?: string } | undefined)?.reason ?? "")) return false
   if (!context.running() || !context.registry.isReady(sessionId) || error instanceof KiroACPConnectionError || error instanceof KiroModeError) return true
   if (!(error instanceof KiroACPError)) return false
   const type = (error.data as { errorType?: unknown } | undefined)?.errorType

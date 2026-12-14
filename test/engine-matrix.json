@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/history-command-serialization.test.ts",
     "test/foreign-permission-recovery.test.ts",
     "test/session-admission-guards.test.ts",
     "test/failed-call-isolation.test.ts",

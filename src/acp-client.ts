@@ -2,6 +2,7 @@
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { ACPFrameReader } from "./acp-frame-reader"
+import { withConversationLocks } from "./conversation-lock"
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
@@ -447,6 +448,8 @@ export class ACPClient {
   private readonly sessionReplacements = new Map<string, string>()
   private readonly clearedPrefixes = new Map<string, ClearBoundary | null>()
   private readonly clearingSessions = new Set<string>()
+  private readonly compactingSessions = new Set<string>()
+  private readonly queuedClears = new Set<string>()
 
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
@@ -1209,6 +1212,7 @@ export class ACPClient {
   assertSessionIdle(sessionId: string): void {
     if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
     if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
+    if (engineFor(this).scopedTools && this.compactingSessions.has(sessionId)) throw new KiroACPError("Session history is being compacted", -1, { reason: "session-busy" })
   }
 
   /** Read the retained tools path only for an idle, ready v3 session. */
@@ -1359,6 +1363,7 @@ export class ACPClient {
     const { sessionId, prompt, onUpdate, signal } = options
     this.assertV3Started()
     if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
+    if (engineFor(this).scopedTools && this.compactingSessions.has(sessionId)) throw new KiroACPError("Session history is being compacted", -1, { reason: "session-busy" })
     this.assertSessionMode(sessionId)
     if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
     if (engineFor(this).scopedTools) {
@@ -1559,13 +1564,24 @@ export class ACPClient {
     args: Record<string, unknown> = {},
   ): Promise<CommandResult> {
     const history = engineFor(this).historyCommand?.(command, sessionId)
-    if (history?.kind === "clear") return this.clearSession(sessionId)
-    if (history?.kind === "compact") {
-      const result = await this.sendSessionRequest(history.method, history.params)
-      if (!isRecord(result) || result.success !== undefined && typeof result.success !== "boolean") {
-        throw new KiroACPError("Invalid response from session compact: invalid success field", -1)
-      }
-      return { ...result, success: result.success !== false, message: typeof result.message === "string" ? result.message : "" }
+    if (history) {
+      const current = this.getSessionReplacement(sessionId)
+      if (history.kind === "clear" && (this.clearingSessions.has(current) || this.queuedClears.has(current))) throw new KiroACPError("Cannot clear a session while clear is in progress", -1, { reason: "session-busy" })
+      if (history.kind === "clear") this.queuedClears.add(current)
+      const keys = [...sessionMappingKeys(this, current).map(key => `affinity:${key}`), `session:${sessionId}`, `session:${current}`]
+      return withConversationLocks(this, keys, async () => {
+        const target = this.getSessionReplacement(sessionId)
+        if (history.kind === "clear") return this.clearSession(target)
+        this.assertSessionIdle(target)
+        const path = this.sessionBridgePaths.get(target)
+        if (path && this.ipcServer?.hasPendingLane?.(path)) throw new KiroACPError("Session has pending tool work", -1, { reason: "session-busy" })
+        this.compactingSessions.add(target)
+        try {
+          const result = await this.sendSessionRequest(history.method, { ...history.params, sessionId: target })
+          if (!isRecord(result) || result.success !== undefined && typeof result.success !== "boolean") throw new KiroACPError("Invalid response from session compact: invalid success field", -1)
+          return { ...result, success: result.success !== false, message: typeof result.message === "string" ? result.message : "" }
+        } finally { this.compactingSessions.delete(target) }
+      }).finally(() => { if (history.kind === "clear") this.queuedClears.delete(current) })
     }
     const result = await this.sendSessionRequest("_kiro.dev/commands/execute", {
       sessionId,
@@ -1620,7 +1636,7 @@ export class ACPClient {
     const previous = this.getSessionReplacement(requested)
     const bridge = this.sessionBridgePaths.get(previous)
     /* Read prompt/bridge/clear ownership before mutation; busy refuses locally, while an invalidated old generation never cancels the user's clear. */
-    if (this.promptTokens.has(previous) || this.clearingSessions.has(previous) || bridge && this.ipcServer?.hasPendingLane?.(bridge)) throw new KiroACPError("Cannot clear a session while a prompt/tool is running or clear is in progress", -1, { reason: "session-busy" })
+    if (this.promptTokens.has(previous) || this.clearingSessions.has(previous) || this.compactingSessions.has(previous) || bridge && this.ipcServer?.hasPendingLane?.(bridge)) throw new KiroACPError("Cannot clear a session while a prompt/tool is running or history mutation is in progress", -1, { reason: "session-busy" })
     const tools = this.historyTools.get(previous) ?? [], affinities = sessionMappingKeys(this, previous)
     this.clearingSessions.add(previous)
     let replacement: string | undefined

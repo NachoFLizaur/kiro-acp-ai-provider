@@ -1,5 +1,12 @@
 const queues = new WeakMap<object, Map<string, Promise<void>>>()
 
+/** Acquire known aliases in one order before history mutation; duplicate keys never acquire the same queue twice. */
+export function withConversationLocks<T>(owner: object, keys: readonly string[], action: () => Promise<T>): Promise<T> {
+  const ordered = [...new Set(keys)].sort()
+  const enter = (index: number): Promise<T> => index === ordered.length ? action() : withConversationLock(owner, ordered[index], undefined, () => enter(index + 1))
+  return enter(0)
+}
+
 /** Serialize one owner's conversation setup; aborting a waiter preserves its predecessor, while absent keys never share a queue. */
 export async function withConversationLock<T>(owner: object, key: string | undefined, signal: AbortSignal | undefined, action: () => Promise<T>): Promise<T> {
   signal?.throwIfAborted()
