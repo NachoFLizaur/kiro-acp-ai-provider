@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/published-api.test.ts",
     "test/v3-ignored-trust-warning.test.ts",
     "test/affinity-tool-delivery-proof.test.ts",
     "test/image-cancellation-settlement.test.ts",

@@ -180,11 +180,13 @@ export interface ACPClientOptions {
   clientInfo?: { name: string; version: string; title?: string }
   /** Time limit for one tool call, in minutes (default: 45). */
   mcpTimeout?: number
-  /** Internal marker for the toolless catalogue agent identity. */
+  /** Internal marker for the toolless catalogue agent identity.
+   * @internal */
   privateSessionCwd?: boolean
   /** Observe bridge-call cancellation on either engine; cloned clients retain this optional hook. */
   onToolCallCancelled?: (callId: string) => void
-  /** Observe client-owned clear rebinding, independent of request-model lifetime. */
+  /** Observe client-owned clear rebinding, independent of request-model lifetime.
+   * @internal */
   onSessionReplaced?: (previous: string, replacement: string, affinities: string[]) => void
 }
 
@@ -1177,7 +1179,8 @@ export class ACPClient {
     }
   }
 
-  /** Read cached startup/session/clear state; v2 bypasses, while host work requires a configured agent and no clear in progress. */
+  /** Read cached startup/session/clear state; v2 bypasses, while host work requires a configured agent and no clear in progress.
+   * @internal */
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!engineFor(this).scopedTools) return true
     const entry = this.v3Sessions.get(sessionId)
@@ -1185,7 +1188,8 @@ export class ACPClient {
       (action === "prompt" || (!!this.options.agent && !!entry.serverName && !this.clearingSessions.has(sessionId)))
   }
 
-  /** Refuse an unusable session without repair, asynchronous work or filesystem access. */
+  /** Refuse an unusable session without repair, asynchronous work or filesystem access.
+   * @internal */
   assertSessionMode(sessionId: string): void {
     if (engineFor(this).scopedTools && !this.sessionUsable(sessionId, "prompt")) {
       if (!this.v3StartupReady) throw new KiroModeError("startup-incomplete")
@@ -1194,35 +1198,41 @@ export class ACPClient {
     }
   }
 
-  /** Capture the registered identity before an operation can wait. */
+  /** Capture the registered identity before an operation can wait.
+   * @internal */
   getSessionGeneration(sessionId: string): object | undefined { return this.v3Sessions.get(sessionId) }
 
-  /** Recheck cached identity before accepting a delayed action result; replaced registrations always refuse. */
+  /** Recheck cached identity before accepting a delayed action result; replaced registrations always refuse.
+   * @internal */
   assertSessionAction(sessionId: string, generation: object | undefined): void {
     if (!engineFor(this).scopedTools) return
     this.assertSessionMode(sessionId)
     if (!generation || generation !== this.v3Sessions.get(sessionId)) throw new KiroModeError("registration-conflict")
   }
 
-  /** Return an idle, ready resident session without reading Kiro or the filesystem. */
+  /** Return an idle, ready resident session without reading Kiro or the filesystem.
+   * @internal */
   getResidentSession(sessionId: string): ACPSession | undefined {
     return this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId) && !this.clearingSessions.has(sessionId) ? this.v3Sessions.get(sessionId)?.session : undefined
   }
 
-  /** Refuse a busy v3 turn before any bridge tools-file refresh; legacy sessions retain their existing path. */
+  /** Refuse a busy v3 turn before any bridge tools-file refresh; legacy sessions retain their existing path.
+   * @internal */
   assertSessionIdle(sessionId: string): void {
     if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
     if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
     if (engineFor(this).scopedTools && this.compactingSessions.has(sessionId)) throw new KiroACPError("Session history is being compacted", -1, { reason: "session-busy" })
   }
 
-  /** Read the retained tools path only for an idle, ready v3 session. */
+  /** Read the retained tools path only for an idle, ready v3 session.
+   * @internal */
   getSessionToolsFilePath(sessionId: string): string | undefined {
     return engineFor(this).scopedTools && this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId)
       ? this.sessionBridgePaths.get(sessionId) : undefined
   }
 
-  /** Bind a ready v3 bridge to its next turn before routing; unknown sessions or paths refuse without file access. */
+  /** Bind a ready v3 bridge to its next turn before routing; unknown sessions or paths refuse without file access.
+   * @internal */
   bindBridgeGeneration(sessionId: string, generation: string): void {
     if (!engineFor(this).scopedTools) return
     this.assertSessionMode(sessionId)
@@ -1230,7 +1240,8 @@ export class ACPClient {
     this.v3Sessions.get(sessionId)!.bridgeGeneration = generation
   }
 
-  /** Read the same retired-call cache even while the IPC transport is stopped. */
+  /** Read the same retired-call cache even while the IPC transport is stopped.
+   * @internal */
   hasRetiredToolCall(callId: string): boolean {
     return engineFor(this).scopedTools ? this.retiredToolCalls?.has(callId) === true : this.ipcServer?.hasRetiredCall(callId) === true
   }
@@ -1595,10 +1606,12 @@ export class ACPClient {
     return commandResult
   }
 
-  /** Resolve a clear replacement without loading the superseded session. */
+  /** Resolve a clear replacement without loading the superseded session.
+   * @internal */
   getSessionReplacement(sessionId: string): string { return this.sessionReplacements.get(sessionId) ?? sessionId }
 
-  /** Refuse conversation setup from cached clear ownership before it can race the user's history reset. */
+  /** Refuse conversation setup from cached clear ownership before it can race the user's history reset.
+   * @internal */
   assertHistoryIdle(affinityId?: string): void {
     if (!engineFor(this).scopedTools || !affinityId) return
     for (const id of this.clearingSessions) {
@@ -1606,16 +1619,19 @@ export class ACPClient {
     }
   }
 
-  /** Read the client-owned clear boundary; undefined is not cleared and null has not yet received its first query. */
+  /** Read the client-owned clear boundary; undefined is not cleared and null has not yet received its first query.
+   * @internal */
   getClearPrefix(sessionId: string): ClearBoundary | null | undefined { return this.clearedPrefixes.get(sessionId) }
 
-  /** Keep only hashes of pre-clear history for anonymous/configured requests. */
+  /** Keep only hashes of pre-clear history for anonymous/configured requests.
+   * @internal */
   setClearPrefix(sessionId: string, boundary: ClearBoundary): void {
     this.clearedPrefixes.set(sessionId, boundary)
     if (this.clearedPrefixes.size > 1024) this.clearedPrefixes.delete(this.clearedPrefixes.keys().next().value!)
   }
 
-  /** Cache SDK tool definitions before retirement can remove the bridge file; snapshots never admit a tool call. */
+  /** Cache SDK tool definitions before retirement can remove the bridge file; snapshots never admit a tool call.
+   * @internal */
   cacheToolsFile(path: string, tools: MCPToolDefinition[]): void {
     if (!engineFor(this).scopedTools) return
     this.toolsSnapshots.set(path, tools)
