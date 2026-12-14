@@ -4,12 +4,12 @@ import { v3Harness } from "./v3-fixtures"
 import { deadline } from "./v3-call-fixture"
 import type { TurnRegistry } from "../src/turn-registry"
 
-export async function lostTurnFixture(requestHeaders: Record<string, string> = { "x-session-affinity": "lost-conversation", "x-opencode-session-id": "host" }, turns?: TurnRegistry) {
+export async function lostTurnFixture(requestHeaders: Record<string, string> = { "x-session-affinity": "lost-conversation", "x-opencode-session-id": "host" }, turns?: TurnRegistry, initialHistory?: any[]) {
   const h = v3Harness()
   let held: Promise<Response> | undefined, previous = "", promptId = 0
   const tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
   const headers = requestHeaders
-  const history: any[] = [{ role: "user", content: [{ type: "text", text: "Remember zebra42 and call echo" }] }]
+  const history: any[] = initialHistory ? structuredClone(initialHistory) : [{ role: "user", content: [{ type: "text", text: "Remember zebra42 and call echo" }] }]
   h.handle((m, p) => {
     if (m.method !== "session/prompt") return
     if (previous) {

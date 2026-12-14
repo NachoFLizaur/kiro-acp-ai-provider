@@ -6,7 +6,7 @@ import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { hashPromptMessages } from "../src/session-affinity"
 import { anonymousContinuation } from "./anonymous-continuation-fixture"
 
-for (const kind of ["pruned", "edited", "missing-call", "genuine"]) test(`anonymous continuation resumes a unique call: ${kind}`, () => anonymousContinuation(kind))
+for (const kind of ["pruned", "edited", "missing-call", "genuine"]) test(kind === "edited" ? "anonymous continuation refuses a unique call with edited history" : `anonymous continuation resumes a unique call: ${kind}`, () => anonymousContinuation(kind))
 test("anonymous callers with identical prefixes are treated as the same conversation", () => anonymousContinuation("identical"))
 
 test.each(["matching", "different", "identical", "pruned"])("duplicate anonymous call IDs require a unique prefix match: %s", (kind) => {

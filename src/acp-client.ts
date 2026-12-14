@@ -1273,6 +1273,13 @@ export class ACPClient {
     await retireSession(this, sessionId, { keepTurn: false, error: new KiroACPError("Session was closed", -1, { reason: "session-closed" }) })
   }
 
+  discardCancelledPrompt(sessionId: string): void {
+    this.cancelSessionCalls(sessionId)
+    this.rejectSessionRequests(sessionId, new KiroACPError("Prompt was cancelled", -1))
+    this.ipcServer?.getLaneRouter().unregister(sessionId)
+    this.forgetSession(sessionId)
+  }
+
   private forgetSession(sessionId: string): void {
     this.instructionDelivery.forget(sessionId)
     this.promptCallbacks.delete(sessionId)
