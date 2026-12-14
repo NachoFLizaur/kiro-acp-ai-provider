@@ -1,5 +1,7 @@
 {
   "files": [
+    "test/image-cancellation-settlement.test.ts",
+    "test/image-shared-process.test.ts",
     "test/history-command-serialization.test.ts",
     "test/foreign-permission-recovery.test.ts",
     "test/session-admission-guards.test.ts",

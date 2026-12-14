@@ -3346,11 +3346,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // This cancels any ongoing generation and frees the session for the follow-up.
     turn.promptAbort.abort()
 
-    // Wait for the prompt promise to settle (it should reject due to abort)
+    const waitSignal = options.abortSignal ? AbortSignal.any([options.abortSignal, promptAbort.signal]) : promptAbort.signal
+    let waitTimer: ReturnType<typeof setTimeout> | undefined, abortWait: (() => void) | undefined
+    const interrupted = new Promise<never>((_, reject) => {
+      if (engineFor(this.client).scopedTools) waitTimer = setTimeout(() => reject(new KiroACPError("Cancelled prompt did not settle within 5000ms", -1, { reason: "prompt-cancel-timeout" })), 5000)
+      abortWait = () => reject(waitSignal.reason)
+      if (waitSignal.aborted) abortWait()
+      else waitSignal.addEventListener("abort", abortWait, { once: true })
+    })
     try {
-      await turn.promptPromise
-    } catch {
-      // Expected: abort causes rejection
+      await Promise.race([turn.promptPromise.catch(() => {}), interrupted])
+    } catch (error) {
+      this.pendingTurns.delete(sessionId)
+      this.config.turns?.release(turn.promptAbort)
+      this.config.turns?.release(promptAbort)
+      if (engineFor(this.client).scopedTools) await retireSession(this.client, sessionId, { affinityId: turn.affinityId, keepTurn: false })
+      if (waitSignal.aborted) return this.cancelledStreamResult()
+      throw error
+    } finally {
+      if (waitTimer) clearTimeout(waitTimer)
+      if (abortWait) waitSignal.removeEventListener("abort", abortWait)
     }
 
     if (this.discardedTurns.has(turn.promptAbort) || this.discardedTurns.has(promptAbort) || options.abortSignal?.aborted) {
