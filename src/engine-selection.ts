@@ -7,6 +7,7 @@ import { KiroV3CompatibilityError } from "./kiro-engine"
 type Compatibility = { supported: true } | { supported: false; cause: string }
 const compatibility = new Map<string, Promise<Compatibility>>()
 const warningKey = Symbol.for("kiro-acp-ai-provider.engine-fallback-warning")
+const trustWarningKey = Symbol.for("kiro-acp-ai-provider.v3-trust-warning")
 const warningProcess = process as typeof process & { [key: symbol]: unknown }
 
 /** Read executable metadata before startup; unresolved or cwd-relative PATH identity disables cache reuse, never the compatibility check. */
@@ -51,6 +52,13 @@ export function warnEngineFallback(cause: string): void {
   if (warningProcess[warningKey]) return
   warningProcess[warningKey] = true
   console.warn(`Kiro v3 unavailable: ${cause}; using v2 instead.`)
+}
+
+/** Warn once after successful v3 startup; native v2 selection never consumes the process-wide latch. */
+export function warnIgnoredV3Trust(): void {
+  if (warningProcess[trustWarningKey]) return
+  warningProcess[trustWarningKey] = true
+  console.warn('trustAllTools has no effect on v3; engine: "v2" keeps Kiro-native agentless behavior.')
 }
 
 /** Clear process-local compatibility observations without changing the selected engine of any client. */

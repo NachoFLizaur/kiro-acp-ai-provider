@@ -31,7 +31,7 @@ import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
-import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback, cacheEngineIncompatibility } from "./engine-selection"
+import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback, cacheEngineIncompatibility, warnIgnoredV3Trust } from "./engine-selection"
 import { EngineLaunchEvidence, KiroV2CompatibilityError, documentedEngineRefusal, isEnginePrerequisiteFailure, isUnauthenticatedInitialize } from "./engine-startup"
 import { V3SessionRegistry, type V3SessionEntry } from "./v3-session-registry"
 import type { V3SessionCause } from "./acp-errors"
@@ -530,6 +530,7 @@ export class ACPClient {
         this.engineCommitted = true
         this.v3StartupReady = true
         this.startupReady = true
+        if (this.options.trustAllTools) warnIgnoredV3Trust()
         return initialized
       } catch (error) {
         if (error instanceof KiroV3CompatibilityError) cacheEngineIncompatibility(identity, error.compatibilityCause)
