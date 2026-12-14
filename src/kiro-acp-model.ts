@@ -1446,12 +1446,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     toolCallId: string
     toolName: string
     result: string
+    isError?: boolean
     content?: IPCContentBlock[]
   }> {
     const results: Array<{
       toolCallId: string
       toolName: string
       result: string
+      isError?: boolean
       content?: IPCContentBlock[]
     }> = []
     let runStart = 0
@@ -1488,6 +1490,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (part.type !== "tool-result") continue
 
         const output = part.output
+
+        if (output.type === "error-text" || output.type === "error-json" || output.type === "execution-denied") {
+          const result = output.type === "error-text" ? output.value : output.type === "error-json" ? JSON.stringify(output.value) :
+            output.reason?.trim() ? `Tool execution denied: ${output.reason.trim().slice(0, 256)}` : "Tool execution denied"
+          results.push({ toolCallId: part.toolCallId, toolName: part.toolName, result, isError: true })
+          continue
+        }
 
         if (output.type === "text") {
           results.push({
@@ -3276,7 +3285,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
       if (!turn.settled) {
         for (const result of toolResults) {
-          this.sendToolResult(result.toolCallId, result.result, false, result.content)
+          this.sendToolResult(result.toolCallId, result.result, result.isError === true, result.content)
         }
       }
 
@@ -3310,7 +3319,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Only strip content from results that actually have images
     for (const result of toolResults) {
       const hasImageContent = result.content?.some(b => b.type === "image")
-      this.sendToolResult(result.toolCallId, hasImageContent ? toolResultText(result) : result.result, false, hasImageContent ? undefined : result.content)
+      this.sendToolResult(result.toolCallId, hasImageContent ? toolResultText(result) : result.result, result.isError === true, hasImageContent ? undefined : result.content)
     }
 
     // 3. Abort the first response — we don't need the text-only hallucination.

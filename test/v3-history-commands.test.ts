@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { getSessionFilePath, loadPersistedSession, loadPromptHashes, persistPromptHashes, persistSession } from "../src/session-storage"
 import { v3Harness } from "./v3-fixtures"
+import { isolatedTests } from "./v3-contract-process"
+
+const isolated = isolatedTests(import.meta.url)
 
 const tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
 const headers = { "x-session-affinity": "conversation" }
@@ -97,7 +100,7 @@ for (const invalidated of [false, true]) test(`clear rebinds an empty replacemen
   } finally { await h.dispose() }
 })
 
-test("clear rewrites all saved aliases after the request model is collected, preserving unrelated and v2 rows", async () => {
+isolated("clear rewrites all saved aliases after the request model is collected, preserving unrelated and v2 rows", async () => {
   const h = v3Harness()
   try {
     const weak = await (async () => {

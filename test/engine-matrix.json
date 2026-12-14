@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/tool-result-error-semantics.test.ts",
     "test/recovered-output-cancellation.test.ts",
     "test/bridge-cancellation-hooks.test.ts",
     "test/model-catalogue-validation.test.ts",
