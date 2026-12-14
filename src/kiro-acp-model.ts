@@ -23,6 +23,7 @@ import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } 
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
+import { ToolAnnouncements } from "./tool-announcements"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
@@ -914,6 +915,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private readonly oneShotSessions = new Set<string>()
   private readonly outputBudgets = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, { parts: number; bytes: number; peakParts: number; peakBytes: number }>()
+  private readonly announcementBudgets = new WeakMap<AbortController, ToolAnnouncements>()
 
   constructor(modelId: string, config: KiroACPModelConfig) {
     this.modelId = modelId
@@ -2249,6 +2251,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     let bufferedToolCalls: PendingToolCall[] = []
+    let flushingToolCalls = false
     let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
     let userAbortHandler: (() => void) | undefined
@@ -2510,9 +2513,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const flushToolCalls = async (): Promise<void> => {
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
-      if (streamClosed || bufferedToolCalls.length === 0) return
+      if (streamClosed || flushingToolCalls || bufferedToolCalls.length === 0) return
       if (!engineFor(this.client).scopedTools) bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
       if (bufferedToolCalls.length === 0) return
+      flushingToolCalls = true
 
       // A tool call is output: settle any stall window before closing the
       // segment. Status is not attached here (this is not the turn's final
@@ -2533,21 +2537,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
 
       ensureStreamStarted()
-      for (const call of bufferedToolCalls) {
-        const argsJson = JSON.stringify(call.args)
-        writePart({ type: "tool-input-start", id: call.callId, toolName: call.toolName })
-        writePart({ type: "tool-input-delta", id: call.callId, delta: argsJson })
-        writePart({ type: "tool-input-end", id: call.callId })
-        writePart({
-          type: "tool-call",
-          toolCallId: call.callId,
-          toolName: call.toolName,
-          input: argsJson,
-        })
-      }
-
+      const calls = bufferedToolCalls
+      bufferedToolCalls = []
       savePendingTurn({
-        pendingToolCalls: new Map(bufferedToolCalls.map(c => [c.callId, c])),
+        pendingToolCalls: new Map(calls.map(c => [c.callId, c])),
         outputCharCount,
         nextSegment: streamSegment + 1,
         stalledMs,
@@ -2555,6 +2548,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         stallReason,
         carry,
       })
+      streamClosed = true
+      for (const call of calls) {
+        const argsJson = JSON.stringify(call.args)
+        writePart({ type: "tool-input-start", id: call.callId, toolName: call.toolName }, true)
+        writePart({ type: "tool-input-delta", id: call.callId, delta: argsJson }, true)
+        writePart({ type: "tool-input-end", id: call.callId }, true)
+        writePart({
+          type: "tool-call",
+          toolCallId: call.callId,
+          toolName: call.toolName,
+          input: argsJson,
+        }, true)
+        await writeChain
+        if (outputFailed || promptAbort.signal.aborted) return
+      }
 
       const metadata = this.client.getMetadata(sessionId)
       this.rememberReplayWindow(metadata)
@@ -2562,7 +2570,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         type: "finish",
         finishReason: { unified: "tool-calls", raw: "tool_use" },
         usage: this.turnUsage(outputCharCount, metadata),
-      })
+      }, true)
 
       removeAbortListener()
 
@@ -2573,6 +2581,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const announcedHostCalls = new Set<string>()
+    const announcements = this.announcementBudgets.get(promptAbort) ?? new ToolAnnouncements()
+    this.announcementBudgets.set(promptAbort, announcements)
     let boundaryCalls = 0
     // Match this response's boundary to admitted host calls; loader-only boundaries never flush a later response.
     const flushAtBoundary = (): void => {
@@ -2606,6 +2616,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onUpdate = (update: SessionUpdate): void => {
+      const held = this.pendingTurns.get(sessionId)
+      if (streamClosed && (engineFor(this.client).scopedTools || held?.promptAbort !== promptAbort || held.settled)) {
+        if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
+          const text = (update.content as { text?: unknown } | undefined)?.text
+          if (typeof text === "string") carryEvent({ type: "update", update: { sessionUpdate: update.sessionUpdate, content: { text } } })
+        }
+        return
+      }
       /* Steering/image recovery retains only a bounded answer-text tail before replay; reasoning is not copied into history. */
       if (params.recoverAfterOutput && update.sessionUpdate === "agent_message_chunk") {
         const text = (update.content as { text?: unknown } | undefined)?.text
@@ -2619,6 +2637,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
       }
       const meta = (update._meta as { kiro?: Record<string, unknown> } | undefined)?.kiro
+      if (update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string" && (update.status === "completed" || update.status === "failed")) {
+        announcements.release(update.toolCallId)
+        announcedHostCalls.delete(update.toolCallId)
+        if (!engineFor(this.client).scopedTools) laneRouter?.forgetToolCall(sessionId, update.toolCallId)
+      }
       if (engineFor(this.client).scopedTools && update.sessionUpdate === "session_info_update" && meta?.kind === "context_usage" &&
         !("breakdown" in meta) && !streamClosed) {
         boundaryCalls = announcedHostCalls.size || bufferedToolCalls.length
@@ -2629,20 +2652,20 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const { toolCallId, toolName, args: cleanArgs } = parseToolCallNotification(
           update as Record<string, unknown>,
         )
-        if (toolCallId && toolName) {
-          if (engineFor(this.client).scopedTools && options.tools?.some(tool => tool.type === "function" && tool.name === toolName)) announcedHostCalls.add(toolCallId)
-          if (engineFor(this.client).scopedTools) {
-            const kiro = (update._meta as { kiro?: { serverName?: unknown } } | undefined)?.kiro
-            laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs, typeof kiro?.serverName === "string" ? kiro.serverName : undefined)
-          } else laneRouter?.correlate(sessionId, toolCallId, toolName, cleanArgs)
+        if (toolName && (engineFor(this.client).scopedTools || toolCallId)) {
+          const kiro = (update._meta as { kiro?: { serverName?: unknown } } | undefined)?.kiro
+          const serverName = typeof kiro?.serverName === "string" ? kiro.serverName : undefined
+          try {
+            announcements.accept(toolCallId, toolName, cleanArgs, serverName)
+            laneRouter?.correlate(sessionId, toolCallId!, toolName, cleanArgs, engineFor(this.client).scopedTools ? serverName : undefined)
+            if (engineFor(this.client).scopedTools && options.tools?.some(tool => tool.type === "function" && tool.name === toolName)) announcedHostCalls.add(toolCallId!)
+          } catch (error) { abortOutput(error); return }
         }
       }
       if (streamClosed) {
         if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
           const text = (update.content as { text?: unknown } | undefined)?.text
-          if (typeof text === "string") {
-            carryEvent({ type: "update", update: { sessionUpdate: update.sessionUpdate, content: { text } } })
-          }
+          if (typeof text === "string") carryEvent({ type: "update", update: { sessionUpdate: update.sessionUpdate, content: { text } } })
         }
         return
       }

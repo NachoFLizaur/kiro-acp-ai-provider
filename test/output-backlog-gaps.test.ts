@@ -29,7 +29,7 @@ for (const engine of ["v2", "v3"] as const) {
     } finally { await h.dispose() }
   }, 60000)
 
-  for (const shape of ["escaped"] as const) test(`${engine} charges ${shape} tool payloads only to the tool budget and drains them per call`, async () => {
+  for (const shape of ["escaped", "parallel"] as const) test(`${engine} charges ${shape} tool payloads only to the tool budget and drains them per call`, async () => {
     const h = v3Harness({ engine })
     let pending: ReturnType<typeof spyOn> | undefined, ready: ReturnType<typeof spyOn> | undefined
     try {

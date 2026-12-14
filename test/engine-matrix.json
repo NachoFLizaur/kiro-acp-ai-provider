@@ -4,6 +4,8 @@
     "test/output-delivery-backpressure.test.ts",
     "test/acp-real-pipe.test.ts",
     "test/slow-output-reader.test.ts",
+    "test/tool-announcement-bounds.test.ts",
+    "test/announcement-lifecycle.test.ts",
     "test/matrix/default-selection.test.ts",
     "test/default-engine-v3.test.ts",
     "test/default-fallback-crash-marker.test.ts",

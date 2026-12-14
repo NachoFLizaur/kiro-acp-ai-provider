@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import type { PendingToolCall } from "./ipc-server"
+import { ToolAnnouncements } from "./tool-announcements"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -29,6 +30,7 @@ interface Lane {
   generation?: string
   handler: (call: PendingToolCall) => void
   pendingCorrelations: Map<string, PendingCorrelation>
+  announcements: ToolAnnouncements
 }
 
 // ---------------------------------------------------------------------------
@@ -85,6 +87,7 @@ export class LaneRouter {
       generation,
       handler,
       pendingCorrelations: new Map(),
+      announcements: new ToolAnnouncements(),
     })
 
     this.drainBufferedCalls()
@@ -140,15 +143,17 @@ export class LaneRouter {
   ): void {
     const lane = this.lanes.get(sessionId)
     if (!lane) return
+    lane.announcements.accept(toolCallId, toolName, args, serverName)
 
     // Sweep stale correlations (older than TTL)
     const now = Date.now()
     for (const [id, correlation] of lane.pendingCorrelations) {
-      if (now - correlation.timestamp > CORRELATION_TTL_MS) {
-        lane.pendingCorrelations.delete(id)
-      }
+      if (now - correlation.timestamp <= CORRELATION_TTL_MS) break
+      lane.pendingCorrelations.delete(id)
+      lane.announcements.release(id)
     }
 
+    lane.pendingCorrelations.delete(toolCallId)
     lane.pendingCorrelations.set(toolCallId, {
       toolCallId,
       toolName,
@@ -169,7 +174,9 @@ export class LaneRouter {
   }
 
   forgetToolCall(sessionId: string, toolCallId: string): void {
-    this.lanes.get(sessionId)?.pendingCorrelations.delete(toolCallId)
+    const lane = this.lanes.get(sessionId)
+    lane?.pendingCorrelations.delete(toolCallId)
+    lane?.announcements.release(toolCallId)
   }
 
   // -------------------------------------------------------------------------
@@ -256,6 +263,7 @@ export class LaneRouter {
         deepEqual(correlation.args, call.args)
       ) {
         lane.pendingCorrelations.delete(id)
+        lane.announcements.release(id)
         return
       }
     }
