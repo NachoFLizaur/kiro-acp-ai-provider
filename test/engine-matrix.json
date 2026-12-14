@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/v2-replacement-bridge-retirement.test.ts",
     "test/anonymous-history-compatibility.test.ts",
     "test/continuation-pruning.test.ts",
     "test/refused-continuation.test.ts",

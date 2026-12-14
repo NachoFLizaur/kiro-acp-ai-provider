@@ -24,4 +24,7 @@ export interface MCPToolsFile {
   refreshOnCall?: boolean
   /** Snapshot the current turn before asynchronous IPC; omitted by legacy bridges. */
   laneGeneration?: string
+  /** Exit when the SDK revokes this private definitions file.
+   * @internal */
+  retireOnRemoval?: boolean
 }

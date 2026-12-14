@@ -1823,6 +1823,21 @@ export class ACPClient {
     removeTrackedToolsFile(this, filePath)
   }
 
+  /** Retire only idle, unshared, SDK-owned legacy bridges after replacement confirmation; missing proof keeps them alive.
+   * @internal */
+  retireLegacyBridge(sessionId: string): boolean {
+    if (engineFor(this).scopedTools || this.promptTokens.has(sessionId)) return false
+    const entries = this.sessionMcpEntries.get(sessionId) ?? []
+    const paths = entries.map(entry => entry.args[entry.args.indexOf("--tools") + 1]).filter((path): path is string => !!path)
+    if (!paths.length || paths.some(path => !this.sessionToolsFiles.has(path) || this.ipcServer?.hasPendingLane?.(path))) return false
+    if ([...this.sessionMcpEntries].some(([id, servers]) => id !== sessionId && servers.some(entry => paths.includes(entry.args[entry.args.indexOf("--tools") + 1]!)))) return false
+    try { if (paths.some(path => JSON.parse(readFileSync(path, "utf8")).retireOnRemoval !== true)) return false } catch { return false }
+    this.ipcServer?.getLaneRouter().unregister(sessionId)
+    for (const path of paths) { this.ipcServer?.cancelLane?.(path); this.removeSessionToolsFile(path) }
+    this.forgetSession(sessionId)
+    return true
+  }
+
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
     if (engineFor(this).scopedTools) return this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
     const previousLock = this.sessionCreationLock

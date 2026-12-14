@@ -127,7 +127,8 @@ interface ModelDelivery { assertCurrent(callId: string): void; cancel(callId: st
 const modelDeliveries = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, () => ModelDelivery | undefined>()
 const preparedClearPrompts = new WeakSet<LanguageModelV3Prompt>()
 const forkedContinuation = Symbol("forked-continuation")
-type InternalCallOptions = LanguageModelV3CallOptions & { [forkedContinuation]?: boolean }
+const supersededLegacySession = Symbol("superseded-legacy-session")
+type InternalCallOptions = LanguageModelV3CallOptions & { [forkedContinuation]?: boolean; [supersededLegacySession]?: string }
 
 interface TurnCarry {
   events: CarriedEvent[]
@@ -1338,7 +1339,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       cwd: this.client.getCwd(),
       ...(ipcPort != null ? { ipcPort } : {}),
       ...(ipcSecret ? { ipcSecret } : {}),
-      ...(engineFor(this.client).scopedTools ? { refreshOnCall: true, laneGeneration: generation } : {}),
+      ...(engineFor(this.client).scopedTools ? { refreshOnCall: true, laneGeneration: generation } : { retireOnRemoval: true }),
     }
     writeTrackedToolsFile(this.client, toolsFilePath, JSON.stringify(toolsData, null, 2))
     if (engineFor(this.client).scopedTools) this.client.cacheToolsFile(toolsFilePath, newTools)
@@ -1801,7 +1802,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const previous = loadPersistedSession(this.client.getCwd(), affinityId)
       if (engineFor(this.client).scopedTools) {
         if (previous) await retireSession(this.client, previous.kiroSessionId, { affinityId, keepTurn: false })
-      } else clearPersistedSession(this.client.getCwd(), affinityId)
+      } else {
+        const replacement: InternalCallOptions = { ...options, [supersededLegacySession]: previous?.kiroSessionId }
+        options = replacement
+        clearPersistedSession(this.client.getCwd(), affinityId)
+      }
     }
     if (reset && engineFor(this.client).scopedTools && this.config.sessionId) await retireSession(this.client, this.config.sessionId, { affinityId, keepTurn: false })
 
@@ -3052,6 +3057,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       await this.ensureModel(acquired.session)
       await this.ensureEffort(acquired.session, this.resolveRequestedEffort(options))
       this.assertHistoryCurrent(acquired.session.sessionId)
+      const previous = (options as InternalCallOptions)[supersededLegacySession]
+      if (previous && previous !== acquired.session.sessionId && this.client.retireLegacyBridge?.(previous)) {
+        this.sessionToolsFiles.delete(previous)
+        this.promptAborts.delete(previous)
+        this.sideSessions.delete(previous)
+      }
       const lane = this.sessionToolsFiles.get(acquired.session.sessionId)
       if (engineFor(this.client).scopedTools && lane?.generation) this.client.bindBridgeGeneration(acquired.session.sessionId, lane.generation)
     } catch (error) {

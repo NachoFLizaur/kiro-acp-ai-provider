@@ -572,7 +572,7 @@ function sendNotification(method: string, params: unknown): void {
 // File watcher for tool definitions
 // ---------------------------------------------------------------------------
 
-function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false): void {
+function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false, retireOnRemoval = false): void {
   try {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -587,6 +587,10 @@ function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent =
             server.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
           }
         } catch (err) {
+          if (retireOnRemoval && (err as NodeJS.ErrnoException).code === "ENOENT") {
+            void server.close().finally(() => process.exit(0))
+            return
+          }
           log("warn", `Failed to reload tools file: ${err}`)
         }
       }, 100)
@@ -617,7 +621,7 @@ async function main(): Promise<void> {
 
   const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret, timeoutMs, toolsFile.refreshOnCall === true, toolsFile.laneGeneration)
 
-  watchToolsFile(toolsPath, server, toolsFile.refreshOnCall === true)
+  watchToolsFile(toolsPath, server, toolsFile.refreshOnCall === true, toolsFile.retireOnRemoval === true)
 
   const rl = createInterface({ input: process.stdin })
 
