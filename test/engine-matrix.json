@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/foreign-permission-recovery.test.ts",
     "test/session-admission-guards.test.ts",
     "test/failed-call-isolation.test.ts",
     "test/tool-result-error-semantics.test.ts",

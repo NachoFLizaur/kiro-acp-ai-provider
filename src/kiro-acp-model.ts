@@ -2638,8 +2638,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
         return
       }
-      /* Steering/image recovery retains only a bounded answer-text tail before replay; reasoning is not copied into history. */
-      if (params.recoverAfterOutput && update.sessionUpdate === "agent_message_chunk") {
+      // Recovery keeps only a bounded answer tail; reasoning is never replayed.
+      if (params.recoverPrompt && update.sessionUpdate === "agent_message_chunk") {
         const text = (update.content as { text?: unknown } | undefined)?.text
         if (typeof text === "string") {
           recoveryText += text
@@ -2894,7 +2894,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (engineFor(this.client).scopedTools && (textStarted || reasoningStarted) && sessionNeedsRecovery(this.client, sessionId, err)) {
             await retireSession(this.client, sessionId, { affinityId })
           }
-          if (!streamClosed && params.recoverPrompt && !promptAbort.signal.aborted && (params.recoverAfterOutput || !textStarted && !reasoningStarted)) {
+          const permissionFailure = err instanceof KiroModeError && err.modeCause === "foreign-permission"
+          if (!streamClosed && params.recoverPrompt && !promptAbort.signal.aborted && (permissionFailure || params.recoverAfterOutput || !textStarted && !reasoningStarted)) {
             try {
               const partial = recoveryText ? `${recoveryTextTruncated ? "[Earlier partial response truncated.]\n" : ""}${recoveryText}` : undefined
               const replacement = await params.recoverPrompt(err, partial)
@@ -3125,7 +3126,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialOutputCharCount: 0,
       streamSegment: 0,
       options,
-      recoverPrompt: engineFor(this.client).scopedTools ? error => this.recoverPromptStream(sessionId, options, promptAbort, error, recoveryBudget, recoveryImages) : undefined,
+      recoverPrompt: engineFor(this.client).scopedTools ? (error, partial) => this.recoverPromptStream(sessionId, options, promptAbort, error, recoveryBudget, recoveryImages, partial) : undefined,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
           sessionGeneration,
@@ -3209,7 +3210,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const affinity = affinityFromOptions(options)
     await retireSession(this.client, sessionId, { affinityId: affinity })
     this.steeringLedger.reset(affinity ? `affinity:${affinity}` : `session:${sessionId}`)
-    if (budget <= 0) return
+    if (budget <= 0) {
+      if (error instanceof KiroModeError && error.modeCause === "foreign-permission") throw new KiroACPError("Session recovery limit exceeded after two unsafe sessions", -1, { reason: "session-recovery-exhausted" })
+      return
+    }
     const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, abort.signal]) : abort.signal
     const host = hostSessionFromOptions(options)
     const key = affinity ? `affinity:${affinity}` : host ? `host:${host}` : this.config.sessionId ? `session:${this.config.sessionId}` : undefined

@@ -2295,6 +2295,12 @@ export class ACPClient {
     const generation = this.getSessionGeneration(sessionId)
     const meta = isRecord(request._meta) && isRecord(request._meta.kiro) ? request._meta.kiro : undefined
     const question = meta && ("userInputReason" in meta || meta.toolId === "user_input")
+    const bound = typeof serverName === "string" && this.sessionMcpEntries.get(sessionId)?.some(server => server.name === serverName)
+    if (!question && sessionId && this.v3Sessions.isReady(sessionId) && !bound) {
+      this.invalidateSession(sessionId, "foreign-permission")
+      this.sendResponse(id, deny)
+      return
+    }
     // Read cached readiness and exact bridge identity before policy dispatch and again afterward; uncertainty only rejects or cancels.
     const own = () => !question && typeof serverName === "string" && !!sessionId && this.sessionUsable(sessionId, "approve") &&
       generation !== undefined && this.getSessionGeneration(sessionId) === generation &&

@@ -37,6 +37,7 @@ export const V3_SESSION_CAUSES = {
   "malformed-bridge-status": "malformed own bridge status",
   "malformed-tools": "malformed tools notification",
   "foreign-tool": "foreign tool tag",
+  "foreign-permission": "foreign tool permission requested",
   "unknown-tool-source": "unknown tool tag source",
   "readiness-timeout": "session tools readiness timed out",
   "tools-unobserved": "session tools were not observed",

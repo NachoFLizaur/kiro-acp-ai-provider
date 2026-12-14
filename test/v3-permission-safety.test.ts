@@ -2,6 +2,16 @@ import { expect, mock, test } from "bun:test"
 import { v3Harness } from "./v3-fixtures"
 import { permissionFixture } from "./v3-permission-fixtures"
 
+test("declining a user-input question does not retire an otherwise ready session", async () => {
+  const h = await permissionFixture()
+  try {
+    expect(h.decide({ _meta: { kiro: { toolId: "user_input", userInputReason: "clarify" } } })).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    expect(h.client.sessionUsable(h.session.sessionId, "prompt")).toBe(true)
+    expect(h.decide()).toEqual({ outcome: { outcome: "selected", optionId: "accept" } })
+    expect(h.processes[0]!.messages.some(message => message.method === "session/close" && message.params.sessionId === h.session.sessionId)).toBe(false)
+  } finally { await h.dispose() }
+})
+
 test("an always-like wire id is never approved merely because its kind says allow_once", async () => {
   const h = v3Harness()
   try {
