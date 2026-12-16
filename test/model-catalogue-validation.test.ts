@@ -16,7 +16,10 @@ for (const engine of ["v2", "v3"] as const) for (const current of ["model", "unl
       return true
     })
     const model = new KiroACPLanguageModel("unlisted", { client: h.client, stall: { afterMs: 0 } })
-    await expect(model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })).rejects.toMatchObject({ message: 'Unknown model id: "unlisted"', data: { reason: "unknown-model" } })
+    await expect(model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })).rejects.toMatchObject({
+      message: 'Unknown model id: "unlisted"',
+      data: { reason: "unknown-model" }
+    })
     expect(h.processes.flatMap(p => p.messages).some(m => ["session/prompt", "session/set_config_option", "_kiro.dev/commands/execute"].includes(m.method))).toBe(false)
   } finally { await h.dispose() }
 })

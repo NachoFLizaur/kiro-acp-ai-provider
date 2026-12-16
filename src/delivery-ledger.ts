@@ -115,7 +115,7 @@ export class InstructionDeliveryLedger {
     session.proof = undefined
   }
 
-  /** Forget a retired session; tokens cannot acknowledge after removal or against a replacement delivery. */
+  /** Retired tokens cannot acknowledge a replacement delivery. */
   forget(sessionId: string): void {
     this.sessions.delete(sessionId)
   }

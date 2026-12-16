@@ -35,7 +35,7 @@ export function forgetLostPrompts(client: ACPClient): void {
   interrupted.delete(client)
 }
 
-/** Keep scoped crash markers across pre-conversation fallback teardown; ordinary stop still forgets them, and the existing 64-id limit applies. */
+/** Preserve crash markers across fallback teardown so recovery can still find lost turns. */
 export async function preserveLostPrompts(client: ACPClient, action: () => Promise<void>): Promise<void> {
   const previous = interrupted.get(client)
   try { await action() }

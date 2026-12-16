@@ -1,7 +1,16 @@
 import type { ACPClient, ACPClientOptions, KiroACPProvider } from "../../dist/index"
 import type { LanguageModelV3 } from "@ai-sdk/provider"
 
-type InternalMethods = "sessionUsable" | "assertSessionMode" | "assertSessionAction" | "assertSessionIdle" | "bindBridgeGeneration" | "setClearPrefix" | "cacheToolsFile" | "getResidentSession" | "hasRetiredToolCall" | "getSessionToolsFilePath"
+type InternalMethods = "sessionUsable"
+  | "assertSessionMode"
+  | "assertSessionAction"
+  | "assertSessionIdle"
+  | "bindBridgeGeneration"
+  | "setClearPrefix"
+  | "cacheToolsFile"
+  | "getResidentSession"
+  | "hasRetiredToolCall"
+  | "getSessionToolsFilePath"
 const hiddenMethods: Extract<keyof ACPClient, InternalMethods> extends never ? true : false = true
 const hiddenOptions: Extract<keyof ACPClientOptions, "privateSessionCwd" | "onSessionReplaced"> extends never ? true : false = true
 declare const model: LanguageModelV3

@@ -23,7 +23,8 @@ test("clear cannot overtake prompt setup and old recovery cannot replay into its
     setup = spyOn(model as any, "ensureModel").mockImplementation(async session => { entered(); await gate; return original(session) })
     h.handle((message, process) => {
       if (message.method !== "session/prompt") return
-      if (message.params.sessionId === old) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Session lost", data: { errorType: "SessionNotFoundError" } } }) + "\n")
+      if (message.params.sessionId === old)
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Session lost", data: { errorType: "SessionNotFoundError" } } }) + "\n")
       else process.reply(message.id, { stopReason: "end_turn" })
       return true
     })
@@ -149,7 +150,10 @@ test("a request queued before clear rechecks its history boundary inside the hos
     const model = new KiroACPLanguageModel("model", { client: h.client, sessionId: old.sessionId })
     const holding = withConversationLock(h.client, "host:owner", undefined, async () => { entered(); await gate })
     await reached
-    const running = model.doStream({ headers: { "x-opencode-session-id": "owner", "x-session-reset": "true" }, prompt: [user("OLD HISTORY"), { role: "assistant", content: [{ type: "text", text: "OLD ANSWER" }] }, user("new query")] })
+    const running = model.doStream({
+      headers: { "x-opencode-session-id": "owner", "x-session-reset": "true" },
+      prompt: [user("OLD HISTORY"), { role: "assistant", content: [{ type: "text", text: "OLD ANSWER" }] }, user("new query")]
+    })
     expect((await h.client.executeCommand(old.sessionId, "clear")).success).toBe(true)
     release(); await holding
     const result = await running

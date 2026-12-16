@@ -20,7 +20,8 @@ for (const reply of [{}, { success: true }, { success: false }, { success: "inva
     expect(h.client.needsInstructions(session.sessionId, "system")).toBe(false)
     h.handle((m, p) => {
       if (m.method !== "_kiro/session/compact") return
-      if (reply.success !== false && reply.success !== "invalid") p.notify("session/update", { sessionId: session.sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "summarization_completed" } } } })
+      if (reply.success !== false && reply.success !== "invalid")
+        p.notify("session/update", { sessionId: session.sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "summarization_completed" } } } })
       p.reply(m.id, reply); return true
     })
     if (reply.success === "invalid") await expect(h.client.executeCommand(session.sessionId, "compact")).rejects.toThrow("success")
@@ -89,9 +90,9 @@ for (const invalidated of [false, true]) test(`clear rebinds an empty replacemen
     expect(h.processes[0]!.messages.filter(m => m.method === "session/close" && m.params.sessionId === previous)).toHaveLength(1)
     const next = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
     const result = await next.doStream({ tools, headers, prompt: [
-      { role: "user", content: [{ type: "text", text: "OLD HISTORY" }] }, { role: "assistant", content: [{ type: "text", text: "OLD ANSWER" }] },
-      { role: "user", content: [{ type: "text", text: "NEW QUESTION" }] },
-    ] })
+        { role: "user", content: [{ type: "text", text: "OLD HISTORY" }] }, { role: "assistant", content: [{ type: "text", text: "OLD ANSWER" }] },
+        { role: "user", content: [{ type: "text", text: "NEW QUESTION" }] },
+      ] })
     for await (const part of result.stream) expect(part.type).not.toBe("error")
     expect(result.request?.body).toContain("NEW QUESTION")
     expect(result.request?.body).not.toContain("OLD HISTORY")

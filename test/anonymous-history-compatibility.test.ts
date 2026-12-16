@@ -9,46 +9,86 @@ import { deadline } from "./v3-call-fixture"
 const test = isolatedTests(import.meta.url)
 const user = (text: string): any => ({ role: "user", content: [{ type: "text", text }] })
 const answer = (text: string): any => ({ role: "assistant", content: [{ type: "text", text }] })
-for (const engine of ["v2", "v3"] as const) for (const kind of ["matching", "prepare-step", "sliding", "empty-pruned", "summary", "missing-call", "fork", "edited-middle", "reordered"] as const) test(`${engine} checks anonymous history: ${kind}`, async () => {
-  const h = v3Harness({ engine }), model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } }), tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
-  const history = [user("older"), answer("older answer"), user("middle"), answer("middle answer"), user("newest query")]
-  let ready: ReturnType<typeof spyOn> | undefined, pending: ReturnType<typeof spyOn> | undefined, deliver: ReturnType<typeof spyOn> | undefined
-  let id = 0, prompts = 0, originalSession = ""
-  h.handle((message, process) => {
-    if (message.method !== "session/prompt") return
-    if (++prompts > 1) { process.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: "fork replay" } } }); process.reply(message.id, { stopReason: "end_turn" }); return true }
-    id = message.id
-    originalSession = message.params.sessionId
-    const lane = Reflect.get(model, "sessionToolsFiles").get(message.params.sessionId)
-    h.client.getLaneRouter()!.route({ callId: "shared", toolName: "echo", args: { key: "value" }, laneId: lane.filePath, ...(engine === "v3" ? { laneGeneration: lane.generation } : {}) })
-    if (engine === "v3") process.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
-    return true
-  })
-  try {
-    await h.client.start()
-    if (engine === "v2") ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
-    pending = spyOn(h.client.getIPCServer()!, "hasPendingCall").mockReturnValue(true)
-    for await (const _ of (await model.doStream({ tools, prompt: history })).stream) {}
-    deliver = spyOn(h.client.getIPCServer()!, "resolveToolResult").mockImplementation(() => { h.processes[0]!.notify("session/update", { sessionId: originalSession, update: { sessionUpdate: "agent_message_chunk", content: { text: "original output" } } }); h.processes[0]!.reply(id, { stopReason: "end_turn" }) })
-    const retained = kind === "matching" ? history : kind === "prepare-step" || kind === "missing-call" ? [history[4]] : kind === "sliding" ? history.slice(2) : kind === "summary" ? [user("summarized conversation")] : kind === "fork" ? [...history.slice(0, 4), user("forked query")] : kind === "edited-middle" ? [history[0], answer("forked answer"), ...history.slice(2)] : kind === "reordered" ? [history[2], history[0], history[4]] : []
-    const result = await model.doStream({ tools, prompt: [...retained,
-      ...(kind === "missing-call" ? [] : [{ role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "shared", toolName: "echo", input: { key: "value" } }] }]),
-      { role: "tool", content: [{ type: "tool-result", toolCallId: "shared", toolName: "echo", output: { type: "text", value: "result" } }] },
-    ] })
-    for await (const _ of result.stream) {}
-    const accepts = ["matching", "prepare-step", "sliding", "empty-pruned", "missing-call"].includes(kind)
-    expect(deliver.mock.calls.length).toBe(accepts ? 1 : 0)
-    expect(prompts).toBe(accepts ? 1 : 2)
-    if (!accepts) expect(result.request?.body).toContain("Earlier tool call: echo")
-  } finally { deliver?.mockRestore(); pending?.mockRestore(); ready?.mockRestore(); await h.dispose() }
-})
+for (const engine of ["v2", "v3"] as const)
+  for (const kind of ["matching", "prepare-step", "sliding", "empty-pruned", "summary", "missing-call", "fork", "edited-middle", "reordered"] as const)
+    test(`${engine} checks anonymous history: ${kind}`, async () => {
+      const h = v3Harness({ engine }),
+        model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } }),
+        tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
+      const history = [user("older"), answer("older answer"), user("middle"), answer("middle answer"), user("newest query")]
+      let ready: ReturnType<typeof spyOn> | undefined, pending: ReturnType<typeof spyOn> | undefined, deliver: ReturnType<typeof spyOn> | undefined
+      let id = 0, prompts = 0, originalSession = ""
+      h.handle((message, process) => {
+        if (message.method !== "session/prompt") return
+        if (++prompts > 1) {
+          process.notify("session/update", {
+            sessionId: message.params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { text: "fork replay" } }
+          });
+          process.reply(message.id, { stopReason: "end_turn" });
+          return true
+        }
+        id = message.id
+        originalSession = message.params.sessionId
+        const lane = Reflect.get(model, "sessionToolsFiles").get(message.params.sessionId)
+        h.client.getLaneRouter()!.route({ callId: "shared", toolName: "echo", args: { key: "value" }, laneId: lane.filePath, ...(engine === "v3" ? { laneGeneration: lane.generation } : {}) })
+        if (engine === "v3") process.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
+        return true
+      })
+      try {
+        await h.client.start()
+        if (engine === "v2") ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
+        pending = spyOn(h.client.getIPCServer()!, "hasPendingCall").mockReturnValue(true)
+        for await (const _ of (await model.doStream({ tools, prompt: history })).stream) {}
+        deliver = spyOn(h.client.getIPCServer()!, "resolveToolResult").mockImplementation(() => {
+          h.processes[0]!.notify("session/update", {
+            sessionId: originalSession,
+            update: { sessionUpdate: "agent_message_chunk", content: { text: "original output" } }
+          });
+          h.processes[0]!.reply(id, { stopReason: "end_turn" })
+        })
+        const retained =
+          kind === "matching"
+            ? history
+            : kind === "prepare-step" || kind === "missing-call"
+              ? [history[4]]
+              : kind === "sliding"
+                ? history.slice(2)
+                : kind === "summary"
+                  ? [user("summarized conversation")]
+                  : kind === "fork"
+                    ? [...history.slice(0, 4), user("forked query")]
+                    : kind === "edited-middle"
+                      ? [history[0], answer("forked answer"), ...history.slice(2)]
+                      : kind === "reordered"
+                        ? [history[2], history[0], history[4]]
+                        : []
+        const result = await model.doStream({ tools, prompt: [...retained,
+          ...(kind === "missing-call" ? [] : [{ role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "shared", toolName: "echo", input: { key: "value" } }] }]),
+          { role: "tool", content: [{ type: "tool-result", toolCallId: "shared", toolName: "echo", output: { type: "text", value: "result" } }] },
+          ] })
+        for await (const _ of result.stream) {}
+        const accepts = ["matching", "prepare-step", "sliding", "empty-pruned", "missing-call"].includes(kind)
+        expect(deliver.mock.calls.length).toBe(accepts ? 1 : 0)
+        expect(prompts).toBe(accepts ? 1 : 2)
+        if (!accepts) expect(result.request?.body).toContain("Earlier tool call: echo")
+      } finally { deliver?.mockRestore(); pending?.mockRestore(); ready?.mockRestore(); await h.dispose() }
+    })
 
 for (const engine of ["v2", "v3"] as const) test(`${engine} selects a unique pruned owner even when call ids collide`, async () => {
   const h = v3Harness({ engine }), model = new KiroACPLanguageModel("model", { client: h.client })
   try {
     const turns = Reflect.get(model, "pendingTurns") as Map<string, any>
-    for (const label of ["first", "second"]) turns.set(label, { pendingToolCalls: new Map([["same", { callId: "same", toolName: "echo", args: {} }]]), continuationHistory: captureContinuationHistory([user(`old ${label}`), answer("answer"), user(label)]) })
-    const prompt: any[] = [user("first"), { role: "assistant", content: [{ type: "tool-call", toolCallId: "same", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "same", toolName: "echo", output: { type: "text", value: "result" } }] }]
+    for (const label of ["first", "second"])
+      turns.set(label, {
+        pendingToolCalls: new Map([["same", { callId: "same", toolName: "echo", args: {} }]]),
+        continuationHistory: captureContinuationHistory([user(`old ${label}`), answer("answer"), user(label)])
+      })
+    const prompt: any[] = [
+      user("first"),
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "same", toolName: "echo", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "same", toolName: "echo", output: { type: "text", value: "result" } }] }
+    ]
     expect(Reflect.get(model, "findPendingTurnForResults").call(model, [{ toolCallId: "same" }], { prompt })?.sessionId).toBe("first")
   } finally { await h.dispose() }
 })
@@ -58,7 +98,10 @@ test("anonymous fingerprints retain a bounded window and preserve full-history p
   const saved = captureContinuationHistory(history)!
   expect(saved.hashes).toHaveLength(4096)
   const call = { callId: "call", toolName: "echo", args: {} }, calls = new Map([["call", call]])
-  const pair: any[] = [{ role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "result" } }] }]
+  const pair: any[] = [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "result" } }] }
+  ]
   expect(compatibleContinuation(saved, [...history, ...pair], calls, ["call"])).toBe(true)
   expect(compatibleContinuation(saved, [...history.slice(-3), ...pair], calls, ["call"])).toBe(true)
   expect(compatibleContinuation(saved, [history[0]!, history.at(-1)!, ...pair], calls, ["call"])).toBe(false)
@@ -126,15 +169,26 @@ test("a recorded text-bearing batch resumes the original IPC call and callback i
     const lane = Reflect.get(model, "sessionToolsFiles").get(previous), binding = Reflect.get(h.client, "sessionMcpEntries").get(previous)[0], server = h.client.getIPCServer()!
     process.notify("session/update", { sessionId: previous, update: { sessionUpdate: "agent_message_chunk", content: { text: "Checking both." } } })
     for (const id of ["a", "b"]) {
-      process.notify("session/update", { sessionId: previous, update: { sessionUpdate: "tool_call", toolCallId: `native-${id}`, toolName: "echo", rawInput: { id }, _meta: { kiro: { serverName: binding.name } } } })
-      requests.set(id, fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: id, toolName: "echo", args: { id }, laneId: lane.filePath, laneGeneration: lane.generation }) }))
+      process.notify("session/update", {
+        sessionId: previous,
+        update: { sessionUpdate: "tool_call", toolCallId: `native-${id}`, toolName: "echo", rawInput: { id }, _meta: { kiro: { serverName: binding.name } } }
+      })
+      requests.set(
+        id,
+        fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${server.getSecret()}` },
+          body: JSON.stringify({ callId: id, toolName: "echo", args: { id }, laneId: lane.filePath, laneGeneration: lane.generation })
+        })
+      )
     }
     process.notify("session/update", { sessionId: previous, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
     return true
   })
   let delivery: ReturnType<typeof spyOn> | undefined, callback: ReturnType<typeof spyOn> | undefined
   try {
-    const query = user("query"), batch: any = { role: "assistant", content: [{ type: "text", text: "Checking both." }, ...["a", "b"].map(id => ({ type: "tool-call", toolCallId: id, toolName: "echo", input: { id } }))] }
+    const query = user("query"),
+      batch: any = { role: "assistant", content: [{ type: "text", text: "Checking both." }, ...["a", "b"].map(id => ({ type: "tool-call", toolCallId: id, toolName: "echo", input: { id } }))] }
     const result = (id: string): any => ({ role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "echo", output: { type: "text", value: id } }] })
     const first: any[] = []
     for await (const part of (await model.doStream({ tools, prompt: [query] })).stream) first.push(part)
@@ -162,13 +216,18 @@ test("a recorded text-bearing batch resumes the original IPC call and callback i
     await firstDrain
     expect(await (await deadline(requests.get("b")!)).json()).toMatchObject({ status: "success", result: "b" })
     expect(h.processes.flatMap(process => process.messages).filter(message => message.method === "session/prompt")).toHaveLength(1)
-  } finally { delivery?.mockRestore(); callback?.mockRestore(); await h.dispose(); await firstDrain?.catch(() => {}); await Promise.all([...requests.values()].map(request => request.catch(() => {}))) }
+  } finally {
+    delivery?.mockRestore(); callback?.mockRestore(); await h.dispose(); await firstDrain?.catch(() => {}); await Promise.all([...requests.values()].map(request => request.catch(() => {})))
+  }
 })
 
 test("the newest query anchor survives eviction from the bounded message window", () => {
   const query = user("newest query"), history = [query, ...Array.from({ length: 4096 }, (_, i) => answer(`answer ${i}`))]
   const saved = captureContinuationHistory(history)!, calls = new Map([["call", { callId: "call", toolName: "echo", args: {} }]])
-  const pair: any[] = [{ role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "result" } }] }]
+  const pair: any[] = [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "result" } }] }
+  ]
   expect(compatibleContinuation(saved, [query, ...pair], calls, ["call"])).toBe(true)
   expect(compatibleContinuation(saved, [history.at(-1)!, query, ...pair], calls, ["call"])).toBe(false)
 })
@@ -183,7 +242,14 @@ for (const engine of ["v2", "v3"] as const) test(`${engine} an isolated replacem
     const lane = Reflect.get(model, "sessionToolsFiles").get(sid), own = Reflect.get(h.client, "sessionMcpEntries").get(sid)[0].name, server = h.client.getIPCServer()!
     for (const id of ["a", "b"]) {
       process.notify("session/update", { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: `native-${id}`, toolName: "echo", rawInput: { id }, _meta: { kiro: { serverName: own } } } })
-      requests.set(id, fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: id, toolName: "echo", args: { id }, laneId: lane.filePath, ...(engine === "v3" ? { laneGeneration: lane.generation } : {}) }) }))
+      requests.set(
+        id,
+        fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${server.getSecret()}` },
+          body: JSON.stringify({ callId: id, toolName: "echo", args: { id }, laneId: lane.filePath, ...(engine === "v3" ? { laneGeneration: lane.generation } : {}) })
+        })
+      )
     }
     if (engine === "v3") process.notify("session/update", { sessionId: sid, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
     return true
@@ -236,7 +302,10 @@ test("an anonymous turn whose history could not be fingerprinted is never resume
 test("a result whose tool name differs from the pending call is refused", () => {
   const calls = new Map([["call", { callId: "call", toolName: "echo", args: {} }]])
   const history = [user("query")], saved = captureContinuationHistory(history)!
-  const pair = (name: string): any[] => [{ role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: name, input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: name, output: { type: "text", value: "r" } }] }]
+  const pair = (name: string): any[] => [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: name, input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: name, output: { type: "text", value: "r" } }] }
+  ]
   expect(compatibleContinuation(saved, [...history, ...pair("echo")], calls, ["call"])).toBe(true)
   expect(compatibleContinuation(saved, [...history, ...pair("write")], calls, ["call"])).toBe(false)
 })
@@ -275,7 +344,10 @@ test("a result-name alias is allowed only with an authentic call in a recognized
 test("known messages retained after the result boundary must still be ordered", () => {
   const history = [user("older"), answer("answer"), user("query")], saved = captureContinuationHistory(history)!
   const calls = new Map([["call", { callId: "call", toolName: "echo", args: {} }]])
-  const pair: any[] = [{ role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "ok" } }] }]
+  const pair: any[] = [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "ok" } }] }
+  ]
   expect(compatibleContinuation(saved, [history[2]!, ...pair], calls, ["call"])).toBe(true)
   expect(compatibleContinuation(saved, [history[2]!, ...pair, history[0]!, history[1]!], calls, ["call"])).toBe(false)
 })
@@ -283,7 +355,10 @@ test("known messages retained after the result boundary must still be ordered", 
 test("a leading authentic pair cannot hide contradictory retained conversation history", () => {
   const history = [user("older"), answer("old answer"), user("query")], saved = captureContinuationHistory(history)!
   const calls = new Map([["call", { callId: "call", toolName: "echo", args: {} }]])
-  const pair: any[] = [{ role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "ok" } }] }]
+  const pair: any[] = [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "ok" } }] }
+  ]
   expect(compatibleContinuation(saved, [...pair, history[0], answer("forked answer"), history[2]], calls, ["call"])).toBe(false)
   expect(compatibleContinuation(saved, [...pair, ...history], calls, ["call"])).toBe(false)
   expect(compatibleContinuation(saved, [...pair, history[2]], calls, ["call"])).toBe(false)
@@ -337,33 +412,45 @@ test("an anonymous fork cannot reload its configured source session", async () =
   } finally { await h.dispose() }
 })
 
-for (const olderOutput of ["HOST_RESULT", "r [truncated]", ""]) test(olderOutput === "HOST_RESULT" ? "anonymous proof advances to include an accepted earlier tool round" : `anonymous next tool round resumes after settled output becomes ${JSON.stringify(olderOutput)}`, async () => {
-  const h = await lostTurnFixture({})
-  let second: Promise<Response> | undefined, delivery: ReturnType<typeof spyOn> | undefined
-  try {
-    const firstResume = h.model.doStream({ tools: h.tools, prompt: h.history })
-    await h.held()
-    const server = h.client.getIPCServer()!, lane = Reflect.get(h.model, "sessionToolsFiles").get(h.previous)
-    second = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: "second", toolName: "echo", args: {}, laneId: lane.filePath, laneGeneration: lane.generation }) })
-    h.processes[0]!.notify("session/update", { sessionId: h.previous, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
-    for await (const _ of (await deadline(firstResume)).stream) {}
-    const owner = Reflect.get(h.model, "pendingTurns").get(h.previous)
-    expect(owner.pendingToolCalls.has("host-call")).toBe(false)
-    const continued = structuredClone(h.history)
-    continued[2].content[0].output.value = olderOutput
-    continued.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: "second", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "second", toolName: "echo", output: { type: "text", value: "second result" } }] })
-    const original = server.resolveToolResult.bind(server)
-    delivery = spyOn(server, "resolveToolResult").mockImplementation(request => {
-      original(request)
-      if (request.callId === "second") h.processes[0]!.reply(h.promptId, { stopReason: "end_turn" })
+for (const olderOutput of ["HOST_RESULT", "r [truncated]", ""])
+  test(
+    olderOutput === "HOST_RESULT"
+      ? "anonymous proof advances to include an accepted earlier tool round"
+      : `anonymous next tool round resumes after settled output becomes ${JSON.stringify(olderOutput)}`,
+    async () => {
+      const h = await lostTurnFixture({})
+      let second: Promise<Response> | undefined, delivery: ReturnType<typeof spyOn> | undefined
+      try {
+        const firstResume = h.model.doStream({ tools: h.tools, prompt: h.history })
+        await h.held()
+        const server = h.client.getIPCServer()!, lane = Reflect.get(h.model, "sessionToolsFiles").get(h.previous)
+        second = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${server.getSecret()}` },
+          body: JSON.stringify({ callId: "second", toolName: "echo", args: {}, laneId: lane.filePath, laneGeneration: lane.generation })
+        })
+        h.processes[0]!.notify("session/update", { sessionId: h.previous, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
+        for await (const _ of (await deadline(firstResume)).stream) {}
+        const owner = Reflect.get(h.model, "pendingTurns").get(h.previous)
+        expect(owner.pendingToolCalls.has("host-call")).toBe(false)
+        const continued = structuredClone(h.history)
+        continued[2].content[0].output.value = olderOutput
+        continued.push(
+          { role: "assistant", content: [{ type: "tool-call", toolCallId: "second", toolName: "echo", input: {} }] },
+          { role: "tool", content: [{ type: "tool-result", toolCallId: "second", toolName: "echo", output: { type: "text", value: "second result" } }] }
+        )
+        const original = server.resolveToolResult.bind(server)
+        delivery = spyOn(server, "resolveToolResult").mockImplementation(request => {
+          original(request)
+          if (request.callId === "second") h.processes[0]!.reply(h.promptId, { stopReason: "end_turn" })
+        })
+        const result = await h.model.doStream({ tools: h.tools, prompt: continued })
+        for await (const _ of result.stream) {}
+        expect(server.hasPendingCall("second")).toBe(false)
+        expect(result.request?.body).toBe("[tool result resumption]")
+        expect(delivery.mock.calls.map(([request]) => request.callId)).toEqual(["second"])
+        expect(owner.promptAbort.signal.aborted).toBe(false)
+        expect(h.processes.flatMap(proc => proc.messages).filter(message => message.method === "session/prompt").map(message => message.params.sessionId)).toEqual([h.previous])
+        expect(await (await second).json()).toMatchObject({ status: "success", result: "second result" })
+      } finally { delivery?.mockRestore(); await h.dispose(); await second?.catch(() => {}) }
     })
-    const result = await h.model.doStream({ tools: h.tools, prompt: continued })
-    for await (const _ of result.stream) {}
-    expect(server.hasPendingCall("second")).toBe(false)
-    expect(result.request?.body).toBe("[tool result resumption]")
-    expect(delivery.mock.calls.map(([request]) => request.callId)).toEqual(["second"])
-    expect(owner.promptAbort.signal.aborted).toBe(false)
-    expect(h.processes.flatMap(proc => proc.messages).filter(message => message.method === "session/prompt").map(message => message.params.sessionId)).toEqual([h.previous])
-    expect(await (await second).json()).toMatchObject({ status: "success", result: "second result" })
-  } finally { delivery?.mockRestore(); await h.dispose(); await second?.catch(() => {}) }
-})

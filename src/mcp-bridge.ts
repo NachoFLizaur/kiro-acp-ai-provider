@@ -102,7 +102,13 @@ function loadToolsFile(toolsPath: string): MCPToolsFile {
 // HTTP client for IPC delegation
 // ---------------------------------------------------------------------------
 
-function httpPost(url: string, body: unknown, timeoutMs: number, authToken?: string, signal?: AbortSignal): Promise<ToolExecuteResponse> {
+function httpPost(
+  url: string,
+  body: unknown,
+  timeoutMs: number,
+  authToken?: string,
+  signal?: AbortSignal
+): Promise<ToolExecuteResponse> {
   const MAX_RESPONSE_SIZE = 10 * 1024 * 1024 // 10 MB
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body)
@@ -191,7 +197,10 @@ class MCPBridgeServer {
   private closing = false
 
   constructor(tools: MCPToolDefinition[], cwd: string, toolsPath: string, ipcPort?: number, ipcSecret?: string,
-    private readonly timeoutMs = deriveToolTimeLimits().bridgeMs, private readonly refreshOnCall = false, private laneGeneration?: string) {
+    private readonly timeoutMs = deriveToolTimeLimits().bridgeMs,
+    private readonly refreshOnCall = false,
+    private laneGeneration?: string
+  ) {
     this.tools = tools
     this.cwd = cwd
     this.toolsPath = toolsPath
@@ -308,13 +317,29 @@ class MCPBridgeServer {
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
-        })), ...(this.refreshOnCall ? [{ name: this.resultReader, description: "Read a retained page of this bridge's large tool result. IDs come from a previous result; pages are 1-based.", inputSchema: { type: "object", properties: { id: { type: "string" }, page: { type: "integer", minimum: 1 } }, required: ["id", "page"] } }] : [])],
+        })),
+        ...(this.refreshOnCall
+          ? [
+            {
+              name: this.resultReader,
+              description:
+                "Read a retained page of this bridge's large tool result. IDs come from a previous result; pages are 1-based.",
+              inputSchema: {
+                type: "object",
+                properties: { id: { type: "string" }, page: { type: "integer", minimum: 1 } },
+                required: ["id", "page"]
+              }
+            }
+          ]
+          : [])
+        ],
       },
     }
   }
 
   private async handleToolsCall(request: JsonRpcRequest): Promise<JsonRpcResponse | null> {
-    if (this.refreshOnCall && this.closing) return { jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Bridge is closing" } }
+    if (this.refreshOnCall && this.closing)
+      return { jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Bridge is closing" } }
     const params = request.params as { name: string; arguments?: Record<string, unknown> } | undefined
     if (!params?.name) {
       return {
@@ -324,7 +349,7 @@ class MCPBridgeServer {
       }
     }
 
-    // Refresh before validation and asynchronous dispatch; an unreadable current file refuses persistent calls.
+    // Refresh before dispatch so unreadable current definitions refuse persistent calls.
     if (this.refreshOnCall && !this.reloadToolsFile()) return {
       jsonrpc: "2.0", id: request.id, error: { code: -32602, message: "Current tool definitions are unavailable" },
     }
@@ -333,7 +358,11 @@ class MCPBridgeServer {
     const toolArgs = params.arguments ?? {}
     if (this.refreshOnCall && toolName === this.resultReader) {
       const result = this.resultPager.read(toolArgs.id, toolArgs.page)
-      return { jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: result.text }], isError: result.isError } }
+      return {
+        jsonrpc: "2.0",
+        id: request.id,
+        result: { content: [{ type: "text", text: result.text }], isError: result.isError }
+      }
     }
 
     log("info", `Tool call: ${toolName}`, `args: [${Object.keys(toolArgs).join(", ")}]`)
@@ -351,8 +380,21 @@ class MCPBridgeServer {
     const response = await this.delegateToIPC(request.id, toolName, toolArgs, generation)
     if (this.refreshOnCall && response?.result) {
       const result = response.result as MCPToolResult
-      const text = result.content.filter(block => block.type === "text").map(block => (block as { text: string }).text).join("\n")
-      if (text.length > PAGE_CHARS) return { ...response, result: { ...result, content: [{ type: "text", text: this.resultPager.first(text, generation) }, ...result.content.filter(block => block.type !== "text")] } }
+      const text = result.content
+        .filter(block => block.type === "text")
+        .map(block => (block as { text: string }).text)
+        .join("\n")
+      if (text.length > PAGE_CHARS)
+        return {
+          ...response,
+          result: {
+            ...result,
+            content: [
+              { type: "text", text: this.resultPager.first(text, generation) },
+              ...result.content.filter(block => block.type !== "text")
+            ]
+          }
+        }
     }
     return response
   }
@@ -448,14 +490,18 @@ class MCPBridgeServer {
     let callId = this.refreshOnCall ? `${BRIDGE_ID}-${++globalCallCounter}` : ""
     let cancellation: Promise<void> | undefined
     const flight: BridgeFlight = { cancelled: false, cancel: (reason = "mcp-cancelled") => {
-      if (flight.cancelled) return cancellation ?? Promise.resolve()
-      flight.cancelled = true
-      if (!this.refreshOnCall) { controller.abort(); return Promise.resolve() }
-      // Capture call ownership before async work; acknowledge its marker before disconnecting, or let an unmarked close fail closed.
-      cancellation = httpPost(`http://127.0.0.1:${port}/tool/cancel`, { callId, reason, laneId: this.toolsPath, laneGeneration }, CANCEL_MARKER_TIMEOUT_MS, secret)
-        .then(() => {}, () => { log("warn", "IPC cancellation marker failed") }).finally(() => controller.abort())
-      return cancellation
-    } }
+        if (flight.cancelled) return cancellation ?? Promise.resolve()
+        flight.cancelled = true
+        if (!this.refreshOnCall) { controller.abort(); return Promise.resolve() }
+        // Capture ownership before awaiting so cancellation is marked before disconnecting.
+        cancellation = httpPost(`http://127.0.0.1:${port}/tool/cancel`,
+          { callId, reason, laneId: this.toolsPath, laneGeneration },
+          CANCEL_MARKER_TIMEOUT_MS,
+          secret
+        )
+          .then(() => {}, () => { log("warn", "IPC cancellation marker failed") }).finally(() => controller.abort())
+        return cancellation
+      } }
     this.inFlight.set(requestId, flight)
     try {
       if (!this.ipcHealthy) {
@@ -619,7 +665,16 @@ async function main(): Promise<void> {
   const toolsFile = loadToolsFile(toolsPath)
   const effectiveCwd = toolsFile.cwd ?? cwd
 
-  const server = new MCPBridgeServer(toolsFile.tools, effectiveCwd, toolsPath, toolsFile.ipcPort, toolsFile.ipcSecret, timeoutMs, toolsFile.refreshOnCall === true, toolsFile.laneGeneration)
+  const server = new MCPBridgeServer(
+    toolsFile.tools,
+    effectiveCwd,
+    toolsPath,
+    toolsFile.ipcPort,
+    toolsFile.ipcSecret,
+    timeoutMs,
+    toolsFile.refreshOnCall === true,
+    toolsFile.laneGeneration
+  )
 
   watchToolsFile(toolsPath, server, toolsFile.refreshOnCall === true, toolsFile.retireOnRemoval === true)
 

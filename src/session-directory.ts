@@ -15,7 +15,7 @@ export interface SessionDirectory {
   cleanup(): void
 }
 
-/** Require an empty real directory before use; changed paths fail closed. Windows skips ownership/modes. Only empty temporary directories are removed. */
+/** Require an empty real directory before use so session cwd cannot inherit workspace files. */
 export function createSessionDirectory(workspace: string): SessionDirectory {
   const canonicalWorkspace = realpathSync.native(workspace)
   const key = createHash("sha256").update(canonicalWorkspace).digest("hex")
@@ -24,9 +24,11 @@ export function createSessionDirectory(workspace: string): SessionDirectory {
     try {
       const location = checkedLocation(path)
       const checkedPath = join(location.ancestor, ...location.missing)
-      if (isInsideDirectory(canonicalWorkspace, checkedPath)) throw new Error("Session directory parent is inside the workspace")
+      if (isInsideDirectory(canonicalWorkspace, checkedPath))
+        throw new Error("Session directory parent is inside the workspace")
       const parent = prepareDirectory(checkedPath)
-      if (isInsideDirectory(canonicalWorkspace, parent)) throw new Error("Session directory parent is inside the workspace")
+      if (isInsideDirectory(canonicalWorkspace, parent))
+        throw new Error("Session directory parent is inside the workspace")
       const directory = temporary ? mkdtempSync(join(parent, "workspace-")) : join(parent, key)
       if (temporary) chmodSync(directory, 0o700)
       else {
@@ -46,13 +48,15 @@ export function createSessionDirectory(workspace: string): SessionDirectory {
           if (process.platform !== "win32" && (info.mode & 0o777) !== 0o700) throw new Error("directory is not private")
           if (readdirSync(directory).length !== 0) throw new Error("directory is not empty")
           identity ??= info
-        } catch (error) { throw new UnsafeSessionDirectory(`Private session cwd verification failed: ${(error as Error).message}`) }
+        } catch (error) {
+          throw new UnsafeSessionDirectory(`Private session cwd verification failed: ${(error as Error).message}`)
+        }
       }
       verify()
       return { directory, temporary, verify, cleanup() {
-        if (!temporary) return
-        try { verify(); rmdirSync(directory) } catch { /* retain changed or non-empty paths */ }
-      } }
+          if (!temporary) return
+          try { verify(); rmdirSync(directory) } catch { /* retain changed or non-empty paths */ }
+        } }
     } catch (error) {
       if (error instanceof UnsafeSessionDirectory) throw error
       failures.push(`${path}: ${(error as Error).message}`)

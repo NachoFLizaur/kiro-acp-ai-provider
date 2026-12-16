@@ -13,7 +13,18 @@ const unsupported = "V3 is currently not supported on this system"
 const disabled = "Your administrator has turned off the Kiro CLI V2 agent on this device."
 const loggedOut = "Not logged in. Set the KIRO_API_KEY environment variable or run `kiro-cli login` first."
 const loader = "/w/kirocli/bin/kiro-cli: /lib/aarch64-linux-gnu/libm.so.6: version `GLIBC_2.29' not found (required by /w/kirocli/bin/kiro-cli)"
-const authStub = { protocolVersion: 1, agentCapabilities: { loadSession: false, promptCapabilities: { image: false, audio: false, embeddedContext: false }, mcpCapabilities: { http: false, sse: false }, sessionCapabilities: {}, auth: {} }, authMethods: [{ id: "kiro-login", name: "Kiro Login", description: "Run 'kiro-cli login' in a terminal, then reconnect to this agent. See https://kiro.dev/docs/cli/authentication/" }], agentInfo: { name: "Kiro CLI Agent", title: "Kiro CLI Agent", version: "3.10.2" } }
+const authStub = {
+  protocolVersion: 1,
+  agentCapabilities: {
+    loadSession: false,
+    promptCapabilities: { image: false, audio: false, embeddedContext: false },
+    mcpCapabilities: { http: false, sse: false },
+    sessionCapabilities: {},
+    auth: {}
+  },
+  authMethods: [{ id: "kiro-login", name: "Kiro Login", description: "Run 'kiro-cli login' in a terminal, then reconnect to this agent. See https://kiro.dev/docs/cli/authentication/" }],
+  agentInfo: { name: "Kiro CLI Agent", title: "Kiro CLI Agent", version: "3.10.2" }
+}
 
 function fixture(settings: Record<string, unknown>) {
   resetEngineCompatibility()
@@ -48,22 +59,25 @@ input.on("close", () => process.exit(0));
   configure(settings)
   const clients: ACPClient[] = [], warn = spyOn(console, "warn").mockImplementation(() => {})
   return { warn, configure,
-    client(engine?: "v2" | "v3", overrideCwd = cwd) { const client = new ACPClient({ cwd: overrideCwd, ...(engine ? { engine } : {}), env: { PATH: bin + delimiter + join(root, "absent"), FAKE_KIRO_CONFIG: config, FAKE_KIRO_LOG: log } }); clients.push(client); return client },
+    client(engine?: "v2" | "v3", overrideCwd = cwd) {
+      const client = new ACPClient({ cwd: overrideCwd, ...(engine ? { engine } : {}), env: { PATH: bin + delimiter + join(root, "absent"), FAKE_KIRO_CONFIG: config, FAKE_KIRO_LOG: log } }); clients.push(client); return client
+    },
     invalidCwd() { const file = join(root, `not-a-directory\n${unsupported}\n${disabled}\n`); writeFileSync(file, "file"); return file },
     records() { try { return readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) } catch { return [] } },
     async dispose() { for (const client of clients) await client.stop(); warn.mockRestore(); resetEngineCompatibility(); rmSync(root, { recursive: true, force: true }) },
   }
 }
 
-for (const channel of ["exit", "stderr", "stderr exit zero", "rpc", "rpc parameter error", "probe rpc"] as const) test(`documented v3 platform refusal is named and default fallback warns once: ${channel}`, async () => {
-  const h = fixture({ v3: { channel: channel === "probe rpc" || channel === "rpc parameter error" ? "rpc" : channel === "stderr exit zero" ? "stderr" : channel, text: unsupported,
-    ...(channel === "probe rpc" ? { method: "session/new" } : {}), ...(channel === "rpc parameter error" ? { code: -32602 } : channel === "stderr exit zero" ? { code: 0 } : {}) } })
-  try {
-    for (let i = 0; i < 2; i++) { const client = h.client(); await client.start(); expect(engineFor(client).id).toBe("v2"); expect(client.isRunning()).toBe(true); await client.stop() }
-    expect(h.warn.mock.calls).toEqual([[`Kiro v3 unavailable: ${unsupported}; using v2 instead.`]])
-    expect(h.records().filter(row => row.event === "launch").map(row => row.engine)).toEqual(["v3", "v2", "v2"])
-  } finally { await h.dispose() }
-})
+for (const channel of ["exit", "stderr", "stderr exit zero", "rpc", "rpc parameter error", "probe rpc"] as const)
+  test(`documented v3 platform refusal is named and default fallback warns once: ${channel}`, async () => {
+    const h = fixture({ v3: { channel: channel === "probe rpc" || channel === "rpc parameter error" ? "rpc" : channel === "stderr exit zero" ? "stderr" : channel, text: unsupported,
+        ...(channel === "probe rpc" ? { method: "session/new" } : {}), ...(channel === "rpc parameter error" ? { code: -32602 } : channel === "stderr exit zero" ? { code: 0 } : {}) } })
+    try {
+      for (let i = 0; i < 2; i++) { const client = h.client(); await client.start(); expect(engineFor(client).id).toBe("v2"); expect(client.isRunning()).toBe(true); await client.stop() }
+      expect(h.warn.mock.calls).toEqual([[`Kiro v3 unavailable: ${unsupported}; using v2 instead.`]])
+      expect(h.records().filter(row => row.event === "launch").map(row => row.engine)).toEqual(["v3", "v2", "v2"])
+    } finally { await h.dispose() }
+  })
 
 for (const engine of [undefined, "v2"] as const) test(`local configuration errors with a canonical message have no RPC provenance: ${engine ?? "default"}`, async () => {
   const h = fixture({}), client = h.client(engine)

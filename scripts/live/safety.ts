@@ -22,7 +22,7 @@ export function createScratch(parent: string): string {
   } catch (error) { rmSync(staging, { recursive: true, force: true }); throw error }
 }
 
-/** Read owner evidence before deletion; unknown, symlink and live owners fail closed by retention. Only a definite dead PID enables stale cleanup; dry runs never call this. */
+/** Retain scratch state unless owner evidence proves a dead PID; dry runs skip cleanup. */
 export function cleanupScratch(parent: string): void {
   for (const name of readdirSync(parent)) {
     if (!name.startsWith("kiro-live-")) continue

@@ -65,7 +65,11 @@ for (const stage of ["load", "readiness"]) test(`IPC admission refuses pending w
     writeFileSync(path, JSON.stringify({ tools: [{ name: "echo" }], laneGeneration: "turn", refreshOnCall: true }))
     loading = h.client.loadSession("saved", path)
     await entered
-    const response = await fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${ipc.getSecret()}` }, body: JSON.stringify({ callId: "early", toolName: "echo", laneId: path, laneGeneration: "turn" }) })
+    const response = await fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ipc.getSecret()}` },
+      body: JSON.stringify({ callId: "early", toolName: "echo", laneId: path, laneGeneration: "turn" })
+    })
     expect(await response.json()).toEqual({ status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
     release(); await loading
     let deliveries = 0

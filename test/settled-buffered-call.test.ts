@@ -12,13 +12,18 @@ test("a scoped call settled during debounce never reaches the host with cleared 
     const server = h.client.getIPCServer()!, router = h.client.getLaneRouter()!, original = router.route.bind(router)
     route = spyOn(router, "route").mockImplementation(call => { original(call); server.cancelToolCall(call.callId) })
     const lane = Reflect.get(model, "sessionToolsFiles").get(message.params.sessionId)
-    request = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: "cancelled", toolName: "echo", args: { meaningful: "input" }, laneId: lane.filePath, laneGeneration: lane.generation }) })
+    request = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${server.getSecret()}` },
+      body: JSON.stringify({ callId: "cancelled", toolName: "echo", args: { meaningful: "input" }, laneId: lane.filePath, laneGeneration: lane.generation })
+    })
     void request.then(() => proc.reply(message.id, { stopReason: "end_turn" }))
     return true
   })
   try {
     const parts: any[] = []
-    for await (const part of (await model.doStream({ tools: [{ type: "function", name: "echo", inputSchema: {} }], prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })).stream) parts.push(part)
+    for await (const part of (await model.doStream({ tools: [{ type: "function", name: "echo", inputSchema: {} }], prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })).stream)
+      parts.push(part)
     expect(parts.filter(part => part.type === "tool-call")).toEqual([])
     expect(h.client.getIPCServer()!.getPendingCount()).toBe(0)
     expect(Reflect.get(model, "pendingTurns").size).toBe(0)

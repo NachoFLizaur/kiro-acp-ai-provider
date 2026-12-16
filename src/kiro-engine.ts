@@ -1,4 +1,16 @@
-import type { ACPClient, ACPClientOptions, ACPSession, AcpStdioMcpServer, PermissionOption, PermissionRequest, SessionUpdate, SessionConfigOption, EffortOptionsResult, Model, SessionMetadata } from "./acp-client"
+import type {
+  ACPClient,
+  ACPClientOptions,
+  ACPSession,
+  AcpStdioMcpServer,
+  PermissionOption,
+  PermissionRequest,
+  SessionUpdate,
+  SessionConfigOption,
+  EffortOptionsResult,
+  Model,
+  SessionMetadata
+} from "./acp-client"
 import { createHash } from "node:crypto"
 import { isAbsolute, join } from "node:path"
 import { kiroChatLogPath } from "./kiro-log-hint"
@@ -14,7 +26,10 @@ export interface KiroEngine {
   logDir(result: unknown): string | undefined
   stallLog(logDir?: string): { path: string; format: "text" | "jsonl" } | undefined
   usageEvent?(update: SessionUpdate): KiroUsageEvent | undefined
-  historyCommand?(command: string, sessionId: string): { kind: "clear" } | { kind: "compact"; method: string; params: { sessionId: string } } | undefined
+  historyCommand?(
+    command: string,
+    sessionId: string
+  ): { kind: "clear" } | { kind: "compact"; method: string; params: { sessionId: string } } | undefined
   newSessionParams(options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   loadParams(sessionId: string, options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown>
   checkSessionMode(session: ACPSession, options: ACPClientOptions): void
@@ -36,7 +51,7 @@ type KiroUsageEvent =
   | { kind: "usage"; metering: SessionMetadata["meteringUsage"] }
   | { kind: "context"; percentage: number; contextWindow?: number }
 
-/* Validate credit units and finite nonnegative usage before summing; absent, invalid or overflowing reports leave credits unknown. */
+// Validate before summing so invalid or overflowing reports leave credits unknown.
 function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
   if (!Array.isArray(value)) return
   const entries = value.filter(entry => record(entry) && entry.unit === "credit" &&
@@ -76,17 +91,31 @@ export function inlineAgentId(options: Pick<ACPClientOptions, "agent" | "private
     : "kiro-acp-sdk-toolless"
 }
 
-/** Build a session-local agent without workspace inheritance; a missing or blank prompt always gets a non-empty fallback. */
+/** Supply a nonempty prompt so session-local agents never need workspace instructions. */
 export function inlineAgent(options: ACPClientOptions, mcpServers: AcpStdioMcpServer[]): Record<string, unknown> {
   return {
     id: inlineAgentId(options),
     description: "Client-provided SDK agent",
-    prompt: options.agentPrompt?.trim() ? options.agentPrompt : "Follow the user's instructions using only the tools supplied by the client.",
+    prompt: options.agentPrompt?.trim()
+      ? options.agentPrompt
+      : "Follow the user's instructions using only the tools supplied by the client.",
     tools: mcpServers.map(server => `@${server.name}`),
     includeMcpJson: false,
     mcpServers: {},
-    permissions: { rules: ["builtin", "fs_read", "fs_write", "shell", "web_fetch", "web_search", "subagent", "skill", "power", "context"]
-      .map(capability => ({ capability, effect: "deny" })) },
+    permissions: {
+      rules: [
+        "builtin",
+        "fs_read",
+        "fs_write",
+        "shell",
+        "web_fetch",
+        "web_search",
+        "subagent",
+        "skill",
+        "power",
+        "context"
+      ]
+        .map(capability => ({ capability, effect: "deny" })) },
   }
 }
 
@@ -96,13 +125,24 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function configValues(session: ACPSession, id: string): NonNullable<SessionConfigOption["options"]> {
   const values = session.configOptions?.find(option => option.id === id)?.options
-  return Array.isArray(values) ? values.filter(value => record(value) && typeof value.value === "string" && !!value.value) : []
+  return Array.isArray(values)
+    ? values.filter(value => record(value) && typeof value.value === "string" && !!value.value)
+    : []
 }
 
-export const SESSION_CONFIG_LIMITS = Object.freeze({ entries: 1024, bytes: 1_048_576, retainedBytes: 262_144, options: 512 })
+export const SESSION_CONFIG_LIMITS = Object.freeze({
+  entries: 1024,
+  bytes: 1_048_576,
+  retainedBytes: 262_144,
+  options: 512
+})
 
 function consumedConfig(input: SessionConfigOption[]): SessionConfigOption[] {
-  if (input.length > SESSION_CONFIG_LIMITS.entries || Buffer.byteLength(JSON.stringify(input)) > SESSION_CONFIG_LIMITS.retainedBytes) throw new KiroModeError("config-overflow")
+  if (
+    input.length > SESSION_CONFIG_LIMITS.entries ||
+    Buffer.byteLength(JSON.stringify(input)) > SESSION_CONFIG_LIMITS.retainedBytes
+  )
+    throw new KiroModeError("config-overflow")
   let count = 0
   return input.filter(option => ["mode", "model", "effortLevel"].includes(option.id)).map(option => {
     const result: SessionConfigOption = { id: option.id, currentValue: option.currentValue }
@@ -114,10 +154,16 @@ function consumedConfig(input: SessionConfigOption[]): SessionConfigOption[] {
         return { value: value.value, ...(typeof value.name === "string" ? { name: value.name } : {}),
           ...(typeof value.description === "string" ? { description: value.description } : {}),
           ...(record(meta) ? { _meta: { kiro: {
-            ...(typeof meta.hasEffort === "boolean" ? { hasEffort: meta.hasEffort } : {}),
-            ...(Array.isArray(meta.effortLevels) ? { effortLevels: meta.effortLevels.filter((level): level is string => typeof level === "string") } : {}),
-            ...(typeof meta.defaultEffortLevel === "string" ? { defaultEffortLevel: meta.defaultEffortLevel } : {}),
-          } } } : {}),
+                ...(typeof meta.hasEffort === "boolean" ? { hasEffort: meta.hasEffort } : {}),
+                ...(Array.isArray(meta.effortLevels)
+                  ? {
+                    effortLevels: meta.effortLevels.filter(
+                      (level): level is string => typeof level === "string"
+                    )
+                  }
+                  : {}),
+                ...(typeof meta.defaultEffortLevel === "string" ? { defaultEffortLevel: meta.defaultEffortLevel } : {}),
+              } } } : {}),
         }
       })
     }
@@ -125,20 +171,29 @@ function consumedConfig(input: SessionConfigOption[]): SessionConfigOption[] {
   })
 }
 
-/** Project consumed fields and check retained budgets before replacing cached configuration; overflow refuses, while a model change drops stale effort choices. */
-export function mergeSessionConfig(previous: SessionConfigOption[], incoming: SessionConfigOption[]): SessionConfigOption[] {
+/** Check projected budgets before replacement so overflow cannot grow cached configuration. */
+export function mergeSessionConfig(
+  previous: SessionConfigOption[],
+  incoming: SessionConfigOption[]
+): SessionConfigOption[] {
   const options = new Map(consumedConfig(previous).map(option => [option.id, option]))
   if (incoming.some(option => option.id === "model")) options.delete("effortLevel")
   for (const option of consumedConfig(incoming)) options.set(option.id, { ...options.get(option.id), ...option })
   const result = [...options.values()]
-  if (Buffer.byteLength(JSON.stringify(result)) > SESSION_CONFIG_LIMITS.retainedBytes || result.reduce((sum, option) => sum + (option.options?.length ?? 0), 0) > SESSION_CONFIG_LIMITS.options) throw new KiroModeError("config-overflow")
+  if (
+    Buffer.byteLength(JSON.stringify(result)) > SESSION_CONFIG_LIMITS.retainedBytes ||
+    result.reduce((sum, option) => sum + (option.options?.length ?? 0), 0) > SESSION_CONFIG_LIMITS.options
+  )
+    throw new KiroModeError("config-overflow")
   return result
 }
 
-/** Check both reply mode fields before storing session evidence; mismatch always refuses without repair. */
+/** Check both mode fields before caching so inconsistent replies cannot authorize a session. */
 export function checkInlineSessionMode(session: ACPSession, expected: string): void {
   if (session.modes?.currentModeId !== expected) throw new KiroModeError("reply-mode-mismatch")
-  const modes = Array.isArray(session.configOptions) ? session.configOptions.filter(option => option?.id === "mode") : []
+  const modes = Array.isArray(session.configOptions)
+    ? session.configOptions.filter(option => option?.id === "mode")
+    : []
   if (modes.length !== 1 || modes[0]?.currentValue !== expected) throw new KiroModeError("reply-config-mismatch")
 }
 
@@ -150,7 +205,7 @@ export const v3Engine: KiroEngine = {
     if (command === "clear") return { kind: "clear" }
     if (command === "compact") return { kind: "compact", method: "_kiro/session/compact", params: { sessionId } }
   },
-  /* Read only the initialized process's advertised absolute path before enabling JSONL reads; missing/relative paths disable hints. */
+  // Require the process's advertised absolute path before reads so uncertain paths disable hints.
   logDir(result) {
     if (!record(result) || !record(result.agentCapabilities)) return
     const meta = result.agentCapabilities._meta
@@ -158,26 +213,38 @@ export const v3Engine: KiroEngine = {
     const logDir = kiro && record(kiro.logging) ? kiro.logging.logDir : undefined
     return typeof logDir === "string" && isAbsolute(logDir) ? logDir : undefined
   },
-  stallLog(logDir) { return logDir && isAbsolute(logDir) ? { path: join(logDir, "kiro.log"), format: "jsonl" } : undefined },
+  stallLog(logDir) {
+    return logDir && isAbsolute(logDir) ? { path: join(logDir, "kiro.log"), format: "jsonl" } : undefined
+  },
   usageEvent(update) {
     if (update.sessionUpdate !== "session_info_update") return
     const kiro = record(update._meta) && record(update._meta.kiro) ? update._meta.kiro : undefined
     if (!kiro) return
     if (kiro.kind === "turn_completion") return { kind: "turn", replay: kiro.replay === true, metadata: {
-      meteringUsage: creditMetering(kiro.promptTurnSummaries),
-      turnDurationMs: typeof kiro.elapsedTime === "number" && Number.isFinite(kiro.elapsedTime) && kiro.elapsedTime >= 0 ? kiro.elapsedTime : undefined,
-    } }
+        meteringUsage: creditMetering(kiro.promptTurnSummaries),
+        turnDurationMs:
+          typeof kiro.elapsedTime === "number" && Number.isFinite(kiro.elapsedTime) && kiro.elapsedTime >= 0
+            ? kiro.elapsedTime
+            : undefined,
+      } }
     if (kiro.kind === "session_usage") return { kind: "usage", metering: creditMetering(kiro.credits) }
     if (kiro.kind === "context_usage") {
       const usage = (record(kiro.contextUsage) ? kiro.contextUsage.usagePercentage : undefined) ?? kiro.usagePercentage
       const total = record(kiro.breakdown) && record(kiro.breakdown.total) ? kiro.breakdown.total : undefined
-      // Only a full-capacity total proves the window before estimation; rounded category shares and invalid totals leave it unknown.
-      const contextWindow = total?.percent === 100 && typeof total.tokens === "number" && Number.isSafeInteger(total.tokens) && total.tokens > 0 ? total.tokens : undefined
-      if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0) return { kind: "context", percentage: usage, contextWindow }
+      // Check for a full-capacity total before estimating so rounded shares leave capacity unknown.
+      const contextWindow =
+        total?.percent === 100 &&
+          typeof total.tokens === "number" &&
+          Number.isSafeInteger(total.tokens) &&
+          total.tokens > 0
+          ? total.tokens
+          : undefined
+      if (typeof usage === "number" && Number.isFinite(usage) && usage >= 0)
+        return { kind: "context", percentage: usage, contextWindow }
     }
   },
   checkInitialize(result) {
-    // Inspect the initialize reply before probing; malformed replies or missing operations always refuse v3 startup.
+    // Check initialize before probing so malformed or incomplete capabilities refuse v3 startup.
     if (!record(result) || result.protocolVersion !== 1 || !record(result.agentCapabilities)) {
       return "malformed initialize reply"
     }
@@ -190,14 +257,14 @@ export const v3Engine: KiroEngine = {
   },
   newSessionParams(options, mcpServers) {
     return { cwd: options.cwd, mcpServers, _meta: { kiro: {
-      modeId: inlineAgentId(options), customAgents: [inlineAgent(options, mcpServers)],
-    } } }
+          modeId: inlineAgentId(options), customAgents: [inlineAgent(options, mcpServers)],
+        } } }
   },
   loadParams(sessionId, options, mcpServers) {
     const params = this.newSessionParams(options, mcpServers)
     return { ...params, sessionId, _meta: { kiro: {
-      ...(params._meta as { kiro: Record<string, unknown> }).kiro, requireExisting: true,
-    } } }
+          ...(params._meta as { kiro: Record<string, unknown> }).kiro, requireExisting: true,
+        } } }
   },
   checkSessionMode(session, options) {
     checkInlineSessionMode(session, inlineAgentId(options))
@@ -216,7 +283,9 @@ export const v3Engine: KiroEngine = {
     updateSession(session) {
       const model = session.configOptions?.find(option => option.id === "model")
       session.models = { currentModelId: typeof model?.currentValue === "string" ? model.currentValue : "",
-        availableModels: configValues(session, "model").map(option => ({ modelId: option.value, name: option.name ?? option.value,
+        availableModels: configValues(session, "model").map(option => ({
+          modelId: option.value,
+          name: option.name ?? option.value,
           ...(typeof option.description === "string" ? { description: option.description } : {}),
         })),
       }
@@ -233,7 +302,10 @@ export const v3Engine: KiroEngine = {
       const effort = session.configOptions?.find(option => option.id === "effortLevel")
       if (!effort) return
       const runtimeEfforts = [...new Set(configValues(session, "effortLevel").map(option => option.value))]
-      return { runtimeEfforts, ...(runtimeEfforts.includes(effort.currentValue) ? { baselineEffort: effort.currentValue } : {}) }
+      return {
+        runtimeEfforts,
+        ...(runtimeEfforts.includes(effort.currentValue) ? { baselineEffort: effort.currentValue } : {})
+      }
     },
     supportsEffort(session) {
       const current = session.configOptions?.find(option => option.id === "model")?.currentValue
@@ -247,7 +319,9 @@ export const v3Engine: KiroEngine = {
           ? [...new Set(meta.effortLevels.filter(value => typeof value === "string" && !!value))] : []
         return { modelId: option.value, name: option.name ?? option.value,
           ...(typeof option.description === "string" ? { description: option.description } : {}), runtimeEfforts,
-          ...(typeof meta?.defaultEffortLevel === "string" && runtimeEfforts.includes(meta.defaultEffortLevel) ? { baselineEffort: meta.defaultEffortLevel } : {}),
+          ...(typeof meta?.defaultEffortLevel === "string" && runtimeEfforts.includes(meta.defaultEffortLevel)
+            ? { baselineEffort: meta.defaultEffortLevel }
+            : {}),
         }
       })
     },
@@ -259,15 +333,18 @@ export const v3Engine: KiroEngine = {
       const tags: Array<{ tag: string; source?: string }> = []
       for (const item of params.tags) {
         if (typeof item === "string" && item.length) { tags.push({ tag: item }); continue }
-        if (!record(item) || typeof item.tag !== "string" || !item.tag) return { kind: "failure", cause: "malformed-tools" }
-        if (item.source !== undefined && typeof item.source !== "string") return { kind: "failure", cause: "unknown-tool-source" }
+        if (!record(item) || typeof item.tag !== "string" || !item.tag)
+          return { kind: "failure", cause: "malformed-tools" }
+        if (item.source !== undefined && typeof item.source !== "string")
+          return { kind: "failure", cause: "unknown-tool-source" }
         tags.push({ tag: item.tag, ...(typeof item.source === "string" ? { source: item.source } : {}) })
       }
       return { kind: "tools", tags }
     }
     if (method !== "session/update" && method !== "_kiro.dev/session/update") return
     const update = params.update
-    if (!record(update) || typeof update.sessionUpdate !== "string") return { kind: "failure", cause: "malformed-update" }
+    if (!record(update) || typeof update.sessionUpdate !== "string")
+      return { kind: "failure", cause: "malformed-update" }
     if (update.sessionUpdate === "current_mode_update") {
       return typeof update.currentModeId === "string" && update.currentModeId.length > 0
         ? { kind: "mode", modeId: update.currentModeId } : { kind: "failure", cause: "malformed-mode" }
@@ -277,7 +354,12 @@ export const v3Engine: KiroEngine = {
       if (!Array.isArray(options) || options.some(option => !record(option) || typeof option.id !== "string")) {
         return { kind: "failure", cause: "malformed-config" }
       }
-      if (options.some(option => ["mode", "model", "effortLevel"].includes(option.id) && typeof option.currentValue !== "string")) return { kind: "failure", cause: "malformed-config" }
+      if (
+        options.some(
+          option => ["mode", "model", "effortLevel"].includes(option.id) && typeof option.currentValue !== "string"
+        )
+      )
+        return { kind: "failure", cause: "malformed-config" }
       const modes = options.filter(option => option.id === "mode")
       if (modes.length > 1 || (modes.length && !modes[0].currentValue)) {
         return { kind: "failure", cause: "malformed-config" }
@@ -291,7 +373,8 @@ export const v3Engine: KiroEngine = {
     const kiro = meta && record(meta.kiro) ? meta.kiro : undefined
     if ((kiro && ("serverName" in kiro || "mcpTool" in kiro)) || (meta && "mcpToolIdentity" in meta)) return false
     const input = update.rawInput
-    return record(input) && Object.keys(input).length === 1 && typeof input.id === "string" && input.id.startsWith("tool::")
+    return record(input) && Object.keys(input).length === 1 && typeof input.id === "string" &&
+      input.id.startsWith("tool::")
   },
 }
 

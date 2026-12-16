@@ -16,7 +16,11 @@ for (const window of [undefined, 100000]) for (const reported of [false, true]) 
   h.handle((m, p) => {
     if (m.method !== "session/prompt") return
     p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(400) } } })
-    info(p, m.params.sessionId, { kind: "context_usage", contextUsage: { usagePercentage: 5 }, breakdown: reported ? { total: { tokens: 200000, percent: 100 } } : { tools: { tokens: 9771, percent: 3.8 } } })
+    info(p, m.params.sessionId, {
+      kind: "context_usage",
+      contextUsage: { usagePercentage: 5 },
+      breakdown: reported ? { total: { tokens: 200000, percent: 100 } } : { tools: { tokens: 9771, percent: 3.8 } }
+    })
     info(p, m.params.sessionId, { kind: "turn_completion", elapsedTime: 123, promptTurnSummaries: [{ unit: "credit", usage: 0.25 }, { unit: "credit", usage: 0.5 }, { unit: "token", usage: 999 }] })
     info(p, m.params.sessionId, { kind: "session_usage", credits: [{ unit: "credit", usage: 4 }] })
     p.reply(m.id, { stopReason: "end_turn" }); return true
@@ -24,7 +28,10 @@ for (const window of [undefined, 100000]) for (const reported of [false, true]) 
   const provider = createKiroAcp({ cwd: h.cwd, agent: "code", engine: "v3", contextWindow: window, stall: { afterMs: 0 } })
   try {
     const parts: any[] = []
-    for await (const part of (await provider("model").doStream({ prompt, headers: { "x-session-affinity": "usage" }, tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }] })).stream) parts.push(part)
+    for await (const part of (
+      await provider("model").doStream({ prompt, headers: { "x-session-affinity": "usage" }, tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }] })
+    ).stream)
+      parts.push(part)
     const finish = parts.find(p => p.type === "finish"), known = window ?? (reported ? 200000 : undefined)
     const input = known === undefined ? undefined : known * 0.05 - 100
     expect(finish.usage.inputTokens).toEqual({ total: input, noCache: input, cacheRead: undefined, cacheWrite: undefined })
@@ -82,7 +89,10 @@ test("turn metering resets, session snapshots replace, and replay/foreign/legacy
     }
     expect(model.getTotalCredits()).toBe(1)
     expect((await getQuota({ client: h.client })).sessionCredits).toBe(5)
-    h.processes[0]!.notify("session/update", { sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "turn_completion", promptTurnSummaries: [{ unit: "credit", usage: 999 }] } } } })
+    h.processes[0]!.notify("session/update", {
+      sessionId,
+      update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "turn_completion", promptTurnSummaries: [{ unit: "credit", usage: 999 }] } } }
+    })
     expect(h.client.getMetadata(sessionId)?.meteringUsage).toBeUndefined()
     await h.client.closeSession(sessionId)
     expect((await getQuota({ client: h.client })).sessionCredits).toBe(0)
@@ -139,7 +149,10 @@ test("v3 tool-step finish uses the same known-window and noCache contract", asyn
     if (m.method !== "session/prompt") return
     const entry = Reflect.get(h.client, "sessionMcpEntries").get(m.params.sessionId)[0]
     const path = entry.args[entry.args.indexOf("--tools") + 1], file = JSON.parse(readFileSync(path, "utf8")), server = h.client.getIPCServer()!
-    p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "kiro-call", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: entry.name } } } })
+    p.notify("session/update", {
+      sessionId: m.params.sessionId,
+      update: { sessionUpdate: "tool_call", toolCallId: "kiro-call", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: entry.name } } }
+    })
     held = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` },
       body: JSON.stringify({ callId: "host-call", toolName: "echo", args: {}, laneId: path, laneGeneration: file.laneGeneration }),
     })

@@ -33,7 +33,9 @@ function notifyRetirement(owner: object, sessionId: string, keepTurn: boolean): 
 }
 
 /** Install transport/cache operations without exposing the client's private registry. */
-export function registerRetirementOwner(owner: object, operations: RetirementOwner): void { owners.set(owner, operations) }
+export function registerRetirementOwner(owner: object, operations: RetirementOwner): void {
+  owners.set(owner, operations)
+}
 
 /** Track saved affinities so retirement clears only mappings still owned by that session. */
 export function rememberSessionMapping(owner: object, sessionId: string, affinityId: string): void {
@@ -46,11 +48,16 @@ export function rememberSessionMapping(owner: object, sessionId: string, affinit
   affinities.add(affinityId); sessions.set(sessionId, affinities); mappings.set(owner, sessions)
 }
 
-/** Read bounded client-owned mapping hints after invalidation; clear can restore missing rows without a live model. */
-export function sessionMappingKeys(owner: object, sessionId: string): string[] { return [...mappings.get(owner)?.get(sessionId) ?? []] }
+/** Retain bounded mapping hints so clear can restore missing rows without a live model. */
+export function sessionMappingKeys(owner: object, sessionId: string): string[] {
+  return [...mappings.get(owner)?.get(sessionId) ?? []]
+}
 
-/** Observe retirement before rejected requests resume; invalidation keeps a waiting tool turn unless explicitly discarded. */
-export function observeSessionRetirement(owner: object, listener: (sessionId: string, keepTurn: boolean) => void): () => void {
+/** Notify before rejected requests resume so retirement cannot race recovery decisions. */
+export function observeSessionRetirement(
+  owner: object,
+  listener: (sessionId: string, keepTurn: boolean) => void
+): () => void {
   const set = listeners.get(owner) ?? new Set<WeakRef<RetirementListener>>()
   for (const reference of set) if (!reference.deref()) set.delete(reference)
   const reference = new WeakRef(listener)
@@ -58,29 +65,46 @@ export function observeSessionRetirement(owner: object, listener: (sessionId: st
   return () => { set.delete(reference) }
 }
 
-/** Read cached retirement before loading; forgotten sessions are superseded, never native-load candidates. */
-export function sessionSuperseded(owner: object, sessionId: string): boolean { return owners.get(owner)?.registry.isForgotten(sessionId) === true }
+/** Check cached retirement before load so forgotten sessions cannot be reused natively. */
+export function sessionSuperseded(owner: object, sessionId: string): boolean {
+  return owners.get(owner)?.registry.isForgotten(sessionId) === true
+}
 
-/** Read cached usability and explicit session-loss errors before retry; unrelated tool/model errors never trigger replay. */
+/** Check usability and session-loss errors before retry so unrelated errors cannot replay. */
 export function sessionNeedsRecovery(owner: object, sessionId: string, error: unknown): boolean {
   const context = owners.get(owner)
   if (!context?.enabled()) return false
-  if (error instanceof KiroACPError && ["session-closed", "session-cleared"].includes((error.data as { reason?: string } | undefined)?.reason ?? "")) return false
-  if (!context.running() || !context.registry.isReady(sessionId) || error instanceof KiroACPConnectionError || error instanceof KiroModeError) return true
+  if (
+    error instanceof KiroACPError &&
+    ["session-closed", "session-cleared"].includes((error.data as { reason?: string } | undefined)?.reason ?? "")
+  )
+    return false
+  if (
+    !context.running() ||
+    !context.registry.isReady(sessionId) ||
+    error instanceof KiroACPConnectionError ||
+    error instanceof KiroModeError
+  )
+    return true
   if (!(error instanceof KiroACPError)) return false
   const type = (error.data as { errorType?: unknown } | undefined)?.errorType
   return type === "SessionHeldElsewhereError" || type === "SessionNotFoundError" ||
     error.code === -32000 && error.message.includes(sessionId) && /not found/i.test(error.message)
 }
 
-/** Retire one v3 session before replacement: clear matching mappings, cancel calls, drop its bridge/lane, close natively and forget even on failure. */
-export async function retireSession(owner: object, sessionId: string, options: { affinityId?: string; keepTurn?: boolean; probe?: boolean; error?: Error } = {}): Promise<void> {
+/** Forget even after native close fails so replacement cannot reuse a retired v3 session. */
+export async function retireSession(
+  owner: object,
+  sessionId: string,
+  options: { affinityId?: string; keepTurn?: boolean; probe?: boolean; error?: Error } = {}
+): Promise<void> {
   const context = owners.get(owner)
   if (!context?.enabled()) return
   const affinities = new Set(mappings.get(owner)?.get(sessionId) ?? [])
   if (options.affinityId) affinities.add(options.affinityId)
   for (const affinity of affinities) {
-    if (loadPersistedSession(context.cwd, affinity)?.kiroSessionId === sessionId) clearPersistedSession(context.cwd, affinity)
+    if (loadPersistedSession(context.cwd, affinity)?.kiroSessionId === sessionId)
+      clearPersistedSession(context.cwd, affinity)
   }
   const active = closing.get(owner)?.get(sessionId)
   if (active) {
@@ -88,7 +112,9 @@ export async function retireSession(owner: object, sessionId: string, options: {
     return active
   }
   const entry = context.registry.get(sessionId), path = context.bridgePath(sessionId)
-  const error = options.error ?? (entry?.status.kind === "failed" ? context.registry.error(sessionId) : new KiroModeError("closed-session"))
+  const error =
+    options.error ??
+    (entry?.status.kind === "failed" ? context.registry.error(sessionId) : new KiroModeError("closed-session"))
   const native = entry !== undefined && context.registry.close(sessionId) || options.probe === true
   const hadPrompt = context.hasPrompt(sessionId)
   context.reject(sessionId, error)
@@ -108,8 +134,8 @@ export async function retireSession(owner: object, sessionId: string, options: {
   }
   context.forget(sessionId)
   const work = (async () => { if (native && context.running()) {
-    try { await context.request("session/close", { sessionId }) } catch (error) { if (options.probe) throw error }
-  } })()
+      try { await context.request("session/close", { sessionId }) } catch (error) { if (options.probe) throw error }
+    } })()
   const sessions = closing.get(owner) ?? new Map<string, Promise<void>>()
   sessions.set(sessionId, work); closing.set(owner, sessions)
   try { await work } finally {

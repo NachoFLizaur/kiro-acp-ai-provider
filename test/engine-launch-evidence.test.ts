@@ -22,8 +22,8 @@ for (const failure of ["exit 0", "exit 1", "exit 3", "signal", "not closed", "in
     const evidence = new EngineLaunchEvidence()
     const text = failure === "wrong value" ? "error: invalid value 'v2' for '--agent-engine <ENGINE>'\n" :
       failure === "quoted log" ? "diagnostic: error: unexpected argument '--agent-engine' found\n" :
-      failure === "JSON" ? JSON.stringify({ message: "error: unexpected argument '--agent-engine' found" }) :
-      failure === "unrelated flag" ? "error: unexpected argument '--model' found\n" : "error: unexpected argument '--agent-engine' found\n"
+        failure === "JSON" ? JSON.stringify({ message: "error: unexpected argument '--agent-engine' found" }) :
+          failure === "unrelated flag" ? "error: unexpected argument '--model' found\n" : "error: unexpected argument '--agent-engine' found\n"
     evidence.stderr(Buffer.from(text + (failure === "overflow" ? "x".repeat(4096) : "")))
     evidence.exit(failure === "exit 0" ? 0 : failure === "exit 1" ? 1 : failure === "exit 3" ? 3 : 2, failure === "signal" ? "SIGTERM" : null)
     if (failure !== "not closed") evidence.close()
@@ -50,16 +50,18 @@ for (const code of [0, 1, 2]) test(`a closed documented engine refusal does not 
   expect(evidence.unavailable("v2")).toBeUndefined()
 })
 
-for (const failure of ["open", "signal", "spawn", "initialized", "overflow", "quoted", "login", "loader"]) test(`documented refusal still requires complete uncontaminated evidence: ${failure}`, () => {
-  const evidence = new EngineLaunchEvidence(), cause = "V3 is currently not supported on this system"
-  const extra = failure === "overflow" ? "x".repeat(4096) : failure === "login" ? "\nNot logged in. Run 'kiro-cli login' first." : failure === "loader" ? "\n/lib/libc.so.6: version `GLIBC_2.29' not found" : ""
-  evidence.stderr(Buffer.from((failure === "quoted" ? `diagnostic: ${cause}` : cause) + extra))
-  evidence.exit(1, failure === "signal" ? "SIGTERM" : null)
-  if (failure !== "open") evidence.close()
-  evidence.failedToSpawn = failure === "spawn"
-  evidence.initialized = failure === "initialized"
-  expect(evidence.unavailable("v3")).toBeUndefined()
-})
+for (const failure of ["open", "signal", "spawn", "initialized", "overflow", "quoted", "login", "loader"])
+  test(`documented refusal still requires complete uncontaminated evidence: ${failure}`, () => {
+    const evidence = new EngineLaunchEvidence(), cause = "V3 is currently not supported on this system"
+    const extra =
+      failure === "overflow" ? "x".repeat(4096) : failure === "login" ? "\nNot logged in. Run 'kiro-cli login' first." : failure === "loader" ? "\n/lib/libc.so.6: version `GLIBC_2.29' not found" : ""
+    evidence.stderr(Buffer.from((failure === "quoted" ? `diagnostic: ${cause}` : cause) + extra))
+    evidence.exit(1, failure === "signal" ? "SIGTERM" : null)
+    if (failure !== "open") evidence.close()
+    evidence.failedToSpawn = failure === "spawn"
+    evidence.initialized = failure === "initialized"
+    expect(evidence.unavailable("v3")).toBeUndefined()
+  })
 
 test("ACP refusal messages are bounded canonical lines, not arbitrary log quotations", () => {
   const cause = "V3 is currently not supported on this system"
@@ -78,10 +80,12 @@ test("login challenge advertisement alone is not an unauthenticated initialize s
   expect(isUnauthenticatedInitialize({ ...base, agentCapabilities: { ...base.agentCapabilities, auth: [] } })).toBe(false)
 })
 
-for (const prerequisite of ["kiro-cli: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found\n", "Not logged in. Run 'kiro-cli login'\n"]) for (const engine of ["v2", "v3"] as const) test(`a prerequisite failure vetoes an exit-2 flag rejection: ${engine} ${prerequisite.slice(0, 12)}`, () => {
-  const evidence = new EngineLaunchEvidence()
-  evidence.stderr(Buffer.from(prerequisite + "error: unexpected argument '--agent-engine' found\n"))
-  evidence.exit(2, null); evidence.close()
-  expect(evidence.prerequisiteFailure()).toBe(true)
-  expect(evidence.rejection(engine)).toBeUndefined()
-})
+for (const prerequisite of ["kiro-cli: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found\n", "Not logged in. Run 'kiro-cli login'\n"])
+  for (const engine of ["v2", "v3"] as const)
+    test(`a prerequisite failure vetoes an exit-2 flag rejection: ${engine} ${prerequisite.slice(0, 12)}`, () => {
+      const evidence = new EngineLaunchEvidence()
+      evidence.stderr(Buffer.from(prerequisite + "error: unexpected argument '--agent-engine' found\n"))
+      evidence.exit(2, null); evidence.close()
+      expect(evidence.prerequisiteFailure()).toBe(true)
+      expect(evidence.rejection(engine)).toBeUndefined()
+    })

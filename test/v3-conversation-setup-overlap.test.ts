@@ -20,7 +20,10 @@ test("an unconfirmed bridge in one conversation does not serialize another conve
     pending.p.reply(pending.m.id, { sessionId: "held-A", modes: { currentModeId: mode }, configOptions: [{ id: "mode", currentValue: mode }, ...v3ConfigOptions()] })
   }
   const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
-  const options = { tools: [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }], prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "hello" }] }] }
+  const options = {
+    tools: [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }],
+    prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "hello" }] }]
+  }
   const first = model.doStream({ ...options, headers: { "x-session-affinity": "A" } })
   try {
     await deadline(entered)

@@ -15,7 +15,8 @@ for (const reason of ["abort", "timeout"] as const) test(`image handoff releases
     if (message.method === "session/prompt") { process.reply(message.id, { stopReason: "end_turn" }); return true }
   })
   try {
-    if (reason === "timeout") timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: any, delay?: number, ...args: any[]) => schedule(callback, delay === 5000 ? 1 : delay, ...args)) as any)
+    if (reason === "timeout")
+      timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: any, delay?: number, ...args: any[]) => schedule(callback, delay === 5000 ? 1 : delay, ...args)) as any)
     const waiting = h.model.doStream({ tools: h.tools, headers: h.headers, prompt: h.history, abortSignal: abort.signal })
     if (reason === "timeout") await expect(deadline(waiting, 1000)).rejects.toThrow("Cancelled prompt did not settle")
     else {

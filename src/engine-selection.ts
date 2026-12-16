@@ -10,7 +10,7 @@ const warningKey = Symbol.for("kiro-acp-ai-provider.engine-fallback-warning")
 const trustWarningKey = Symbol.for("kiro-acp-ai-provider.v3-trust-warning")
 const warningProcess = process as typeof process & { [key: symbol]: unknown }
 
-/** Read executable metadata before startup; unresolved or cwd-relative PATH identity disables cache reuse, never the compatibility check. */
+/** Check identity before startup so uncertain PATH entries cannot reuse cached support. */
 export function kiroCliIdentity(options: ACPClientOptions): string | undefined {
   const env = { ...process.env, ...options.env }
   const paths = (env.PATH ?? "").split(delimiter)
@@ -29,9 +29,11 @@ export function cacheEngineIncompatibility(identity: string | undefined, cause: 
   if (compatibility.size > 32) compatibility.delete(compatibility.keys().next().value!)
 }
 
-/** Read cached executable support before startup; incompatibility refuses, and an unknown identity always rechecks.
- * Unclassified failures are never cached. */
-export async function checkEngineCompatibility(identity: string | undefined, check: () => Promise<void>): Promise<void> {
+/** Check support before startup so unknown identities recheck rather than trust a stale cache. */
+export async function checkEngineCompatibility(
+  identity: string | undefined,
+  check: () => Promise<void>
+): Promise<void> {
   if (!identity) return check()
   let pending = compatibility.get(identity)
   if (!pending) {
@@ -47,21 +49,21 @@ export async function checkEngineCompatibility(identity: string | undefined, che
   if (!result.supported) throw new KiroV3CompatibilityError(result.cause)
 }
 
-/** Read the process warning latch before printing; only the first default-engine fallback emits a warning. */
+/** Latch before printing so concurrent default fallbacks warn only once. */
 export function warnEngineFallback(cause: string): void {
   if (warningProcess[warningKey]) return
   warningProcess[warningKey] = true
   console.warn(`Kiro v3 unavailable: ${cause}; using v2 instead.`)
 }
 
-/** Warn once after successful v3 startup; native v2 selection never consumes the process-wide latch. */
+/** Warn after v3 startup so native v2 cannot consume the process-wide warning. */
 export function warnIgnoredV3Trust(): void {
   if (warningProcess[trustWarningKey]) return
   warningProcess[trustWarningKey] = true
   console.warn('trustAllTools has no effect on v3; engine: "v2" keeps Kiro-native agentless behavior.')
 }
 
-/** Clear process-local compatibility observations without changing the selected engine of any client. */
+/** Reset observations without changing any client's lifetime engine selection. */
 export function resetEngineCompatibility(): void {
   compatibility.clear()
   delete warningProcess[warningKey]

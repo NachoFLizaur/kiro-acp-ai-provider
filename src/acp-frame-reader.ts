@@ -2,12 +2,11 @@ import { EventEmitter } from "node:events"
 import type { Readable } from "node:stream"
 import { KiroACPFrameError } from "./acp-errors"
 
-/** Each ACP input frame is limited to 8 MiB of UTF-8 bytes, excluding LF and including an optional CR. */
+/** The frame byte budget excludes LF but includes an optional CR. */
 export const ACP_MAX_FRAME_BYTES = 8 * 1024 * 1024
 const MAX_QUEUED_BYTES = 4 * ACP_MAX_FRAME_BYTES
 
-/** Charge whole queued buffers before retention; overflow closes the transport and discards queued state.
- * The head stays charged until released; neither pause behavior nor batch mode disables this bound. */
+/** Charge whole buffers before retention so pausing cannot bypass the transport-closing limit. */
 export class ACPFrameReader extends EventEmitter {
   private buffer = Buffer.alloc(0)
   private length = 0
@@ -37,7 +36,9 @@ export class ACPFrameReader extends EventEmitter {
   private readonly read = (value: Buffer | string): void => {
     if (this.closed) return
     const chunk = typeof value === "string" ? Buffer.from(value) : value
-    if (this.queuedBytes + chunk.length > MAX_QUEUED_BYTES) { this.finish(new KiroACPFrameError(MAX_QUEUED_BYTES)); return }
+    if (this.queuedBytes + chunk.length > MAX_QUEUED_BYTES) {
+      this.finish(new KiroACPFrameError(MAX_QUEUED_BYTES)); return
+    }
     this.queuedBytes += chunk.length
     this.chunks.push(chunk)
     this.consume()
@@ -53,7 +54,7 @@ export class ACPFrameReader extends EventEmitter {
       const newline = chunk.indexOf(10, this.offset)
       const end = newline === -1 ? chunk.length : newline
       const length = end - this.offset
-      // Check raw byte length before allocation or decoding; excess bytes terminate the transport, never skip a line.
+      // Check bytes before allocation so overflow terminates transport instead of skipping input.
       if (this.length + length > this.limit) { this.finish(new KiroACPFrameError(this.limit)); return }
       const needed = this.length + length
       if (needed > this.buffer.length) {
@@ -67,7 +68,10 @@ export class ACPFrameReader extends EventEmitter {
       if (this.offset === chunk.length) { this.chunks.shift(); this.queuedBytes -= chunk.length; this.offset = 0 }
       if (newline === -1) continue
       this.deliver()
-      if (!this.closed && (++this.frames >= this.batchSize || (this.batchSize !== Infinity && this.frameBytes >= 65536))) {
+      if (
+        !this.closed &&
+        (++this.frames >= this.batchSize || (this.batchSize !== Infinity && this.frameBytes >= 65536))
+      ) {
         this.input.pause()
         this.pending = setImmediate(() => {
           this.pending = undefined

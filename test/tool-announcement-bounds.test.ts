@@ -122,7 +122,11 @@ isolated("a resumed tool segment shares its native turn's announcement budget", 
     const lane = Reflect.get(model, "sessionToolsFiles").get(sid)
     router.route({ callId: "host", toolName: "echo", args: {}, laneId: lane.filePath, laneGeneration: lane.generation })
     for await (const _ of first.stream) {}
-    const resumed = await model.doStream({ tools, headers, prompt: [{ role: "tool", content: [{ type: "tool-result", toolCallId: "host", toolName: "echo", output: { type: "text", value: "ok" } }] }] })
+    const resumed = await model.doStream({
+      tools,
+      headers,
+      prompt: [{ role: "tool", content: [{ type: "tool-result", toolCallId: "host", toolName: "echo", output: { type: "text", value: "ok" } }] }]
+    })
     const reading = (async () => { for await (const _ of resumed.stream) {} })()
     void reading.catch(() => {})
     announce(4095); announce(4096)

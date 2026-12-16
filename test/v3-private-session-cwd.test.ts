@@ -14,7 +14,11 @@ test("v3 reuses a private workspace session directory while bridge cwd and stora
   process.env.XDG_DATA_HOME = data
   const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
   let clone: ReturnType<typeof h.client.clone> | undefined
-  const options = { headers: { "x-session-affinity": "private" }, tools: [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }], prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "query" }] }] }
+  const options = {
+    headers: { "x-session-affinity": "private" },
+    tools: [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }],
+    prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "query" }] }]
+  }
   try {
     for await (const _ of (await model.doStream(options)).stream) {}
     const first = h.processes[0]!.messages.find(m => m.method === "session/prompt").params.sessionId

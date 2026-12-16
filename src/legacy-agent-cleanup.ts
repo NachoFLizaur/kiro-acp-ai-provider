@@ -17,8 +17,12 @@ const DEFAULT_PROMPTS = new Set([
   "8a89a7e5e9a27967f1dcc86049632678a2c5b43622e04a9d77cb9f6ac3081346",
 ])
 const FILENAME = /^([a-zA-Z0-9_-]+-[a-f0-9]{8})\.json(?:\.bak|\.[0-9]+\.[a-f0-9]{8}\.tmp)?$/
-function record(value: unknown): value is Record<string, any> { return typeof value === "object" && value !== null && !Array.isArray(value) }
-function keys(value: Record<string, unknown>, expected: string[]): boolean { return Object.keys(value).sort().join() === [...expected].sort().join() }
+function record(value: unknown): value is Record<string, any> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+function keys(value: Record<string, unknown>, expected: string[]): boolean {
+  return Object.keys(value).sort().join() === [...expected].sort().join()
+}
 function equal(a: unknown, b: unknown): boolean {
   if (record(a) && record(b)) return keys(a, Object.keys(b)) && Object.keys(b).every(key => equal(a[key], b[key]))
   if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((item, i) => equal(item, b[i]))
@@ -29,9 +33,11 @@ function historical(config: unknown, name: string, cwd: string): boolean {
   const required = ["name", "tools", "allowedTools", "includeMcpJson", "mcpServers", "prompt"]
   const optional = ["model", "permissions", "kiroUpgrade"].filter(key => Object.hasOwn(config, key))
   if (!keys(config, [...required, ...optional]) || config.name !== name || config.includeMcpJson !== false ||
-    typeof config.prompt !== "string" || !DEFAULT_PROMPTS.has(createHash("sha256").update(config.prompt).digest("hex")) ||
+    typeof config.prompt !== "string" ||
+    !DEFAULT_PROMPTS.has(createHash("sha256").update(config.prompt).digest("hex")) ||
     (Object.hasOwn(config, "model") && (typeof config.model !== "string" || !config.model))) return false
-  if (!Array.isArray(config.tools) || !equal(config.tools, config.allowedTools) || !record(config.mcpServers)) return false
+  if (!Array.isArray(config.tools) || !equal(config.tools, config.allowedTools) || !record(config.mcpServers))
+    return false
   let server: string | undefined
   if (config.tools.length === 0) {
     if (!keys(config.mcpServers, [])) return false
@@ -46,19 +52,26 @@ function historical(config: unknown, name: string, cwd: string): boolean {
     const args = entry.args
     if ((args.length !== 3 && args.length !== 5) || !args.every((arg: unknown) => typeof arg === "string") ||
       !isAbsolute(args[0]) || !/^mcp-bridge(?:-[a-f0-9]{64})?\.(?:mjs|js)$/.test(basename(args[0])) ||
-      args[1] !== "--tools" || !isAbsolute(args[2]) || !/^tools-[a-f0-9]{8}(?:-[a-f0-9]{8})?\.json$/.test(basename(args[2])) ||
+      args[1] !== "--tools" ||
+      !isAbsolute(args[2]) ||
+      !/^tools-[a-f0-9]{8}(?:-[a-f0-9]{8})?\.json$/.test(basename(args[2])) ||
       (args.length === 5 && (args[3] !== "--timeout-ms" || !/^[1-9][0-9]*$/.test(args[4])))) return false
     if (server !== getMcpServerName(name, args[2]) || config.tools[0] !== `@${server}`) return false
   }
   if (Object.hasOwn(config, "permissions")) {
     const rules = [...(server ? [{ capability: "mcp", match: [`${server}/*`], effect: "allow" }] : []),
-      { capability: "fs_read", match: ["./**"], effect: "allow" }]
+    { capability: "fs_read", match: ["./**"], effect: "allow" }]
     if (!equal(config.permissions, { rules })) return false
   }
   if (Object.hasOwn(config, "kiroUpgrade")) {
     const upgrade = config.kiroUpgrade
     if (!record(upgrade) || !keys(upgrade, ["revision", "fingerprint", "source"]) ||
-      ![2, 4].includes(upgrade.revision) || ![upgrade.fingerprint, upgrade.source].every(value => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value))) return false
+      ![2, 4].includes(upgrade.revision) ||
+      ![upgrade.fingerprint, upgrade.source].every(
+        value => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value)
+      )
+    )
+      return false
   }
   return true
 }
@@ -66,14 +79,19 @@ function historical(config: unknown, name: string, cwd: string): boolean {
 interface RuntimeFacts { execPath: string; bun: boolean; electron: boolean; sea: boolean }
 function runtimeFacts(): RuntimeFacts {
   let sea = true
-  try { sea = createRequire(import.meta.url)("node:sea").isSea?.() !== false } catch { /* unknown runtime is not plain Node */ }
-  return { execPath: process.execPath, bun: !!process.versions.bun || !!(process as NodeJS.Process & { isBun?: boolean }).isBun,
+  try { sea = createRequire(import.meta.url)("node:sea").isSea?.() !== false } catch {
+    /* unknown runtime is not plain Node */
+  }
+  return {
+    execPath: process.execPath,
+    bun: !!process.versions.bun || !!(process as NodeJS.Process & { isBun?: boolean }).isBun,
     electron: !!process.versions.electron, sea }
 }
 
-/** Only a positively identified plain Node may receive -e. Otherwise search absolute PATH entries outside the workspace; no runtime means no deletion. Facts are read before spawning, never inferred from the SDK's host name. */
+/** Identify plain Node before spawn so bundled runtimes never receive cleanup code via -e. */
 export function removalRuntime(workspace: string, facts: RuntimeFacts = runtimeFacts()): string {
-  if (!facts.bun && !facts.electron && !facts.sea && /^node(?:\.exe)?$/i.test(basename(facts.execPath))) return facts.execPath
+  if (!facts.bun && !facts.electron && !facts.sea && /^node(?:\.exe)?$/i.test(basename(facts.execPath)))
+    return facts.execPath
   for (const directory of (process.env.PATH ?? "").split(delimiter)) {
     if (!isAbsolute(directory)) continue
     try {
@@ -100,7 +118,7 @@ for (const file of batch.files) {
 }
 `
 
-/** Validate defaults, seven-day age and visible process liveness before deletion. Start the helper in a verified private profile cwd outside the workspace, then chdir to the stdin-supplied target and check its captured identity before relative unlink. Runtime preload variables are cleared. Ambiguity and Windows skip cleanup. */
+/** Check age, defaults and liveness before deletion so ambiguous files remain untouched. */
 export function cleanupLegacyAgentConfigs(cwd: string): void {
   if (process.platform === "win32") return
   const verified: Array<{ fd: number; name: string; dev: number; ino: number; size: number; mtimeMs: number }> = []
@@ -123,13 +141,34 @@ export function cleanupLegacyAgentConfigs(cwd: string): void {
         if (info.mtimeMs >= Date.now() - 7 * 24 * 60 * 60 * 1000) continue
         if (!historical(JSON.parse(readFileSync(fd, "utf8")), name, cwd)) continue
         if (processes === undefined) {
-          try { processes = execFileSync("/bin/ps", ["-axo", "args"], { encoding: "utf8", timeout: 5000, maxBuffer: 16 * 1024 * 1024 }) } catch { return }
+          try {
+            processes = execFileSync("/bin/ps", ["-axo", "args"], {
+              encoding: "utf8",
+              timeout: 5000,
+              maxBuffer: 16 * 1024 * 1024
+            })
+          } catch {
+            return
+          }
         }
         if (new RegExp(`(?:^|\\s)--agent(?:\\s+|=)["']?${name}(?=["'\\s]|$)`).test(processes)) continue
         const currentKiro = lstatSync(kiro), currentAgents = lstatSync(originalAgents)
-        if (!currentKiro.isDirectory() || !currentAgents.isDirectory() || !sameIdentity(kiroInfo, currentKiro) || !sameIdentity(agentsInfo, currentAgents)) continue
+        if (
+          !currentKiro.isDirectory() ||
+          !currentAgents.isDirectory() ||
+          !sameIdentity(kiroInfo, currentKiro) ||
+          !sameIdentity(agentsInfo, currentAgents)
+        )
+          continue
         const current = lstatSync(path), opened = fstatSync(fd)
-        if (!current.isFile() || !sameIdentity(info, current) || !sameIdentity(info, opened) || opened.mtimeMs !== info.mtimeMs || opened.size !== info.size) continue
+        if (
+          !current.isFile() ||
+          !sameIdentity(info, current) ||
+          !sameIdentity(info, opened) ||
+          opened.mtimeMs !== info.mtimeMs ||
+          opened.size !== info.size
+        )
+          continue
         verified.push({ fd, name: entry, dev: info.dev, ino: info.ino, size: info.size, mtimeMs: info.mtimeMs })
         fd = undefined
       } catch { /* leave ambiguous or changed files alone */ }
@@ -142,12 +181,18 @@ export function cleanupLegacyAgentConfigs(cwd: string): void {
         launch.verify()
         execFileSync(node, ["--input-type=commonjs", "-e", REMOVE_VERIFIED], {
           cwd: launch.directory,
-          input: JSON.stringify({ target: agents, directory: { dev: agentsInfo.dev, ino: agentsInfo.ino }, files: verified.map(({ fd, ...file }) => file) }),
+          input: JSON.stringify({
+            target: agents,
+            directory: { dev: agentsInfo.dev, ino: agentsInfo.ino },
+            files: verified.map(({ fd, ...file }) => file)
+          }),
           env: { ...process.env, NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: "" },
           stdio: ["pipe", "ignore", "ignore"], timeout: 5000,
         })
       } finally { launch.cleanup() }
     }
   } catch { /* cleanup must never prevent startup */ }
-  finally { for (const file of verified) { try { closeSync(file.fd) } catch { /* already closed */ } } }
+  finally {
+    for (const file of verified) { try { closeSync(file.fd) } catch { /* already closed */ } }
+  }
 }

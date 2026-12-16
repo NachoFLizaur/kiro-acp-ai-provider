@@ -7,7 +7,7 @@ function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
   return Object.entries(env).findLast(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
 }
 
-/** Resolve only explicit absolute PATH entries before spawn, never implicit cwd or relative PATH. Canonical aliases of cwd are excluded. Windows uses executable PATHEXT entries; unsafe cmd expansion characters refuse that candidate. No process is launched during resolution. */
+/** Resolve outside cwd before spawn so implicit or relative PATH cannot run workspace code. */
 export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excludedCwd: string): string {
   const windows = process.platform === "win32"
   const excluded = realpathSync.native(excludedCwd)
@@ -22,7 +22,9 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excludedCwd: strin
       if (same(directory)) continue
       const files = windows ? readdirSync(directory) : undefined
       for (const extension of extensions) {
-        const name = windows ? files!.find(file => file.toLowerCase() === `kiro-cli${extension}`.toLowerCase()) : "kiro-cli"
+        const name = windows
+          ? files!.find(file => file.toLowerCase() === `kiro-cli${extension}`.toLowerCase())
+          : "kiro-cli"
         if (!name) continue
         try {
           const path = realpathSync.native(join(directory, name))
@@ -34,13 +36,15 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excludedCwd: strin
       }
     } catch { /* missing or unreadable PATH entries are not candidates */ }
   }
-  throw Object.assign(new Error("No kiro-cli executable on an absolute PATH entry outside the current directory"), { code: "ENOENT" })
+  throw Object.assign(new Error("No kiro-cli executable on an absolute PATH entry outside the current directory"), {
+    code: "ENOENT"
+  })
 }
 
-/** Read the neutral probe cwd before spawning; auth/version probes never need the host workspace. */
+/** Use neutral cwd before probes so auth/version checks cannot inherit workspace config. */
 export function neutralKiroCwd(): string { return realpathSync.native(tmpdir()) }
 
-/** Copy the already-merged environment, then force the Windows search guard, including case aliases. Script paths are quoted as one cmd token; expansion characters were excluded during resolution. Native executables use no shell. */
+/** Force Windows' search guard before spawn so executable lookup cannot fall back to cwd. */
 export function kiroLaunch(executable: string, environment: NodeJS.ProcessEnv = process.env) {
   const env: NodeJS.ProcessEnv = { ...environment }
   const windows = process.platform === "win32"
@@ -51,6 +55,10 @@ export function kiroLaunch(executable: string, environment: NodeJS.ProcessEnv = 
   const script = windows && /\.(?:cmd|bat)$/i.test(executable)
   const comspec = process.env.ComSpec ?? process.env.COMSPEC
   const systemRoot = process.env.SystemRoot
-  const shell = script ? comspec && win32.isAbsolute(comspec) ? comspec : win32.join(systemRoot && win32.isAbsolute(systemRoot) ? systemRoot : "C:\\Windows", "System32", "cmd.exe") : false
+  const shell = script
+    ? comspec && win32.isAbsolute(comspec)
+      ? comspec
+      : win32.join(systemRoot && win32.isAbsolute(systemRoot) ? systemRoot : "C:\\Windows", "System32", "cmd.exe")
+    : false
   return { command: script ? `"${executable}"` : executable, env, shell, windowsHide: true }
 }

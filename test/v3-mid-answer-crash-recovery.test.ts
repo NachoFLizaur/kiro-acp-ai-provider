@@ -18,9 +18,16 @@ for (const restart of ["healthy", "unavailable"] as const) test(`a v3 mid-answer
     }
     const binding = Reflect.get(h.client, "sessionMcpEntries").get(m.params.sessionId)[0], path = binding.args[binding.args.indexOf("--tools") + 1]
     const generation = JSON.parse(readFileSync(path, "utf8")).laneGeneration, server = h.client.getIPCServer()!
-    p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "native-after", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: binding.name } } } })
+    p.notify("session/update", {
+      sessionId: m.params.sessionId,
+      update: { sessionUpdate: "tool_call", toolCallId: "native-after", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: binding.name } } }
+    })
     p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage", usagePercentage: 1 } } } })
-    held = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: "after-crash", toolName: "echo", laneId: path, laneGeneration: generation }) })
+    held = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${server.getSecret()}` },
+      body: JSON.stringify({ callId: "after-crash", toolName: "echo", laneId: path, laneGeneration: generation })
+    })
     void held.then(async response => {
       if ((await response.json() as any).status !== "success") return
       p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: "AFTER" } } })
@@ -46,7 +53,10 @@ for (const restart of ["healthy", "unavailable"] as const) test(`a v3 mid-answer
     for await (const part of (await model.doStream({ headers, tools, prompt })).stream) next.push(part)
     expect(next.filter(part => part.type === "tool-call").map(part => part.toolName)).toEqual(["echo"])
     expect(next.some(part => part.type === "error")).toBe(false)
-    prompt.push({ role: "assistant", content: [{ type: "tool-call", toolCallId: "after-crash", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "after-crash", toolName: "echo", output: { type: "text", value: "host result" } }] })
+    prompt.push(
+      { role: "assistant", content: [{ type: "tool-call", toolCallId: "after-crash", toolName: "echo", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "after-crash", toolName: "echo", output: { type: "text", value: "host result" } }] }
+    )
     const final: any[] = []
     for await (const part of (await model.doStream({ headers, tools, prompt })).stream) final.push(part)
     expect(final.some(part => part.type === "error")).toBe(false)

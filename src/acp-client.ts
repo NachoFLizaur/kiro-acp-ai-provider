@@ -25,14 +25,32 @@ import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { embeddedBridge } from "./bridge-launch"
-import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed, preserveLostPrompts } from "./client-failure"
+import {
+  consumeLostPrompt,
+  forgetLostPrompts,
+  hasLostProcess,
+  processFailed,
+  preserveLostPrompts
+} from "./client-failure"
 import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./client-tools"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
-import { checkEngineCompatibility, kiroCliIdentity, warnEngineFallback, cacheEngineIncompatibility, warnIgnoredV3Trust } from "./engine-selection"
-import { EngineLaunchEvidence, KiroV2CompatibilityError, documentedEngineRefusal, isEnginePrerequisiteFailure, isUnauthenticatedInitialize } from "./engine-startup"
+import {
+  checkEngineCompatibility,
+  kiroCliIdentity,
+  warnEngineFallback,
+  cacheEngineIncompatibility,
+  warnIgnoredV3Trust
+} from "./engine-selection"
+import {
+  EngineLaunchEvidence,
+  KiroV2CompatibilityError,
+  documentedEngineRefusal,
+  isEnginePrerequisiteFailure,
+  isUnauthenticatedInitialize
+} from "./engine-startup"
 import { V3SessionRegistry, type V3SessionEntry } from "./v3-session-registry"
 import type { V3SessionCause } from "./acp-errors"
 import { inlineAgentId } from "./kiro-engine"
@@ -73,8 +91,8 @@ export interface SessionConfigOption {
   id: string
   currentValue: string
   options?: Array<{ value: string; name?: string; description?: string; _meta?: { kiro?: {
-    hasEffort?: boolean; effortLevels?: string[]; defaultEffortLevel?: string; [key: string]: unknown
-  }; [key: string]: unknown } }>
+        hasEffort?: boolean; effortLevels?: string[]; defaultEffortLevel?: string; [key: string]: unknown
+      }; [key: string]: unknown } }>
   [key: string]: unknown
 }
 
@@ -173,7 +191,7 @@ export interface ACPClientOptions {
   trustAllTools?: boolean
   env?: Record<string, string>
   agentPrompt?: string
-  /** On v3, may only narrow a valid own-bridge one-time approval; v2 own-bridge requests bypass this callback. */
+  /** Only v3 uses this hook to narrow an otherwise valid one-time approval. */
   onPermission?: (request: PermissionRequest) => PermissionDecision
   onUpdate?: (sessionId: string, update: SessionUpdate) => void
   onExtension?: (method: string, params: Record<string, unknown>) => void
@@ -183,7 +201,7 @@ export interface ACPClientOptions {
   /** Internal marker for the toolless catalogue agent identity.
    * @internal */
   privateSessionCwd?: boolean
-  /** Observe bridge-call cancellation on either engine; cloned clients retain this optional hook. */
+  /** Cloned clients retain this cancellation hook on either engine. */
   onToolCallCancelled?: (callId: string) => void
   /** Observe client-owned clear rebinding, independent of request-model lifetime.
    * @internal */
@@ -388,7 +406,10 @@ export class ACPClient {
   private readlineClosed = true
   private nextId = 0
   private readonly pending = new Map<number, PendingRequest>()
-  private readonly rpcFailures = new WeakMap<KiroACPError, { method: string; process: WeakRef<childProcess.ChildProcess>; message?: string }>()
+  private readonly rpcFailures = new WeakMap<
+    KiroACPError,
+    { method: string; process: WeakRef<childProcess.ChildProcess>; message?: string }
+  >()
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
   private logDirectory?: string
@@ -462,8 +483,12 @@ export class ACPClient {
       timeoutMs: this.limits.bridgeMs,
     })
     entry.args.splice(3, 0, "--cwd", this.options.cwd)
-    if (this.bridgeVerificationStub) entry.args.unshift("--input-type=module", "-e", this.bridgeVerificationStub, "--", "-")
-    const env = ["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS"].map(name => ({ name, value: "" }))
+    if (this.bridgeVerificationStub)
+      entry.args.unshift("--input-type=module", "-e", this.bridgeVerificationStub, "--", "-")
+    const env = ["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS"].map(name => ({
+      name,
+      value: ""
+    }))
     return [{ name: getMcpServerName(this.agentName, toolsFilePath), command: entry.command, args: entry.args, env }]
   }
 
@@ -487,9 +512,12 @@ export class ACPClient {
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
     registerRetirementOwner(this, {
       cwd: options.cwd, enabled: () => engineFor(this).scopedTools, registry: this.v3Sessions,
-      ipc: () => this.ipcServer, bridgePath: id => this.sessionBridgePaths.get(id), hasPrompt: id => this.promptTokens.has(id),
+      ipc: () => this.ipcServer,
+      bridgePath: id => this.sessionBridgePaths.get(id),
+      hasPrompt: id => this.promptTokens.has(id),
       running: () => this.running, request: (method, params) => this.sendRequest(method, params, 5000),
-      notify: (method, params) => this.sendNotification(method, params), reject: (id, error) => this.rejectSessionRequests(id, error),
+      notify: (method, params) => this.sendNotification(method, params),
+      reject: (id, error) => this.rejectSessionRequests(id, error),
       forget: id => this.forgetSession(id), removeTools: path => this.removeSessionToolsFile(path),
     })
   }
@@ -498,7 +526,7 @@ export class ACPClient {
     return this.limits
   }
 
-  /** Report a detached main-client status; ready requires successful startup and fallbackReason records a successful default fallback. */
+  /** Main-client readiness does not authorize any session's tools. */
   getEngineStatus(): KiroEngineStatus {
     return { engine: engineFor(this).id, selection: this.engineSelection, ready: this.running && this.startupReady,
       ...(this.fallbackReason === undefined ? {} : { fallbackReason: this.fallbackReason }),
@@ -514,7 +542,9 @@ export class ACPClient {
     this.startupReady = false
     await this.agentTeardown
     if (this.process && !await this.terminateProcess(this.process, false)) {
-      throw new KiroACPConnectionError("Previous kiro-cli did not close after SIGKILL; refusing to start another process")
+      throw new KiroACPConnectionError(
+        "Previous kiro-cli did not close after SIGKILL; refusing to start another process"
+      )
     }
     this.agentFailure = undefined
     if (hasLostProcess(this)) await this.ipcServer?.stop()
@@ -536,10 +566,11 @@ export class ACPClient {
         return initialized
       } catch (error) {
         if (error instanceof KiroV3CompatibilityError) cacheEngineIncompatibility(identity, error.compatibilityCause)
-        // Read construction selection and the lifetime latch before cleanup; explicit or committed clients cannot downgrade.
+        // Check before cleanup so explicit or committed clients cannot downgrade.
         const fallback = error instanceof KiroV3CompatibilityError && !this.explicitEngine && !this.engineCommitted
           ? error.compatibilityCause : undefined
-        const cleanup = () => this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.stop())
+        const cleanup = () =>
+          this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.stop())
         if (fallback !== undefined) await preserveLostPrompts(this, cleanup)
         else await cleanup()
         if (fallback !== undefined) {
@@ -553,8 +584,11 @@ export class ACPClient {
           } catch (fallbackError) {
             await this.stop()
             bindEngine(this, selected)
-            if (fallbackError instanceof KiroV2CompatibilityError) throw new KiroACPError(`No supported Kiro engine: v3: ${fallback}; v2: ${fallbackError.compatibilityCause}`, -1,
-              { reason: "engines-unavailable", v3Cause: fallback, v2Cause: fallbackError.compatibilityCause })
+            if (fallbackError instanceof KiroV2CompatibilityError)
+              throw new KiroACPError(
+                `No supported Kiro engine: v3: ${fallback}; v2: ${fallbackError.compatibilityCause}`,
+                -1,
+                { reason: "engines-unavailable", v3Cause: fallback, v2Cause: fallbackError.compatibilityCause })
             throw fallbackError
           }
         }
@@ -568,8 +602,12 @@ export class ACPClient {
       this.startupReady = true
       return initialized
     } catch (error) {
-      const refusal = this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn && !evidence.prerequisiteFailure()
-        ? documentedEngineRefusal("v2", this.rpcFailures.get(error)?.message) : undefined
+      const refusal =
+        this.isStartupRPCFailure(error, "initialize") &&
+          !evidence.initialized &&
+          !evidence.failedToSpawn &&
+          !evidence.prerequisiteFailure()
+          ? documentedEngineRefusal("v2", this.rpcFailures.get(error)?.message) : undefined
       if (refusal) { await this.stop(); throw new KiroV2CompatibilityError(refusal) }
       if (!(error instanceof KiroACPConnectionError)) throw error
       await this.waitForLaunchClose(evidence)
@@ -595,11 +633,23 @@ export class ACPClient {
     const evidence = new EngineLaunchEvidence()
     try { return await this.startProcess(toolsFilePath, true, evidence) }
     catch (error) {
-      if (isKiroNotLoggedInError(error) || isEnginePrerequisiteFailure(error instanceof Error ? error.message : undefined) || evidence.prerequisiteFailure()) throw error
-      const refusal = this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn ? documentedEngineRefusal("v3", this.rpcFailures.get(error)?.message) : undefined
+      if (
+        isKiroNotLoggedInError(error) ||
+        isEnginePrerequisiteFailure(error instanceof Error ? error.message : undefined) ||
+        evidence.prerequisiteFailure()
+      )
+        throw error
+      const refusal =
+        this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn
+          ? documentedEngineRefusal("v3", this.rpcFailures.get(error)?.message)
+          : undefined
       if (refusal) throw new KiroV3CompatibilityError(refusal)
       if (this.isStartupRPCFailure(error, "initialize") && !evidence.initialized && !evidence.failedToSpawn &&
-        (error.code === -32601 || error.code === -32602)) throw new KiroV3CompatibilityError(`unsupported session operation: ${error.code === -32601 ? "initialize missing" : "initialize parameters rejected"}`)
+        (error.code === -32601 || error.code === -32602)
+      )
+        throw new KiroV3CompatibilityError(
+          `unsupported session operation: ${error.code === -32601 ? "initialize missing" : "initialize parameters rejected"}`
+        )
       if (error instanceof KiroACPConnectionError) {
         await this.waitForLaunchClose(evidence)
         const unavailable = evidence.unavailable("v3")
@@ -612,7 +662,7 @@ export class ACPClient {
   }
 
   private async waitForLaunchClose(evidence: EngineLaunchEvidence | undefined): Promise<void> {
-    /* Wait at most one second for complete launch stderr; the captured evidence, never error-message wording, decides classification afterward. */
+    // Only captured launch evidence, not error wording, can authorize fallback after this wait.
     if (!evidence || evidence.failedToSpawn || evidence.initialized) return
     await new Promise<void>(resolve => {
       const timer = setTimeout(resolve, PROCESS_CLOSE_TIMEOUT_MS)
@@ -620,7 +670,7 @@ export class ACPClient {
     })
   }
 
-  // Detach the incoming file's ownership before teardown and restore it afterward; its bytes survive for the next request.
+  // Detach ownership before teardown so the incoming file survives for the next request.
   // Without an incoming path, teardown is unchanged.
   private async preserveStartupTools(path: string | undefined, teardown: () => Promise<void>): Promise<void> {
     const sessionFile = path ? this.sessionToolsFiles.delete(path) : false
@@ -633,7 +683,11 @@ export class ACPClient {
     }
   }
 
-  private async startProcess(toolsFilePath: string | undefined, pinEngine: boolean, evidence = new EngineLaunchEvidence()): Promise<InitializeResult> {
+  private async startProcess(
+    toolsFilePath: string | undefined,
+    pinEngine: boolean,
+    evidence = new EngineLaunchEvidence()
+  ): Promise<InitializeResult> {
     this.stderrBuffer = ""
     this.kiroVersion = "unknown"
 
@@ -653,10 +707,15 @@ export class ACPClient {
       ...(engineFor(this).scopedTools ? {
         laneOwner: (sessionId: string) => {
           const entry = this.v3Sessions.get(sessionId), laneId = this.sessionBridgePaths.get(sessionId)
-          return this.ipcServer === server && this.sessionUsable(sessionId, "tool") && entry?.serverName && laneId && entry.bridgeGeneration !== undefined
+          return this.ipcServer === server &&
+            this.sessionUsable(sessionId, "tool") &&
+            entry?.serverName &&
+            laneId &&
+            entry.bridgeGeneration !== undefined
             ? { serverName: entry.serverName, laneId, generation: entry.bridgeGeneration } : undefined
         },
-        canDeliverResult: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => this.ipcServer === server && this.bridgeCallUsable(call),
+        canDeliverResult: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) =>
+          this.ipcServer === server && this.bridgeCallUsable(call),
         retiredCallIds: this.retiredToolCalls,
       } : {}),
     })
@@ -666,8 +725,9 @@ export class ACPClient {
       if (this.ipcServer !== server) return
       for (const [sessionId, owned] of this.sessionBridgePaths) {
         if (owned !== path) continue
-        // Compare cached generation before invalidation; provably stale closes are ignored and missing proof fails closed.
-        const current = this.v3Sessions.get(sessionId)?.bridgeGeneration ?? server.getLaneRouter().getLaneGeneration(path)
+        // Check generation before invalidation so only proven stale closes are ignored.
+        const current =
+          this.v3Sessions.get(sessionId)?.bridgeGeneration ?? server.getLaneRouter().getLaneGeneration(path)
         if (generation !== undefined && current !== undefined && generation !== current) continue
         this.invalidateSession(sessionId, "bridge-disconnected")
       }
@@ -705,7 +765,9 @@ export class ACPClient {
       delete env.KIRO_TEST_SETTINGS_PATH
     }
     let launch: ReturnType<typeof kiroLaunch>
-    try { launch = kiroLaunch(resolveKiroExecutable(env, this.options.cwd), env as Record<string, string>) } catch (error) {
+    try {
+      launch = kiroLaunch(resolveKiroExecutable(env, this.options.cwd), env as Record<string, string>)
+    } catch (error) {
       await this.stop()
       throw new KiroACPConnectionError((error as Error).message)
     }
@@ -718,12 +780,12 @@ export class ACPClient {
       ...launchOptions,
     })
     this.processClosed = new Promise(resolve => { proc.once("close", () => {
-      this.closedProcesses.add(proc)
-      evidence.close()
-      processDirectory?.cleanup()
-      if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
-      resolve()
-    }) })
+        this.closedProcesses.add(proc)
+        evidence.close()
+        processDirectory?.cleanup()
+        if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
+        resolve()
+      }) })
 
     this.running = true
 
@@ -745,13 +807,24 @@ export class ACPClient {
       const unexpected = this.running
       if (unexpected) processFailed(this, true)
       this.running = false
-      if (unexpected || engineFor(this).scopedTools) for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()])) this.cancelSessionCalls(sessionId)
+      if (unexpected || engineFor(this).scopedTools)
+        for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()]))
+          this.cancelSessionCalls(sessionId)
 
       const rejectPending = () => {
         if (this.process !== proc) return
-        if (unexpected) processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
+        if (unexpected)
+          processFailed(
+            this,
+            true,
+            [...this.pending.values()].flatMap(request =>
+              request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []
+            )
+          )
         for (const [id, pending] of this.pending) {
-          const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
+          const detail = (pending.method === "initialize" || pending.method === "session/new")
+            ? this.formatRecentStderr()
+            : ""
           pending.reject(
             new KiroACPConnectionError(
               `Process exited (code=${code}, signal=${signal}) while waiting for ${pending.method}${detail}`,
@@ -774,18 +847,37 @@ export class ACPClient {
       processDirectory?.cleanup()
       if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
       if (this.process !== proc) return
-      processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
+      processFailed(
+        this,
+        true,
+        [...this.pending.values()].flatMap(request =>
+          request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []
+        )
+      )
       this.running = false
-      for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()])) this.cancelSessionCalls(sessionId)
+      for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()]))
+        this.cancelSessionCalls(sessionId)
       for (const [id, pending] of this.pending) {
-        const detail = (pending.method === "initialize" || pending.method === "session/new") ? this.formatRecentStderr() : ""
+        const detail = (pending.method === "initialize" || pending.method === "session/new")
+          ? this.formatRecentStderr()
+          : ""
         pending.reject(new KiroACPConnectionError(`Process error: ${err.message}${detail}`))
         clearTimeout(pending.timer ?? undefined)
         this.pending.delete(id)
       }
     })
 
-    const reader = this.readline = new ACPFrameReader(proc.stdout!, line => { if (this.process === proc) this.handleLine(line) }, error => { if (this.process === proc) this.failInputTransport(error) }, undefined, 64)
+    const reader = this.readline = new ACPFrameReader(
+      proc.stdout!,
+      line => {
+        if (this.process === proc) this.handleLine(line)
+      },
+      error => {
+        if (this.process === proc) this.failInputTransport(error)
+      },
+      undefined,
+      64
+    )
     let readerClosed = false
     this.readlineClosed = false
     reader.once("close", () => { readerClosed = true; if (this.process === proc) this.readlineClosed = true })
@@ -833,7 +925,7 @@ export class ACPClient {
   }
 
   private async checkV3Compatibility(): Promise<void> {
-    // Read scoped probe evidence before exposing sessions; missing, foreign or overflowing observations refuse startup.
+    // Check scoped evidence before exposure so incomplete or foreign probes refuse startup.
     const options = { ...this.sessionOptions(), agent: undefined, agentPrompt: undefined }
     let sessionId: string | undefined
     const observations: Array<{ sessionId: string; cause?: string }> = []
@@ -851,7 +943,11 @@ export class ACPClient {
         return entry.source === "builtin" && (entry.tag === "load_resource" || entry.tag === "tool_call")
       })
       const cause = method === "_kiro/customAgent/not_found" ? "inline agent ignored: custom agent not found" :
-        !Array.isArray(tags) ? "inline agent ignored: malformed probe tools" : !valid ? "inline agent ignored: unexpected probe tools" : undefined
+        !Array.isArray(tags)
+          ? "inline agent ignored: malformed probe tools"
+          : !valid
+            ? "inline agent ignored: unexpected probe tools"
+            : undefined
       const bytes = Buffer.byteLength(params.sessionId) + (cause?.length ?? 0)
       if (observations.length < 64 && observationBytes + bytes <= 65536) {
         observationBytes += bytes
@@ -861,7 +957,11 @@ export class ACPClient {
       changed()
     }
     try {
-      const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(options, []), INITIALIZE_TIMEOUT_MS)
+      const result = await this.sendRequest(
+        "session/new",
+        engineFor(this).newSessionParams(options, []),
+        INITIALIZE_TIMEOUT_MS
+      )
       const session = result as ACPSession | null
       if (!session || typeof session.sessionId !== "string" || !session.sessionId) {
         throw new KiroV3CompatibilityError("malformed probe reply")
@@ -873,16 +973,26 @@ export class ACPClient {
       }
       const refused = observations.find(observation => observation.sessionId === sessionId && observation.cause)
       if (refused?.cause) throw new KiroV3CompatibilityError(refused.cause)
-      if (session.modes.currentModeId !== inlineAgentId(options)) throw new KiroV3CompatibilityError(`inline agent ignored: ${session.modes.currentModeId === "vibe" ? "vibe mode" : "foreign mode"}`)
+      if (session.modes.currentModeId !== inlineAgentId(options))
+        throw new KiroV3CompatibilityError(
+          `inline agent ignored: ${session.modes.currentModeId === "vibe" ? "vibe mode" : "foreign mode"}`
+        )
       try { engineFor(this).checkSessionMode(session, options) }
       catch { throw new KiroV3CompatibilityError("inline agent ignored: config mode mismatch") }
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new KiroACPError("Request timed out after 5000ms: startup tools observation", -1)), 5000)
+        const timer = setTimeout(
+          () => reject(new KiroACPError("Request timed out after 5000ms: startup tools observation", -1)),
+          5000
+        )
         changed = () => {
           const own = observations.filter(observation => observation.sessionId === sessionId)
           if (overflow || own.some(observation => observation.cause)) {
             clearTimeout(timer)
-            reject(overflow ? new KiroACPError("Startup probe notification limit exceeded", -1) : new KiroV3CompatibilityError(own.find(observation => observation.cause)!.cause!))
+            reject(
+              overflow
+                ? new KiroACPError("Startup probe notification limit exceeded", -1)
+                : new KiroV3CompatibilityError(own.find(observation => observation.cause)!.cause!)
+            )
           } else if (own.length) {
             clearTimeout(timer)
             resolve()
@@ -891,11 +1001,21 @@ export class ACPClient {
         changed()
       })
     } catch (error) {
-      const refusal = this.isStartupRPCFailure(error, "session/new") && !isKiroNotLoggedInError(error) && !isEnginePrerequisiteFailure(error.message)
-        ? documentedEngineRefusal("v3", this.rpcFailures.get(error)?.message) : undefined
-      primaryFailure = refusal ? new KiroV3CompatibilityError(refusal) : this.isStartupRPCFailure(error, "session/new") &&
-        !isKiroNotLoggedInError(error) && !isEnginePrerequisiteFailure(error.message) && (error.code === -32601 || error.code === -32602)
-        ? new KiroV3CompatibilityError(`unsupported session operation: ${error.code === -32601 ? "session/new missing" : "inline agent parameters rejected"}`) : error
+      const refusal =
+        this.isStartupRPCFailure(error, "session/new") &&
+          !isKiroNotLoggedInError(error) &&
+          !isEnginePrerequisiteFailure(error.message)
+          ? documentedEngineRefusal("v3", this.rpcFailures.get(error)?.message) : undefined
+      primaryFailure = refusal
+        ? new KiroV3CompatibilityError(refusal)
+        : this.isStartupRPCFailure(error, "session/new") &&
+          !isKiroNotLoggedInError(error) &&
+          !isEnginePrerequisiteFailure(error.message) &&
+          (error.code === -32601 || error.code === -32602)
+          ? new KiroV3CompatibilityError(
+            `unsupported session operation: ${error.code === -32601 ? "session/new missing" : "inline agent parameters rejected"}`
+          )
+          : error
       throw primaryFailure
     } finally {
       this.compatibilityObserver = undefined
@@ -912,21 +1032,7 @@ export class ACPClient {
     }
   }
 
-  /**
-   * Stop the client and release everything it owns.
-   *
-   * Two ordered phases:
-   * 1. Serialize with pending teardown, end stdin for a running child, then
-   *    wait for close. After the grace period, TERM and KILL each get a bounded
-   *    wait. Missing close retains ownership/resources and refuses replacement.
-   * 2. Once closed (or when never started), release IPC, tools, private profile,
-   *    callbacks and pending requests. Retain the preferred session cwd; remove
-   *    only a verified-empty temporary session cwd and never shared parents.
-   *
-   * Repeated calls serialize. After close, repeating release is harmless;
-   * without close, later calls retain ownership and may retry termination.
-   * Each release step is guarded independently.
-   */
+  /** Serialize teardown, retaining ownership and refusing replacement until the child closes. */
   async stop(): Promise<void> {
     const previous = this.agentTeardown
     const graceful = this.running
@@ -940,7 +1046,7 @@ export class ACPClient {
     await teardown
   }
 
-  /** Observe this child's close, not exit, before releasing its resources. TERM/KILL waits are bounded; a missing close retains the child and refuses restart rather than losing ownership. */
+  // Wait for close rather than exit so unread pipes cannot outlive their owned resources.
   private async terminateProcess(proc: ChildProcess, graceful: boolean): Promise<boolean> {
     if (this.closedProcesses.has(proc)) return true
     const wait = (ms: number) => new Promise<boolean>(resolve => {
@@ -1062,13 +1168,23 @@ export class ACPClient {
     let sessionId: string | undefined
     let registration: V3SessionEntry | undefined
     try {
-      const result = await this.sendRequest("session/new", engineFor(this).newSessionParams(this.sessionOptions(), mcpServers))
+      const result = await this.sendRequest(
+        "session/new",
+        engineFor(this).newSessionParams(this.sessionOptions(), mcpServers)
+      )
       const session = result as ACPSession
-      if (!session || typeof session !== "object" || typeof session.sessionId !== "string" || (scoped && !session.sessionId)) {
+      if (
+        !session ||
+        typeof session !== "object" ||
+        typeof session.sessionId !== "string" ||
+        (scoped && !session.sessionId)
+      ) {
         throw new KiroACPError("Invalid response from session/new: missing sessionId", -1)
       }
       sessionId = session.sessionId
-      const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, false, ticket) : undefined
+      const entry = scoped
+        ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, false, ticket)
+        : undefined
       if (!scoped) this.verifySessionAgent(session)
       registration = entry
       if (entry && toolsFilePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, toolsFilePath)
@@ -1107,12 +1223,18 @@ export class ACPClient {
       ? this.mcpEntriesForToolsFile(toolsFilePath)
       : (this.sessionMcpEntries.get(sessionId) ?? [])
     const scoped = engineFor(this).scopedTools
-    const entry = scoped ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, true) : undefined
+    const entry = scoped
+      ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, true)
+      : undefined
     if (entry && effectivePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, effectivePath)
     try {
-      const result = await this.sendRequest("session/load", engineFor(this).loadParams(sessionId, this.sessionOptions(), mcpServers))
+      const result = await this.sendRequest(
+        "session/load",
+        engineFor(this).loadParams(sessionId, this.sessionOptions(), mcpServers)
+      )
       const session = result as ACPSession
-      if (!session || typeof session !== "object") throw new KiroACPError("Invalid response from session/load: expected object", -1)
+      if (!session || typeof session !== "object")
+        throw new KiroACPError("Invalid response from session/load: expected object", -1)
       if (!session.sessionId) session.sessionId = sessionId
       if (scoped && session.sessionId !== sessionId) throw new KiroModeError("registration-conflict")
       if (!scoped) this.verifySessionAgent(session)
@@ -1151,14 +1273,15 @@ export class ACPClient {
     return error
   }
 
-  // Verify the echoed per-launch profile nonce and external names after new/load.
-  // Unknown future built-ins are allowed; external collisions and missing proof
-  // fail closed before a prompt. Agentless clients do not use this guard.
+  // Check the launch nonce and external names before prompting so unproven profiles refuse;
+  // agentless clients bypass this check, and unknown built-ins alone do not refuse.
   private verifySessionAgent(session: ACPSession): void {
     if (this.agentFailure) throw this.agentFailure
     if (!this.options.agent) return
     if (session.modes?.currentModeId !== this.agentName) {
-      throw this.failAgent(`kiro-cli ${this.kiroVersion} did not select the private agent "${this.agentName}" (got "${session.modes?.currentModeId ?? "missing"}"). ${PRIVATE_AGENT_UPDATE_HINT}`)
+      throw this.failAgent(
+        `kiro-cli ${this.kiroVersion} did not select the private agent "${this.agentName}" (got "${session.modes?.currentModeId ?? "missing"}"). ${PRIVATE_AGENT_UPDATE_HINT}`
+      )
     }
     const modes = session.modes.availableModes
     let unexpected: string[] = []
@@ -1166,20 +1289,27 @@ export class ACPClient {
     if (!invalid) {
       const own = modes.filter(mode => mode?.id === this.agentName)
       invalid = !this.agentDescription || own.length !== 1 || own[0]?.description !== this.agentDescription ||
-        modes.some(mode => typeof mode?.id !== "string" || typeof mode.name !== "string") || new Set(modes.map(mode => mode?.id)).size !== modes.length
+        modes.some(mode => typeof mode?.id !== "string" || typeof mode.name !== "string") ||
+        new Set(modes.map(mode => mode?.id)).size !== modes.length
       try {
         const external = externalAgentNames(this.options.cwd)
-        unexpected = modes.filter(mode => mode?.id !== this.agentName && (external.has(mode?.id) || external.has(mode?.name))).map(mode => mode.id)
+        unexpected = modes
+          .filter(mode => mode?.id !== this.agentName && (external.has(mode?.id) || external.has(mode?.name)))
+          .map(mode => mode.id)
       } catch (error) {
-        throw this.failAgent(`kiro-cli ${this.kiroVersion} could not verify external agent inventory: ${(error as Error).message}. ${PRIVATE_AGENT_UPDATE_HINT}`)
+        throw this.failAgent(
+          `kiro-cli ${this.kiroVersion} could not verify external agent inventory: ${(error as Error).message}. ${PRIVATE_AGENT_UPDATE_HINT}`
+        )
       }
     }
     if (invalid || unexpected.length) {
-      throw this.failAgent(`kiro-cli ${this.kiroVersion} did not expose an isolated private agent directory: missing or invalid profile proof, or unexpected mode ids: ${unexpected.length ? unexpected.join(", ") : "none (invalid inventory or private profile nonce)"}. ${PRIVATE_AGENT_UPDATE_HINT}`)
+      throw this.failAgent(
+        `kiro-cli ${this.kiroVersion} did not expose an isolated private agent directory: missing or invalid profile proof, or unexpected mode ids: ${unexpected.length ? unexpected.join(", ") : "none (invalid inventory or private profile nonce)"}. ${PRIVATE_AGENT_UPDATE_HINT}`
+      )
     }
   }
 
-  /** Read cached startup/session/clear state; v2 bypasses, while host work requires a configured agent and no clear in progress.
+  /** Cached v3 state must authorize host work before delivery; v2 bypasses this check.
    * @internal */
   sessionUsable(sessionId: string, action: "prompt" | "tool" | "approve"): boolean {
     if (!engineFor(this).scopedTools) return true
@@ -1202,7 +1332,7 @@ export class ACPClient {
    * @internal */
   getSessionGeneration(sessionId: string): object | undefined { return this.v3Sessions.get(sessionId) }
 
-  /** Recheck cached identity before accepting a delayed action result; replaced registrations always refuse.
+  /** Recheck identity before accepting delayed results so replaced registrations refuse.
    * @internal */
   assertSessionAction(sessionId: string, generation: object | undefined): void {
     if (!engineFor(this).scopedTools) return
@@ -1213,15 +1343,22 @@ export class ACPClient {
   /** Return an idle, ready resident session without reading Kiro or the filesystem.
    * @internal */
   getResidentSession(sessionId: string): ACPSession | undefined {
-    return this.sessionUsable(sessionId, "prompt") && !this.promptTokens.has(sessionId) && !this.clearingSessions.has(sessionId) ? this.v3Sessions.get(sessionId)?.session : undefined
+    return this.sessionUsable(sessionId, "prompt") &&
+      !this.promptTokens.has(sessionId) &&
+      !this.clearingSessions.has(sessionId)
+      ? this.v3Sessions.get(sessionId)?.session
+      : undefined
   }
 
-  /** Refuse a busy v3 turn before any bridge tools-file refresh; legacy sessions retain their existing path.
+  /** Check v3 turn ownership before refresh so busy sessions cannot replace bridge definitions.
    * @internal */
   assertSessionIdle(sessionId: string): void {
-    if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
-    if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
-    if (engineFor(this).scopedTools && this.compactingSessions.has(sessionId)) throw new KiroACPError("Session history is being compacted", -1, { reason: "session-busy" })
+    if (engineFor(this).scopedTools && this.promptTokens.has(sessionId))
+      throw new KiroACPError("Prompt already in progress", -1)
+    if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId))
+      throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
+    if (engineFor(this).scopedTools && this.compactingSessions.has(sessionId))
+      throw new KiroACPError("Session history is being compacted", -1, { reason: "session-busy" })
   }
 
   /** Read the retained tools path only for an idle, ready v3 session.
@@ -1231,27 +1368,37 @@ export class ACPClient {
       ? this.sessionBridgePaths.get(sessionId) : undefined
   }
 
-  /** Bind a ready v3 bridge to its next turn before routing; unknown sessions or paths refuse without file access.
+  /** Cached readiness and path ownership must authorize v3 binding before routing.
    * @internal */
   bindBridgeGeneration(sessionId: string, generation: string): void {
     if (!engineFor(this).scopedTools) return
     this.assertSessionMode(sessionId)
-    if (!this.sessionBridgePaths.has(sessionId) || typeof generation !== "string" || !generation) throw new KiroModeError("own-tools-missing")
+    if (!this.sessionBridgePaths.has(sessionId) || typeof generation !== "string" || !generation)
+      throw new KiroModeError("own-tools-missing")
     this.v3Sessions.get(sessionId)!.bridgeGeneration = generation
   }
 
   /** Read the same retired-call cache even while the IPC transport is stopped.
    * @internal */
   hasRetiredToolCall(callId: string): boolean {
-    return engineFor(this).scopedTools ? this.retiredToolCalls?.has(callId) === true : this.ipcServer?.hasRetiredCall(callId) === true
+    return engineFor(this).scopedTools
+      ? this.retiredToolCalls?.has(callId) === true
+      : this.ipcServer?.hasRetiredCall(callId) === true
   }
 
-  // Read cached registry, bridge ownership and generation before IPC delivery; missing proof refuses. Only v3 installs this hook.
+  // Recheck cached ownership before v3 IPC delivery so missing or changed proof refuses.
   private bridgeCallUsable(call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">): boolean {
-    if (typeof call.laneId !== "string" || typeof call.laneGeneration !== "string" || !call.laneId || !call.laneGeneration) return false
+    if (
+      typeof call.laneId !== "string" ||
+      typeof call.laneGeneration !== "string" ||
+      !call.laneId ||
+      !call.laneGeneration
+    )
+      return false
     const sessionId = [...this.sessionBridgePaths].find(([, path]) => path === call.laneId)?.[0]
     if (!sessionId || !this.sessionUsable(sessionId, "tool")) return false
-    const generation = this.v3Sessions.get(sessionId)?.bridgeGeneration ?? this.ipcServer?.getLaneRouter().getLaneGeneration(call.laneId)
+    const generation =
+      this.v3Sessions.get(sessionId)?.bridgeGeneration ?? this.ipcServer?.getLaneRouter().getLaneGeneration(call.laneId)
     return generation !== undefined && generation === call.laneGeneration
   }
 
@@ -1270,7 +1417,10 @@ export class ACPClient {
 
   /** Close a registered v3 session and forget its local state, even when Kiro refuses the close. */
   async closeSession(sessionId: string): Promise<void> {
-    await retireSession(this, sessionId, { keepTurn: false, error: new KiroACPError("Session was closed", -1, { reason: "session-closed" }) })
+    await retireSession(this, sessionId, {
+      keepTurn: false,
+      error: new KiroACPError("Session was closed", -1, { reason: "session-closed" })
+    })
   }
 
   discardCancelledPrompt(sessionId: string): void {
@@ -1317,8 +1467,13 @@ export class ACPClient {
     for (const listener of this.toolsReadyListeners) listener(tools, sessionId)
   }
 
-  private sendSessionRequest(method: string, params: { sessionId: string; [key: string]: unknown }, timeoutMs?: number): Promise<unknown> {
-    const send = () => timeoutMs === undefined ? this.sendRequest(method, params) : this.sendRequest(method, params, timeoutMs)
+  private sendSessionRequest(
+    method: string,
+    params: { sessionId: string; [key: string]: unknown },
+    timeoutMs?: number
+  ): Promise<unknown> {
+    const send = () =>
+      timeoutMs === undefined ? this.sendRequest(method, params) : this.sendRequest(method, params, timeoutMs)
     if (!engineFor(this).scopedTools) return send()
     this.assertSessionMode(params.sessionId)
     const generation = this.getSessionGeneration(params.sessionId)
@@ -1328,7 +1483,7 @@ export class ACPClient {
     })
   }
 
-  // Read startup proof before session operations; incomplete or reset proof refuses v3 sends, without an override.
+  // Check startup proof before v3 session operations so reset or incomplete proof refuses sends.
   private assertV3Started(): void {
     if (engineFor(this).scopedTools && !this.v3StartupReady) throw new KiroModeError("startup-incomplete")
   }
@@ -1381,13 +1536,20 @@ export class ACPClient {
   async prompt(options: PromptOptions): Promise<{ stopReason: string }> {
     const { sessionId, prompt, onUpdate, signal } = options
     this.assertV3Started()
-    if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
-    if (engineFor(this).scopedTools && this.compactingSessions.has(sessionId)) throw new KiroACPError("Session history is being compacted", -1, { reason: "session-busy" })
+    if (engineFor(this).scopedTools && this.clearingSessions.has(sessionId))
+      throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
+    if (engineFor(this).scopedTools && this.compactingSessions.has(sessionId))
+      throw new KiroACPError("Session history is being compacted", -1, { reason: "session-busy" })
     this.assertSessionMode(sessionId)
-    if (engineFor(this).scopedTools && this.promptTokens.has(sessionId)) throw new KiroACPError("Prompt already in progress", -1)
+    if (engineFor(this).scopedTools && this.promptTokens.has(sessionId))
+      throw new KiroACPError("Prompt already in progress", -1)
     if (engineFor(this).scopedTools) {
       const previous = this.metadata.get(sessionId)
-      this.metadata.set(sessionId, { sessionId, contextUsagePercentage: previous?.contextUsagePercentage, contextWindow: previous?.contextWindow })
+      this.metadata.set(sessionId, {
+        sessionId,
+        contextUsagePercentage: previous?.contextUsagePercentage,
+        contextWindow: previous?.contextWindow
+      })
     }
 
     const token = Symbol()
@@ -1463,7 +1625,7 @@ export class ACPClient {
     await this.executeCommand(sessionId, "model", { value: modelId })
   }
 
-  /** Wait for a settled catalogue before validating an exact opaque model id; an unresolved catalogue never permits a send. */
+  /** Wait for settled catalogue evidence so an unresolved model id cannot authorize a send. */
   async waitForModelOption(sessionId: string, requestedModel?: string): Promise<void> {
     const config = engineFor(this).config
     if (!config) return
@@ -1472,14 +1634,20 @@ export class ACPClient {
     this.assertSessionMode(sessionId)
     const models = session?.models.availableModels ?? []
     if (!ready && !(requestedModel !== undefined && models.length === 1 && models[0]?.modelId === requestedModel)) {
-      throw new KiroACPError("Model options did not become available within 2000ms", -1, { reason: "model-options-unavailable" })
+      throw new KiroACPError("Model options did not become available within 2000ms", -1, {
+        reason: "model-options-unavailable"
+      })
     }
     if (requestedModel !== undefined && !models.some(model => model.modelId === requestedModel)) {
       throw new KiroACPError(`Unknown model id: ${JSON.stringify(requestedModel)}`, -1, { reason: "unknown-model" })
     }
   }
 
-  private waitForConfig(sessionId: string, ready: (session: ACPSession) => boolean, timeoutMs = 2000): Promise<boolean> {
+  private waitForConfig(
+    sessionId: string,
+    ready: (session: ACPSession) => boolean,
+    timeoutMs = 2000
+  ): Promise<boolean> {
     this.assertSessionMode(sessionId)
     const entry = this.v3Sessions.get(sessionId)!
     if (entry.session && ready(entry.session)) return Promise.resolve(true)
@@ -1505,13 +1673,19 @@ export class ACPClient {
     const config = engineFor(this).config
     if (config) {
       const generation = this.getSessionGeneration(sessionId)
-      await this.waitForConfig(sessionId, session => session.configOptions?.some(option => option.id === "effortLevel") === true || config.supportsEffort(session) === false)
+      await this.waitForConfig(
+        sessionId,
+        session =>
+          session.configOptions?.some(option => option.id === "effortLevel") === true ||
+          config.supportsEffort(session) === false
+      )
       this.assertSessionAction(sessionId, generation)
       const session = this.v3Sessions.get(sessionId)!.session!
       const effort = session.configOptions?.find(option => option.id === "effortLevel")
       if (!effort) return config.supportsEffort(session) === false ? { success: true, message: "" }
         : { success: false, message: "Effort options did not become available within 2000ms" }
-      if (!effort.options?.some(option => option.value === level)) return { success: false, message: `Unknown effort level: ${JSON.stringify(level)}` }
+      if (!effort.options?.some(option => option.value === level))
+        return { success: false, message: `Unknown effort level: ${JSON.stringify(level)}` }
       if (effort.currentValue !== level) await this.setConfigOption(sessionId, "effortLevel", level)
       return { success: true, message: "" }
     }
@@ -1540,18 +1714,27 @@ export class ACPClient {
     const entry = this.v3Sessions.get(sessionId)!
     const previous = entry.configOptions
     const result = await this.sendSessionRequest("session/set_config_option", { sessionId, configId, value })
-    if (!isRecord(result) || !Array.isArray(result.configOptions)) throw new KiroACPError("Invalid response from session/set_config_option: missing configOptions", -1)
-    const event = engineFor(this).sessionEvent?.("session/update", { update: { sessionUpdate: "config_option_update", configOptions: result.configOptions } })
+    if (!isRecord(result) || !Array.isArray(result.configOptions))
+      throw new KiroACPError("Invalid response from session/set_config_option: missing configOptions", -1)
+    const event = engineFor(this).sessionEvent?.("session/update", {
+      update: { sessionUpdate: "config_option_update", configOptions: result.configOptions }
+    })
     if (!event) throw new KiroACPError("Invalid response from session/set_config_option: invalid configOptions", -1)
     const mode = event.kind === "config" ? event.configOptions.find(option => option.id === "mode") : undefined
-    const cause = event.kind === "failure" ? event.cause : mode ? this.v3Sessions.observe(sessionId, { kind: "mode", modeId: mode.currentValue }) : undefined
+    const cause =
+      event.kind === "failure"
+        ? event.cause
+        : mode
+          ? this.v3Sessions.observe(sessionId, { kind: "mode", modeId: mode.currentValue })
+          : undefined
     if (cause) { this.invalidateSession(sessionId, cause); throw new KiroModeError(cause) }
     if (entry.configOptions === previous) this.v3Sessions.observe(sessionId, event)
     this.assertSessionAction(sessionId, entry)
   }
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
-    if (!engineFor(this).scopedTools && this.options.agent && modeId !== this.agentName) throw this.failAgent("Refusing to switch away from the private agent")
+    if (!engineFor(this).scopedTools && this.options.agent && modeId !== this.agentName)
+      throw this.failAgent("Refusing to switch away from the private agent")
     if (engineFor(this).scopedTools) {
       this.assertSessionMode(sessionId)
       if (modeId !== this.v3Sessions.get(sessionId)?.modeId) throw new KiroModeError("foreign-mode-selection")
@@ -1585,20 +1768,30 @@ export class ACPClient {
     const history = engineFor(this).historyCommand?.(command, sessionId)
     if (history) {
       const current = this.getSessionReplacement(sessionId)
-      if (history.kind === "clear" && (this.clearingSessions.has(current) || this.queuedClears.has(current))) throw new KiroACPError("Cannot clear a session while clear is in progress", -1, { reason: "session-busy" })
+      if (history.kind === "clear" && (this.clearingSessions.has(current) || this.queuedClears.has(current)))
+        throw new KiroACPError("Cannot clear a session while clear is in progress", -1, { reason: "session-busy" })
       if (history.kind === "clear") this.queuedClears.add(current)
-      const keys = [...sessionMappingKeys(this, current).map(key => `affinity:${key}`), `session:${sessionId}`, `session:${current}`]
+      const keys = [
+        ...sessionMappingKeys(this, current).map(key => `affinity:${key}`),
+        `session:${sessionId}`,
+        `session:${current}`]
       return withConversationLocks(this, keys, async () => {
         const target = this.getSessionReplacement(sessionId)
         if (history.kind === "clear") return this.clearSession(target)
         this.assertSessionIdle(target)
         const path = this.sessionBridgePaths.get(target)
-        if (path && this.ipcServer?.hasPendingLane?.(path)) throw new KiroACPError("Session has pending tool work", -1, { reason: "session-busy" })
+        if (path && this.ipcServer?.hasPendingLane?.(path))
+          throw new KiroACPError("Session has pending tool work", -1, { reason: "session-busy" })
         this.compactingSessions.add(target)
         try {
           const result = await this.sendSessionRequest(history.method, { ...history.params, sessionId: target })
-          if (!isRecord(result) || result.success !== undefined && typeof result.success !== "boolean") throw new KiroACPError("Invalid response from session compact: invalid success field", -1)
-          return { ...result, success: result.success !== false, message: typeof result.message === "string" ? result.message : "" }
+          if (!isRecord(result) || result.success !== undefined && typeof result.success !== "boolean")
+            throw new KiroACPError("Invalid response from session compact: invalid success field", -1)
+          return {
+            ...result,
+            success: result.success !== false,
+            message: typeof result.message === "string" ? result.message : ""
+          }
         } finally { this.compactingSessions.delete(target) }
       }).finally(() => { if (history.kind === "clear") this.queuedClears.delete(current) })
     }
@@ -1617,16 +1810,17 @@ export class ACPClient {
    * @internal */
   getSessionReplacement(sessionId: string): string { return this.sessionReplacements.get(sessionId) ?? sessionId }
 
-  /** Refuse conversation setup from cached clear ownership before it can race the user's history reset.
+  /** Check clear ownership before setup so requests cannot race the user's history reset.
    * @internal */
   assertHistoryIdle(affinityId?: string): void {
     if (!engineFor(this).scopedTools || !affinityId) return
     for (const id of this.clearingSessions) {
-      if (sessionMappingKeys(this, id).includes(affinityId)) throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
+      if (sessionMappingKeys(this, id).includes(affinityId))
+        throw new KiroACPError("Session history is being cleared", -1, { reason: "session-busy" })
     }
   }
 
-  /** Read the client-owned clear boundary; undefined is not cleared and null has not yet received its first query.
+  /** Undefined means not cleared; null means the cleared session still awaits its first query.
    * @internal */
   getClearPrefix(sessionId: string): ClearBoundary | null | undefined { return this.clearedPrefixes.get(sessionId) }
 
@@ -1637,7 +1831,7 @@ export class ACPClient {
     if (this.clearedPrefixes.size > 1024) this.clearedPrefixes.delete(this.clearedPrefixes.keys().next().value!)
   }
 
-  /** Cache SDK tool definitions before retirement can remove the bridge file; snapshots never admit a tool call.
+  /** Snapshot definitions before retirement so recovery needs no surviving bridge file.
    * @internal */
   cacheToolsFile(path: string, tools: MCPToolDefinition[]): void {
     if (!engineFor(this).scopedTools) return
@@ -1646,10 +1840,12 @@ export class ACPClient {
   }
 
   private rememberHistoryTools(sessionId: string, path?: string): void {
-    /* Capture SDK definitions before retirement removes the file; missing proof yields empty definitions, with at most 1024 session snapshots. */
+    // Snapshot before retirement so missing files cannot erase definitions needed for recovery.
     let tools = path ? this.toolsSnapshots.get(path) : undefined
     if (path && !tools) {
-      try { const file = JSON.parse(readFileSync(path, "utf8")); if (Array.isArray(file.tools)) tools = file.tools } catch {}
+      try {
+        const file = JSON.parse(readFileSync(path, "utf8")); if (Array.isArray(file.tools)) tools = file.tools
+      } catch {}
     }
     this.historyTools.delete(sessionId)
     this.historyTools.set(sessionId, tools ?? [])
@@ -1659,8 +1855,17 @@ export class ACPClient {
   private async clearSession(requested: string): Promise<CommandResult> {
     const previous = this.getSessionReplacement(requested)
     const bridge = this.sessionBridgePaths.get(previous)
-    /* Read prompt/bridge/clear ownership before mutation; busy refuses locally, while an invalidated old generation never cancels the user's clear. */
-    if (this.promptTokens.has(previous) || this.clearingSessions.has(previous) || this.compactingSessions.has(previous) || bridge && this.ipcServer?.hasPendingLane?.(bridge)) throw new KiroACPError("Cannot clear a session while a prompt/tool is running or history mutation is in progress", -1, { reason: "session-busy" })
+    // Check ownership before mutation so stale generations cannot cancel the user's clear.
+    if (
+      this.promptTokens.has(previous) ||
+      this.clearingSessions.has(previous) ||
+      this.compactingSessions.has(previous) || bridge && this.ipcServer?.hasPendingLane?.(bridge)
+    )
+      throw new KiroACPError(
+        "Cannot clear a session while a prompt/tool is running or history mutation is in progress",
+        -1,
+        { reason: "session-busy" }
+      )
     const tools = this.historyTools.get(previous) ?? [], affinities = sessionMappingKeys(this, previous)
     this.clearingSessions.add(previous)
     let replacement: string | undefined
@@ -1671,21 +1876,38 @@ export class ACPClient {
       for (let attempt = 0; attempt < 2; attempt++) {
         const path = this.options.agent ? this.createSessionToolsFilePath(randomBytes(4).toString("hex")) : undefined
         if (path) {
-          writeTrackedToolsFile(this, path, JSON.stringify({ tools, cwd: this.options.cwd, ipcPort: this.ipcPort, ipcSecret: this.ipcServer?.getSecret(),
-            refreshOnCall: true, laneGeneration: randomBytes(16).toString("hex") }))
+          writeTrackedToolsFile(
+            this,
+            path,
+            JSON.stringify({
+              tools,
+              cwd: this.options.cwd,
+              ipcPort: this.ipcPort,
+              ipcSecret: this.ipcServer?.getSecret(),
+              refreshOnCall: true, laneGeneration: randomBytes(16).toString("hex") }))
           this.cacheToolsFile(path, tools)
         }
         try { session = path ? await this.createSessionWithToolsPath(path) : await this.createSession(); break }
-        catch (error) { if (path) this.removeSessionToolsFile(path); if (!(error instanceof KiroModeError) || attempt > 0) throw error }
+        catch (error) {
+          if (path) this.removeSessionToolsFile(path); if (!(error instanceof KiroModeError) || attempt > 0) throw error
+        }
       }
       replacement = session!.sessionId
       this.clearingSessions.add(replacement)
-      const changed = replacePersistedSessions(this.options.cwd, previous, replacement, inlineAgentId(this.options), affinities)
+      const changed = replacePersistedSessions(
+        this.options.cwd,
+        previous,
+        replacement,
+        inlineAgentId(this.options),
+        affinities
+      )
       for (const affinity of changed) rememberSessionMapping(this, replacement, affinity)
-      for (const [id, current] of this.sessionReplacements) if (current === previous) this.sessionReplacements.set(id, replacement)
+      for (const [id, current] of this.sessionReplacements)
+        if (current === previous) this.sessionReplacements.set(id, replacement)
       this.sessionReplacements.set(previous, replacement)
       this.clearedPrefixes.set(replacement, null)
-      if (this.sessionReplacements.size > 1024) this.sessionReplacements.delete(this.sessionReplacements.keys().next().value!)
+      if (this.sessionReplacements.size > 1024)
+        this.sessionReplacements.delete(this.sessionReplacements.keys().next().value!)
       if (this.clearedPrefixes.size > 1024) this.clearedPrefixes.delete(this.clearedPrefixes.keys().next().value!)
       try { this.options.onSessionReplaced?.(previous, replacement, changed) } catch {}
       await retireSession(this, previous, { keepTurn: false })
@@ -1710,10 +1932,11 @@ export class ACPClient {
   }
 
   getAllMetadata(): SessionMetadata[] {
-    if (engineFor(this).scopedTools) return [...new Set([...this.metadata.keys(), ...this.sessionUsage.keys()])].map(sessionId => ({
-      ...this.metadata.get(sessionId), sessionId,
-      ...(this.sessionUsage.has(sessionId) ? { meteringUsage: this.sessionUsage.get(sessionId) } : {}),
-    }))
+    if (engineFor(this).scopedTools)
+      return [...new Set([...this.metadata.keys(), ...this.sessionUsage.keys()])].map(sessionId => ({
+        ...this.metadata.get(sessionId), sessionId,
+        ...(this.sessionUsage.has(sessionId) ? { meteringUsage: this.sessionUsage.get(sessionId) } : {}),
+      }))
     return [...this.metadata.values()]
   }
 
@@ -1823,15 +2046,31 @@ export class ACPClient {
     removeTrackedToolsFile(this, filePath)
   }
 
-  /** Retire only idle, unshared, SDK-owned legacy bridges after replacement confirmation; missing proof keeps them alive.
+  /** Confirm replacement and idle SDK ownership before retiring a legacy bridge.
    * @internal */
   retireLegacyBridge(sessionId: string): boolean {
     if (engineFor(this).scopedTools || this.promptTokens.has(sessionId)) return false
     const entries = this.sessionMcpEntries.get(sessionId) ?? []
-    const paths = entries.map(entry => entry.args[entry.args.indexOf("--tools") + 1]).filter((path): path is string => !!path)
-    if (!paths.length || paths.some(path => !this.sessionToolsFiles.has(path) || this.ipcServer?.hasPendingLane?.(path))) return false
-    if ([...this.sessionMcpEntries].some(([id, servers]) => id !== sessionId && servers.some(entry => paths.includes(entry.args[entry.args.indexOf("--tools") + 1]!)))) return false
-    try { if (paths.some(path => JSON.parse(readFileSync(path, "utf8")).retireOnRemoval !== true)) return false } catch { return false }
+    const paths = entries
+      .map(entry => entry.args[entry.args.indexOf("--tools") + 1])
+      .filter((path): path is string => !!path)
+    if (
+      !paths.length ||
+      paths.some(path => !this.sessionToolsFiles.has(path) || this.ipcServer?.hasPendingLane?.(path))
+    )
+      return false
+    if (
+      [...this.sessionMcpEntries].some(
+        ([id, servers]) =>
+          id !== sessionId && servers.some(entry => paths.includes(entry.args[entry.args.indexOf("--tools") + 1]!))
+      )
+    )
+      return false
+    try {
+      if (paths.some(path => JSON.parse(readFileSync(path, "utf8")).retireOnRemoval !== true)) return false
+    } catch {
+      return false
+    }
     this.ipcServer?.getLaneRouter().unregister(sessionId)
     for (const path of paths) { this.ipcServer?.cancelLane?.(path); this.removeSessionToolsFile(path) }
     this.forgetSession(sessionId)
@@ -1839,7 +2078,8 @@ export class ACPClient {
   }
 
   async createSessionWithToolsPath(toolsFilePath: string): Promise<ACPSession> {
-    if (engineFor(this).scopedTools) return this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
+    if (engineFor(this).scopedTools)
+      return this.sendNewSession(this.mcpEntriesForToolsFile(toolsFilePath), toolsFilePath)
     const previousLock = this.sessionCreationLock
     let releaseLock: () => void
     this.sessionCreationLock = new Promise<void>((resolve) => {
@@ -2110,29 +2350,39 @@ export class ACPClient {
         return
       }
 
-      // Check immediately before each session request; this cannot preempt Kiro's own file watcher between checks.
+      // Recheck before each request because Kiro's watcher can run between checks.
       if (engineFor(this).scopedTools && ["session/new", "session/load", "session/prompt"].includes(method)) {
         try {
           if (!this.privateSessionDirectory) throw new Error("Private session cwd is missing")
           this.privateSessionDirectory.verify()
         } catch (error) {
-          reject(this.failAgent(`Private session cwd verification failed before ${method}: ${(error as Error).message}`))
+          reject(
+            this.failAgent(`Private session cwd verification failed before ${method}: ${(error as Error).message}`)
+          )
           return
         }
       }
-      if (!engineFor(this).scopedTools && this.options.agent && ["session/new", "session/load", "session/prompt"].includes(method)) {
+      if (
+        !engineFor(this).scopedTools &&
+        this.options.agent &&
+        ["session/new", "session/load", "session/prompt"].includes(method)
+      ) {
         try {
           if (!this.privateAgent) throw new Error("Private agent directory is missing")
           this.privateAgent.verify()
         } catch (error) {
-          reject(this.failAgent(`Private agent profile verification failed before ${method}: ${(error as Error).message}`))
+          reject(
+            this.failAgent(`Private agent profile verification failed before ${method}: ${(error as Error).message}`)
+          )
           return
         }
         try {
           if (!this.privateSessionDirectory) throw new Error("Private session cwd is missing")
           this.privateSessionDirectory.verify()
         } catch (error) {
-          reject(this.failAgent(`Private session cwd verification failed before ${method}: ${(error as Error).message}`))
+          reject(
+            this.failAgent(`Private session cwd verification failed before ${method}: ${(error as Error).message}`)
+          )
           return
         }
       }
@@ -2144,28 +2394,28 @@ export class ACPClient {
 
       const timer = timeoutMs > 0
         ? setTimeout(() => {
-            this.pending.delete(id)
-            if (method === "session/prompt") {
-              const sid = (params as Record<string, unknown>)?.sessionId as string | undefined
-              if (sid) {
-                this.sendNotification("session/cancel", { sessionId: sid })
-              }
+          this.pending.delete(id)
+          if (method === "session/prompt") {
+            const sid = (params as Record<string, unknown>)?.sessionId as string | undefined
+            if (sid) {
+              this.sendNotification("session/cancel", { sessionId: sid })
             }
-            // On initialize/session/new timeout, check if auth expired (kiro-cli hangs silently when not authenticated)
-            if (method === "initialize" || method === "session/new") {
-              /**
-               * Read whoami status before rejecting with a logout error. Only a
-               * definitive installed, logged-out result permits the marker;
-               * all other results fall through to the generic timeout with stderr.
-               */
-              const auth = verifyAuth({ env: this.options.env })
-              if (auth.installed && !auth.authenticated && !auth.inconclusive) {
-                reject(new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON }))
-                return
-              }
+          }
+          // On initialize/session/new timeout, check if auth expired (kiro-cli hangs silently when not authenticated)
+          if (method === "initialize" || method === "session/new") {
+            /**
+             * Read whoami status before rejecting with a logout error. Only a
+             * definitive installed, logged-out result permits the marker;
+             * all other results fall through to the generic timeout with stderr.
+             */
+            const auth = verifyAuth({ env: this.options.env })
+            if (auth.installed && !auth.authenticated && !auth.inconclusive) {
+              reject(new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON }))
+              return
             }
-            reject(this.createTimeoutError(method, timeoutMs))
-          }, timeoutMs)
+          }
+          reject(this.createTimeoutError(method, timeoutMs))
+        }, timeoutMs)
         : null
 
       this.pending.set(id, { resolve, reject, method, timer, sessionId })
@@ -2176,7 +2426,13 @@ export class ACPClient {
   }
 
   private failInputTransport(error: KiroACPConnectionError): void {
-    processFailed(this, true, [...this.pending.values()].flatMap(request => request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []))
+    processFailed(
+      this,
+      true,
+      [...this.pending.values()].flatMap(request =>
+        request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []
+      )
+    )
     this.running = false
     this.v3StartupReady = false
     for (const pending of this.pending.values()) {
@@ -2191,7 +2447,8 @@ export class ACPClient {
   }
 
   private sendNotification(method: string, params: unknown): void {
-    if (method === "session/cancel" && isRecord(params) && typeof params.sessionId === "string") this.cancelSessionCalls(params.sessionId)
+    if (method === "session/cancel" && isRecord(params) && typeof params.sessionId === "string")
+      this.cancelSessionCalls(params.sessionId)
     if (!this.running || !this.process?.stdin?.writable) return
 
     const notification: JsonRpcNotification = { jsonrpc: "2.0", method, params }
@@ -2223,7 +2480,17 @@ export class ACPClient {
     } catch {
       this.invalidFrameCount++
       const debugFile = process.env.KIRO_ACP_DEBUG_FILE
-      if (debugFile) try { appendFileSync(debugFile, JSON.stringify({ event: "acp-invalid-json", count: this.invalidFrameCount, bytes: Buffer.byteLength(trimmed) }) + "\n") } catch {}
+      if (debugFile)
+        try {
+          appendFileSync(
+            debugFile,
+            JSON.stringify({
+              event: "acp-invalid-json",
+              count: this.invalidFrameCount,
+              bytes: Buffer.byteLength(trimmed)
+            }) + "\n"
+          )
+        } catch {}
       return
     }
 
@@ -2241,7 +2508,8 @@ export class ACPClient {
       const params = notification.params
       if (!isRecord(params) || typeof params.sessionId !== "string" || !this.v3Sessions.get(params.sessionId)) return
       const security = engineFor(this).sessionEvent?.(notification.method, params)
-      if (security || notification.method === "_kiro/mcp/status") this.invalidateSession(params.sessionId, "malformed-notification")
+      if (security || notification.method === "_kiro/mcp/status")
+        this.invalidateSession(params.sessionId, "malformed-notification")
     }
   }
 
@@ -2262,21 +2530,32 @@ export class ACPClient {
       }
       const loggedOut = msg.error.code === -32000 && containsNotLoggedInPhrase(errorMessage) &&
         ["initialize", "session/new", "session/prompt"].includes(pending.method)
-      const data = loggedOut ? { ...(typeof msg.error.data === "object" && msg.error.data !== null ? msg.error.data : {}), reason: KIRO_NOT_LOGGED_IN_REASON } : msg.error.data
+      const data = loggedOut
+        ? {
+            ...(typeof msg.error.data === "object" && msg.error.data !== null ? msg.error.data : {}),
+            reason: KIRO_NOT_LOGGED_IN_REASON
+          }
+        : msg.error.data
       const error = new KiroACPError(errorMessage, msg.error.code, data)
-      const message = typeof msg.error.message === "string" && msg.error.message.length <= 4096 && Buffer.byteLength(msg.error.message) <= 4096 ? msg.error.message : undefined
-      if (this.process) this.rpcFailures.set(error, { method: pending.method, process: new WeakRef(this.process), message })
+      const message =
+        typeof msg.error.message === "string" &&
+          msg.error.message.length <= 4096 &&
+          Buffer.byteLength(msg.error.message) <= 4096
+          ? msg.error.message
+          : undefined
+      if (this.process)
+        this.rpcFailures.set(error, { method: pending.method, process: new WeakRef(this.process), message })
       pending.reject(error)
     } else {
       pending.resolve(msg.result)
     }
   }
 
-  /* Read response provenance before startup classification; local errors never gain remote refusal authority.
-     A missing request, different method or replaced child fails closed without changing compatibility state. */
+  // Check response provenance before classification so only this child's matching RPC can refuse.
   private isStartupRPCFailure(error: unknown, method: string): error is KiroACPError {
     const proof = error instanceof KiroACPError ? this.rpcFailures.get(error) : undefined
-    return proof !== undefined && proof.method === method && this.process !== null && proof.process.deref() === this.process
+    return proof !== undefined && proof.method === method && this.process !== null &&
+      proof.process.deref() === this.process
   }
 
   private handleServerRequest(msg: JsonRpcServerRequest): void {
@@ -2322,14 +2601,20 @@ export class ACPClient {
 
   private handleV3PermissionRequest(id: number, request: unknown): void {
     const cancelled: PermissionDecision = { outcome: { outcome: "cancelled" } }
-    if (!isRecord(request) || !isRecord(request.toolCall) || typeof request.toolCall.toolCallId !== "string" || !request.toolCall.toolCallId ||
+    if (
+      !isRecord(request) ||
+      !isRecord(request.toolCall) ||
+      typeof request.toolCall.toolCallId !== "string" ||
+      !request.toolCall.toolCallId ||
       !Array.isArray(request.options)) {
       this.sendResponse(id, cancelled)
       return
     }
     const options: PermissionOption[] = [], ids = new Set<string>()
     for (const option of request.options) {
-      if (!isRecord(option) || (option.optionId !== undefined && (typeof option.optionId !== "string" || !option.optionId)) ||
+      if (
+        !isRecord(option) ||
+        (option.optionId !== undefined && (typeof option.optionId !== "string" || !option.optionId)) ||
         (option.id !== undefined && (typeof option.id !== "string" || !option.id)) ||
         (option.kind !== undefined && (typeof option.kind !== "string" || !option.kind)) ||
         (option.optionId !== undefined && option.id !== undefined && option.optionId !== option.id)) {
@@ -2350,14 +2635,20 @@ export class ACPClient {
     const generation = this.getSessionGeneration(sessionId)
     const meta = isRecord(request._meta) && isRecord(request._meta.kiro) ? request._meta.kiro : undefined
     const question = meta && ("userInputReason" in meta || meta.toolId === "user_input")
-    const bound = typeof serverName === "string" && this.sessionMcpEntries.get(sessionId)?.some(server => server.name === serverName)
+    const bound =
+      typeof serverName === "string" &&
+      this.sessionMcpEntries.get(sessionId)?.some(server => server.name === serverName)
     if (!question && sessionId && this.v3Sessions.isReady(sessionId) && !bound) {
       this.invalidateSession(sessionId, "foreign-permission")
       this.sendResponse(id, deny)
       return
     }
-    // Read cached readiness and exact bridge identity before policy dispatch and again afterward; uncertainty only rejects or cancels.
-    const own = () => !question && typeof serverName === "string" && !!sessionId && this.sessionUsable(sessionId, "approve") &&
+    // Recheck readiness and bridge identity around policy dispatch so uncertainty never approves.
+    const own = () =>
+      !question &&
+      typeof serverName === "string" &&
+      !!sessionId &&
+      this.sessionUsable(sessionId, "approve") &&
       generation !== undefined && this.getSessionGeneration(sessionId) === generation &&
       this.sessionMcpEntries.get(sessionId)?.some(server => server.name === serverName)
     if (!own() || accept.outcome.outcome !== "selected") { this.sendResponse(id, deny); return }
@@ -2428,10 +2719,15 @@ export class ACPClient {
           this.invalidateSession(sessionId, "malformed-bridge-status")
           return
         }
-        const own = params.servers.filter(server => isRecord(server) && typeof server.name === "string" && names.has(server.name))
-        if (own.some(server => typeof server.status !== "string")) this.invalidateSession(sessionId, "malformed-bridge-status")
-        else if (own.some(server => ["failed", "disconnected", "error", "stopped", "disabled"].includes(server.status))) this.invalidateSession(sessionId, "bridge-status-failed")
-        else if (own.some(server => !["connected", "connecting"].includes(server.status))) this.invalidateSession(sessionId, "malformed-bridge-status")
+        const own = params.servers.filter(
+          server => isRecord(server) && typeof server.name === "string" && names.has(server.name)
+        )
+        if (own.some(server => typeof server.status !== "string"))
+          this.invalidateSession(sessionId, "malformed-bridge-status")
+        else if (own.some(server => ["failed", "disconnected", "error", "stopped", "disabled"].includes(server.status)))
+          this.invalidateSession(sessionId, "bridge-status-failed")
+        else if (own.some(server => !["connected", "connecting"].includes(server.status)))
+          this.invalidateSession(sessionId, "malformed-bridge-status")
         else this.options.onExtension?.(msg.method, { ...params, servers: own })
         return
       }
@@ -2444,7 +2740,10 @@ export class ACPClient {
 
     switch (msg.method) {
       case "_kiro.dev/agent/not_found":
-        if (!engineFor(this).scopedTools && this.options.agent) this.failAgent(`kiro-cli ${this.kiroVersion} could not find the private agent "${this.agentName}". Refusing to use a fallback agent. ${PRIVATE_AGENT_UPDATE_HINT}`)
+        if (!engineFor(this).scopedTools && this.options.agent)
+          this.failAgent(
+            `kiro-cli ${this.kiroVersion} could not find the private agent "${this.agentName}". Refusing to use a fallback agent. ${PRIVATE_AGENT_UPDATE_HINT}`
+          )
         break
       case "session/update":
         this.handleSessionUpdate(params)
@@ -2507,34 +2806,45 @@ export class ACPClient {
 
     if (!update) return
     if (engineFor(this).scopedTools && (!sessionId || !this.sessionUsable(sessionId, "prompt"))) return
-    /* Read scoped telemetry before callbacks; inactive/replayed turns cannot supply turn credits, while session snapshots replace totals. */
+    // Check scoped telemetry before callbacks so inactive or replayed turns cannot add credits.
     if (sessionId) {
       const event = engineFor(this).usageEvent?.(update)
       if (event?.kind === "usage" && event.metering) this.sessionUsage.set(sessionId, event.metering)
       else if (event?.kind === "context") {
         this.instructionDelivery.recordUsage(sessionId, event.percentage)
-        this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, contextUsagePercentage: event.percentage,
+        this.metadata.set(sessionId, {
+          ...this.metadata.get(sessionId),
+          sessionId,
+          contextUsagePercentage: event.percentage,
           ...(event.contextWindow ? { contextWindow: event.contextWindow } : {}),
         })
       } else if (event?.kind === "turn" && !event.replay && this.promptTokens.has(sessionId)) {
         this.metadata.set(sessionId, { ...this.metadata.get(sessionId), sessionId, ...event.metadata })
       }
     }
-    if (engineFor(this).scopedTools && sessionId && update.sessionUpdate === "tool_call_update" && typeof update.toolCallId === "string") {
+    if (
+      engineFor(this).scopedTools &&
+      sessionId &&
+      update.sessionUpdate === "tool_call_update" &&
+      typeof update.toolCallId === "string"
+    ) {
       const kiro = isRecord(update._meta) && isRecord(update._meta.kiro) ? update._meta.kiro : undefined
-      const malformed = update._meta !== undefined && (!isRecord(update._meta) || ("kiro" in update._meta && !isRecord(update._meta.kiro)))
+      const malformed =
+        update._meta !== undefined &&
+        (!isRecord(update._meta) || ("kiro" in update._meta && !isRecord(update._meta.kiro)))
       const identity = { present: malformed || !!kiro && "serverName" in kiro, value: kiro?.serverName }
       const router = this.ipcServer?.getLaneRouter()
       const callId = router?.getOwnedHostCallId(sessionId, update.toolCallId, identity)
       if (callId && update.status === "failed") {
-          /* Read bounded reasons only for owned pending calls; absent, invalid and unknown values remain generic failures.
-             Only exact cancellation retires that call; never broaden to its lane or generation. */
-          const reason = kiro?.failureReason
-          const failureReason = typeof reason === "string" && reason.length <= 32 && Buffer.byteLength(reason) <= 32 ? reason : undefined
-          if (failureReason === "cancelled") this.ipcServer?.cancelToolCall(callId)
-          else this.ipcServer?.resolveToolResult({ callId, result: "Kiro reported tool failure", isError: true })
+        // Check owned pending calls before reasons so only exact cancellation retires that call.
+        const reason = kiro?.failureReason
+        const failureReason =
+          typeof reason === "string" && reason.length <= 32 && Buffer.byteLength(reason) <= 32 ? reason : undefined
+        if (failureReason === "cancelled") this.ipcServer?.cancelToolCall(callId)
+        else this.ipcServer?.resolveToolResult({ callId, result: "Kiro reported tool failure", isError: true })
       }
-      if (callId && (update.status === "failed" || update.status === "completed")) router?.forgetToolCall(sessionId, update.toolCallId)
+      if (callId && (update.status === "failed" || update.status === "completed"))
+        router?.forgetToolCall(sessionId, update.toolCallId)
     }
     if (engineFor(this).isInternalToolCall?.(update)) return
 
@@ -2569,11 +2879,16 @@ export class ACPClient {
     if (!sessionId) return
 
     this.instructionDelivery.recordUsage(sessionId, params.contextUsagePercentage as number | undefined)
-    /* Validate reports before caching; invalid or missing windows disable this report and leave the replay fallback in control. */
+    // Validate before caching so invalid windows leave the replay fallback in control.
     this.metadata.set(sessionId, {
       sessionId,
       contextUsagePercentage: params.contextUsagePercentage as number | undefined,
-      contextWindow: typeof params.contextWindow === "number" && Number.isSafeInteger(params.contextWindow) && params.contextWindow > 0 ? params.contextWindow : undefined,
+      contextWindow:
+        typeof params.contextWindow === "number" &&
+          Number.isSafeInteger(params.contextWindow) &&
+          params.contextWindow > 0
+          ? params.contextWindow
+          : undefined,
       meteringUsage: params.meteringUsage as SessionMetadata["meteringUsage"],
       turnDurationMs: params.turnDurationMs as number | undefined,
     })

@@ -28,7 +28,8 @@ for (const endpoint of ["public", "http"]) for (const isError of [false, true]) 
     const server = createIPCServer({ canDeliverResult: () => allowed, onToolCallCancelled: id => cancelled.push(id) })
     await server.start()
     server.getLaneRouter().register("session", () => admitted(), "lane", "turn")
-    const post = (route: string, body: unknown) => fetch(`http://127.0.0.1:${server.getPort()}${route}`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify(body) })
+    const post = (route: string, body: unknown) =>
+      fetch(`http://127.0.0.1:${server.getPort()}${route}`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify(body) })
     const held = post("/tool/pending", { callId: "call", toolName: "echo", laneId: "lane", laneGeneration: "turn" })
     let settling: ReturnType<typeof spyOn> | undefined
     try {

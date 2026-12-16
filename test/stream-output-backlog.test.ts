@@ -11,7 +11,8 @@ for (const engine of ["v2", "v3"] as const) test(`unread ${engine} text and thou
   })
   try {
     const result = await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })
-    for (let i = 0; i < 2400; i++) h.processes[0]!.notify("session/update", { sessionId: sid, update: { sessionUpdate: i % 2 ? "agent_message_chunk" : "agent_thought_chunk", content: { text: "x".repeat(8192) } } })
+    for (let i = 0; i < 2400; i++)
+      h.processes[0]!.notify("session/update", { sessionId: sid, update: { sessionUpdate: i % 2 ? "agent_message_chunk" : "agent_thought_chunk", content: { text: "x".repeat(8192) } } })
     for (let i = 0; i < 100 && !h.processes[0]!.messages.some(m => m.method === "session/cancel"); i++) await new Promise<void>(resolve => setImmediate(resolve))
     expect(h.processes[0]!.messages.some(m => m.method === "session/cancel")).toBe(true)
     const budget = Reflect.get(model, "outputBudgets")?.get(result.stream)

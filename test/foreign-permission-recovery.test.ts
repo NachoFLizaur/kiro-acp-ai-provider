@@ -14,10 +14,10 @@ for (const kind of ["foreign", "builtin"] as const) for (const repeat of [false,
     if (repeat || sessions.length === 1) {
       process.notify("session/update", { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: "before permission" } } })
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 100 + sessions.length, method: "session/request_permission", params: {
-        sessionId: sid, toolCall: { toolCallId: `unsafe-${sessions.length}`, title: kind === "foreign" ? "@other/echo" : "read" },
-        options: [{ optionId: "accept", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }],
-        _meta: { kiro: kind === "foreign" ? { mcpTool: { identity: { serverName: "other" } } } : { toolId: "fs_read" } },
-      } }) + "\n")
+          sessionId: sid, toolCall: { toolCallId: `unsafe-${sessions.length}`, title: kind === "foreign" ? "@other/echo" : "read" },
+          options: [{ optionId: "accept", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }],
+          _meta: { kiro: kind === "foreign" ? { mcpTool: { identity: { serverName: "other" } } } : { toolId: "fs_read" } },
+        } }) + "\n")
     } else process.notify("session/update", { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: "recovered" } } })
     process.reply(message.id, { stopReason: "end_turn" })
     return true
@@ -25,8 +25,10 @@ for (const kind of ["foreign", "builtin"] as const) for (const repeat of [false,
   try {
     const parts: any[] = []
     for await (const part of (await model.doStream({ tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }], prompt: [
-      { role: "user", content: [{ type: "text", text: "old question" }] }, { role: "assistant", content: [{ type: "text", text: "old answer" }] }, { role: "user", content: [{ type: "text", text: "continue" }] },
-    ] })).stream) parts.push(part)
+        { role: "user", content: [{ type: "text", text: "old question" }] },
+        { role: "assistant", content: [{ type: "text", text: "old answer" }] },
+        { role: "user", content: [{ type: "text", text: "continue" }] },
+      ] })).stream) parts.push(part)
     expect(sessions).toHaveLength(2)
     expect(new Set(sessions).size).toBe(2)
     const frames = h.processes.flatMap(process => process.messages)

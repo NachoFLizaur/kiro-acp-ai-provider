@@ -38,7 +38,9 @@ test("clear re-homes the saved affinity hint onto the replacement session", asyn
   const h = v3Harness(), provider = createKiroAcp({ cwd: h.cwd, engine: "v3", agent: "code", stall: { afterMs: 0 } })
   try {
     const tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
-    for await (const _ of (await provider("model").doStream({ tools, headers: { "x-session-affinity": "conversation" }, prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] })).stream) {}
+    for await (const _ of (await provider("model").doStream({ tools, headers: { "x-session-affinity": "conversation" }, prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }))
+      .stream) {
+    }
     const previous = loadPersistedSession(h.cwd, "conversation")!.kiroSessionId
     const cleared = (await provider.getClient().executeCommand(previous, "clear")).data!.sessionId as string
     expect(loadPersistedSession(h.cwd, "conversation")?.kiroSessionId).toBe(cleared)

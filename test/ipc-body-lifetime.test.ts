@@ -27,7 +27,9 @@ for (const shape of ["whitespace", "unused envelope"] as const) test(`completed 
     const port = await server.start()
     server.getLaneRouter().register("session", () => {}, "lane")
     for (let i = 0; i < count; i++) {
-      const body = JSON.stringify({ callId: `call-${i}`, toolName: "echo", args: {}, laneId: "lane", ...(shape === "unused envelope" ? { discarded: { text: "x".repeat(9 * 1024 * 1024) } } : {}) }) + (shape === "whitespace" ? " ".repeat(9 * 1024 * 1024) : "")
+      const body =
+        JSON.stringify({ callId: `call-${i}`, toolName: "echo", args: {}, laneId: "lane", ...(shape === "unused envelope" ? { discarded: { text: "x".repeat(9 * 1024 * 1024) } } : {}) }) +
+        (shape === "whitespace" ? " ".repeat(9 * 1024 * 1024) : "")
       responses.push(fetch(`http://127.0.0.1:${port}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body }))
       for (let n = 0; !server.hasPendingCall(`call-${i}`) && n < 200; n++) await Bun.sleep(2)
       expect(server.hasPendingCall(`call-${i}`)).toBe(true)

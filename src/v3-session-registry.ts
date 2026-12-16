@@ -29,13 +29,21 @@ export interface V3SessionEntry {
 export interface V3RegistrationTicket { overflow: boolean }
 
 export const V3_FORGOTTEN_SESSION_LIMIT = 1024
-export const V3_NOTIFICATION_LIMITS = Object.freeze({ entries: 256, bytes: 1_048_576, perSessionEntries: 32, perSessionBytes: 262_144 })
+export const V3_NOTIFICATION_LIMITS = Object.freeze({
+  entries: 256,
+  bytes: 1_048_576,
+  perSessionEntries: 32,
+  perSessionBytes: 262_144
+})
 
 export class V3SessionRegistry {
   private readonly sessions = new Map<string, V3SessionEntry>()
   private readonly forgottenSessionIds = new Set<string>()
   private readonly creations = new Set<V3RegistrationTicket>()
-  private readonly buffered = new Map<string, { events: Array<{ event: V3SessionEvent; bytes: number }>; bytes: number }>()
+  private readonly buffered = new Map<
+    string,
+    { events: Array<{ event: V3SessionEvent; bytes: number }>; bytes: number }
+  >()
   private bufferEntries = 0
   private bufferBytes = 0
   private readonly listeners = new Map<V3SessionEntry, Set<() => void>>()
@@ -55,11 +63,22 @@ export class V3SessionRegistry {
     }
   }
 
-  begin(sessionId: string, modeId: string, serverName?: string, loading = false, ticket?: V3RegistrationTicket): V3SessionEntry {
+  begin(
+    sessionId: string,
+    modeId: string,
+    serverName?: string,
+    loading = false,
+    ticket?: V3RegistrationTicket
+  ): V3SessionEntry {
     if (ticket && !this.creations.has(ticket)) throw new KiroModeError("registration-conflict")
     const previous = this.sessions.get(sessionId)
     if (previous && (!loading || previous.status.kind !== "ready")) throw new KiroModeError("registration-conflict")
-    const entry: V3SessionEntry = { sessionId, modeId, serverName, status: { kind: loading ? "loading" : "registering" } }
+    const entry: V3SessionEntry = {
+      sessionId,
+      modeId,
+      serverName,
+      status: { kind: loading ? "loading" : "registering" }
+    }
     this.sessions.set(sessionId, entry)
     this.forgottenSessionIds.delete(sessionId)
     if (ticket?.overflow) this.fail(sessionId, "registration-overflow")
@@ -95,9 +114,13 @@ export class V3SessionRegistry {
     if (this.overflowed) return
     const bytes = Buffer.byteLength(JSON.stringify({ sessionId, event }))
     const buffered = this.buffered.get(sessionId) ?? { events: [], bytes: 0 }
-    // Read all buffer budgets before retaining evidence; overflow refuses every outstanding creation, never discarding evidence into success.
-    if (this.bufferEntries >= V3_NOTIFICATION_LIMITS.entries || this.bufferBytes + bytes > V3_NOTIFICATION_LIMITS.bytes ||
-      buffered.events.length >= V3_NOTIFICATION_LIMITS.perSessionEntries || buffered.bytes + bytes > V3_NOTIFICATION_LIMITS.perSessionBytes) {
+    // Check budgets before retention so overflow refuses creation instead of discarding evidence.
+    if (
+      this.bufferEntries >= V3_NOTIFICATION_LIMITS.entries ||
+      this.bufferBytes + bytes > V3_NOTIFICATION_LIMITS.bytes ||
+      buffered.events.length >= V3_NOTIFICATION_LIMITS.perSessionEntries ||
+      buffered.bytes + bytes > V3_NOTIFICATION_LIMITS.perSessionBytes
+    ) {
       this.overflowed = true
       for (const ticket of this.creations) ticket.overflow = true
       this.clearBuffer()
@@ -116,12 +139,14 @@ export class V3SessionRegistry {
     else if (event.kind === "mode") {
       if (event.modeId !== entry.modeId) this.fail(entry.sessionId, "foreign-mode")
     } else if (event.kind === "config") {
-      // Count raw updates before projection/retention; exhaustion fails closed, including otherwise discarded ids and fields.
+      // Count raw updates before projection so discarded fields cannot bypass input budgets.
       const entries = (entry.configEntries ?? 0) + Math.max(1, event.configOptions.length)
       let bytes: number
       try { bytes = (entry.configBytes ?? 0) + Buffer.byteLength(JSON.stringify(event.configOptions)) }
       catch { this.fail(entry.sessionId, "config-overflow"); return }
-      if (entries > SESSION_CONFIG_LIMITS.entries || bytes > SESSION_CONFIG_LIMITS.bytes) { this.fail(entry.sessionId, "config-overflow"); return }
+      if (entries > SESSION_CONFIG_LIMITS.entries || bytes > SESSION_CONFIG_LIMITS.bytes) {
+        this.fail(entry.sessionId, "config-overflow"); return
+      }
       entry.configEntries = entries
       entry.configBytes = bytes
       const mode = event.configOptions.find(option => option.id === "mode")
@@ -135,7 +160,7 @@ export class V3SessionRegistry {
       this.changed(entry)
     } else {
       const tools: AvailableTool[] = []
-      // Validate every scoped tag before replacing cached evidence; only exact own MCP tags and builtin loaders can admit.
+      // Check every scoped tag before replacement so foreign tools cannot admit the session.
       for (const item of event.tags) {
         if (item.tag === "load_resource" || item.tag === "tool_call") {
           if (item.source === "builtin") continue
@@ -162,10 +187,11 @@ export class V3SessionRegistry {
     }
   }
 
-  // Promote only from this registration's checked reply and complete owned tag observation; absent evidence never admits.
+  // Check reply and owned tags before promotion so incomplete evidence never admits a session.
   private promote(entry: V3SessionEntry): void {
     if (entry.status.kind !== "registering" && entry.status.kind !== "loading" && entry.status.kind !== "ready") return
-    if (entry.session && entry.tools !== undefined && (!entry.serverName || entry.tools.length > 0)) entry.status = { kind: "ready" }
+    if (entry.session && entry.tools !== undefined && (!entry.serverName || entry.tools.length > 0))
+      entry.status = { kind: "ready" }
     this.changed(entry)
   }
 
@@ -183,7 +209,8 @@ export class V3SessionRegistry {
       }
       const check = () => {
         if (this.sessions.get(entry.sessionId) !== entry) return finish(this.error(entry.sessionId))
-        if (entry.status.kind === "failed" || entry.status.kind === "closing") return finish(this.error(entry.sessionId))
+        if (entry.status.kind === "failed" || entry.status.kind === "closing")
+          return finish(this.error(entry.sessionId))
         if (entry.status.kind === "ready") finish()
       }
       listeners.add(check)
@@ -227,7 +254,8 @@ export class V3SessionRegistry {
     this.sessions.delete(sessionId)
     this.forgottenSessionIds.delete(sessionId)
     this.forgottenSessionIds.add(sessionId)
-    if (this.forgottenSessionIds.size > V3_FORGOTTEN_SESSION_LIMIT) this.forgottenSessionIds.delete(this.forgottenSessionIds.values().next().value!)
+    if (this.forgottenSessionIds.size > V3_FORGOTTEN_SESSION_LIMIT)
+      this.forgottenSessionIds.delete(this.forgottenSessionIds.values().next().value!)
     if (entry) this.changed(entry)
   }
 
@@ -238,7 +266,13 @@ export class V3SessionRegistry {
   isForgotten(sessionId: string): boolean { return this.forgottenSessionIds.has(sessionId) }
 
   bufferMeasurements(): { entries: number; bytes: number; sessions: number; creations: number; overflowed: boolean } {
-    return { entries: this.bufferEntries, bytes: this.bufferBytes, sessions: this.buffered.size, creations: this.creations.size, overflowed: this.overflowed }
+    return {
+      entries: this.bufferEntries,
+      bytes: this.bufferBytes,
+      sessions: this.buffered.size,
+      creations: this.creations.size,
+      overflowed: this.overflowed
+    }
   }
 
   error(sessionId: string): KiroModeError {

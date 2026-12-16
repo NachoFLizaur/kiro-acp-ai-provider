@@ -24,8 +24,7 @@ export interface KiroACPProviderSettings {
   env?: Record<string, string>
   clientInfo?: { name: string; version: string; title?: string }
   sessionId?: string
-  /** Known context window in tokens, after model overrides; v3 input remains unknown without a known window.
-   * v2 retains its 1M usage estimate; unknown windows use a fixed replay character cap. */
+  /** Unknown windows use a fixed replay cap and leave v3 input unknown, unlike v2's 1M estimate. */
   contextWindow?: number
   /** Per-model context windows keyed by model id, e.g. relayed from a host's model catalog (models.dev). Used when no per-call `contextWindow` override is given. */
   contextWindows?: Record<string, number>
@@ -72,7 +71,7 @@ export interface KiroACPProvider {
   getTotalCredits(): number
   /** Cancel open or held turns by x-opencode-session-id; return true if any local cancel was issued. */
   cancelTurn(options: CancelTurnOptions): boolean
-  /** Subscribe before starting host work; either engine reports cancelled bridge-call ids. Returns an unsubscribe function. */
+  /** Subscribe before host work so neither engine's cancellation can race the listener. */
   onToolCallCancelled?(listener: (callId: string) => void): () => void
 }
 
@@ -102,8 +101,16 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     env: settings.env,
     clientInfo: settings.clientInfo,
     mcpTimeout: settings.mcpTimeout,
-    onToolCallCancelled: callId => { for (const listener of [...cancellationListeners]) { try { listener(callId) } catch {} } },
-    onSessionReplaced: (_previous, _replacement, affinities) => { for (const affinity of affinities) affinityPrompts.set(affinity, []) },
+    onToolCallCancelled: callId => {
+      for (const listener of [...cancellationListeners]) {
+        try {
+          listener(callId)
+        } catch {}
+      }
+    },
+    onSessionReplaced: (_previous, _replacement, affinities) => {
+      for (const affinity of affinities) affinityPrompts.set(affinity, [])
+    },
   }
 
   const client = new ACPClient(clientOptions)
@@ -135,7 +142,8 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       : undefined,
     save: (key, hashes) => persistPromptHashes(clientOptions.cwd, key, hashes),
     cancelled: (key, hashes) => loadPromptCancellation(clientOptions.cwd, key, hashes),
-    canRestoreToolResults: key => engineFor(client).id === "v3" && loadPersistedSession(clientOptions.cwd, key)?.engine === "v3",
+    canRestoreToolResults: key =>
+      engineFor(client).id === "v3" && loadPersistedSession(clientOptions.cwd, key)?.engine === "v3",
     markCancelled: (key, sessionId) => {
       if (loadPersistedSession(clientOptions.cwd, key)?.kiroSessionId !== sessionId) return
       const hashes = loadPromptHashes(clientOptions.cwd, key)
@@ -174,7 +182,11 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
 
   provider.languageModel = createModel
   provider.cancelTurn = (options) => turns.cancel(options)
-  provider.onToolCallCancelled = listener => { cancellationListeners.add(listener); return () => { cancellationListeners.delete(listener) } }
+  provider.onToolCallCancelled = listener => {
+    cancellationListeners.add(listener); return () => {
+      cancellationListeners.delete(listener)
+    }
+  }
 
   provider.shutdown = async (): Promise<void> => {
     const owned = [...models]

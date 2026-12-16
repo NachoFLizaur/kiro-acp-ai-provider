@@ -11,7 +11,7 @@ export function toolsFilesFor(client: object): Set<string> {
   return files
 }
 
-/** Forget ownership only after unlink succeeds or ENOENT proves the path absent. Failed removals remain tracked for a later shutdown retry. */
+/** Keep failed removals tracked so a later shutdown can retry cleanup. */
 export function removeTrackedToolsFile(client: object, path: string): void {
   try { unlinkSync(path) } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return
@@ -19,7 +19,7 @@ export function removeTrackedToolsFile(client: object, path: string): void {
   toolsFilesFor(client).delete(path)
 }
 
-/** Register before mutation, including recovery rewrites and temporary files. Atomic rename removes the temporary path; failed writes clean it or retain it for retry. ownTarget:false is only for updating caller-owned definitions, not SDK allocations. */
+/** Track before writes so failed cleanup stays retryable without claiming caller-owned targets. */
 export function writeTrackedToolsFile(client: object, path: string, contents: string, ownTarget = true): void {
   const files = toolsFilesFor(client)
   if (ownTarget) files.add(path)

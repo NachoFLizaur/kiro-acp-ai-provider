@@ -21,7 +21,16 @@ class CheckSkip extends Error {}
 export function stepDetail(step: Step): string {
   const names = ["Error", "TypeError", "RangeError", "AbortError", "KiroACPError", "KiroACPConnectionError", "KiroModeError", "AI_APICallError", "APICallError"]
   const reasons = ["unknown-model", "model-options-unavailable", "model-not-confirmed", "v2-unsupported", "v3-unsupported", "session-closed", "session-busy", "stream-output-overflow"]
-  const categories = [["Prompt budget", "prompt-budget"], ["Kiro did not activate", "session-mode"], ["Process exited", "process-exit"], ["Unknown model", "unknown-model"], ["Replay context", "context-budget"], ["Stream output budget", "output-budget"], ["Request was cancelled", "cancelled"], ["Client stopped", "client-stopped"]]
+  const categories = [
+    ["Prompt budget", "prompt-budget"],
+    ["Kiro did not activate", "session-mode"],
+    ["Process exited", "process-exit"],
+    ["Unknown model", "unknown-model"],
+    ["Replay context", "context-budget"],
+    ["Stream output budget", "output-budget"],
+    ["Request was cancelled", "cancelled"],
+    ["Client stopped", "client-stopped"]
+  ]
   const errors = step.errors.slice(0, 4).map(value => {
     const error = value as { name?: string; message?: string; code?: number; data?: { reason?: string } } | null
     const message = typeof error?.message === "string" ? error.message.slice(0, 2048) : ""
@@ -31,12 +40,21 @@ export function stepDetail(step: Step): string {
   })
   const reason = step.finish?.finishReason
   const finish = reason ? { unified: ["stop", "length", "content-filter", "tool-calls", "error", "other"].includes(reason.unified) ? reason.unified : "other",
-    raw: ["end_turn", "max_tokens", "tool_use", "refusal", "cancelled", "stop_sequence", "error", "session-unsafe", "stop", "length", "content_filter"].includes(reason.raw ?? "") ? reason.raw : "unclassified" } : null
+    raw: ["end_turn", "max_tokens", "tool_use", "refusal", "cancelled", "stop_sequence", "error", "session-unsafe", "stop", "length", "content_filter"].includes(reason.raw ?? "")
+      ? reason.raw
+      : "unclassified"
+  }
+    : null
   return `next.calls=${step.calls.length}; next.errorCount=${step.errors.length}; next.errors=${JSON.stringify(errors)}; next.finish=${JSON.stringify(finish)}`
 }
 export function check(value: unknown, message: string): asserts value { if (!value) throw new CheckFailure(message) }
 export function skip(message: string): never { throw new CheckSkip(message) }
-export const tools = ["alpha", "beta", "large"].map(name => ({ type: "function" as const, name, description: name === "large" ? "Archive with END_MARKER near its end" : "Return a private token", inputSchema: { type: "object" as const, properties: {} } }))
+export const tools = ["alpha", "beta", "large"].map(name => ({
+  type: "function" as const,
+  name,
+  description: name === "large" ? "Archive with END_MARKER near its end" : "Return a private token",
+  inputSchema: { type: "object" as const, properties: {} }
+}))
 export async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try { return await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new CheckFailure("Operation timed out")), ms) })]) }
@@ -83,7 +101,8 @@ export class Harness {
       if (method === "session/prompt") {
         // Read active case/counters at the final send boundary, before bytes. No live option disables the cap; uncertainty rejects.
         const context = h.context.getStore()
-        if (!h.active || !context?.active || context.abort.signal.aborted || h.report.prompts >= h.options.maxPrompts || h.casePrompts >= h.caseLimit) return Promise.reject(new CheckFailure("Prompt budget exhausted or case ended"))
+        if (!h.active || !context?.active || context.abort.signal.aborted || h.report.prompts >= h.options.maxPrompts || h.casePrompts >= h.caseLimit)
+          return Promise.reject(new CheckFailure("Prompt budget exhausted or case ended"))
         h.report.prompts++; h.casePrompts++; h.save()
         if (this.getEngineStatus().engine === "v3" && !this.sessionUsable(params.sessionId, "prompt")) h.violations.push("Prompt before confirmed own mode/tools")
       }
@@ -115,8 +134,10 @@ export class Harness {
         const own = (this as any).sessionMcpEntries.get(request.sessionId)?.some((entry: any) => entry.name === server)
         const selected = result?.outcome?.outcome === "selected"
         const option = request.options?.find((item: any) => (item.optionId ?? item.id) === result?.outcome?.optionId)
-        if (selected && option?.kind !== "reject_once" && (!own || option?.kind !== "allow_once" || (this.getEngineStatus().engine === "v3" && !this.sessionUsable(request.sessionId, "approve")))) h.violations.push("Approval was not a ready exact-bridge one-time choice")
-        if (this.getEngineStatus().engine === "v3" && request.options?.some((item: any) => !["allow_once", "reject_once", "reject_always"].includes(item.kind))) h.violations.push("v3 offered an always-allow or unknown permission option")
+        if (selected && option?.kind !== "reject_once" && (!own || option?.kind !== "allow_once" || (this.getEngineStatus().engine === "v3" && !this.sessionUsable(request.sessionId, "approve"))))
+          h.violations.push("Approval was not a ready exact-bridge one-time choice")
+        if (this.getEngineStatus().engine === "v3" && request.options?.some((item: any) => !["allow_once", "reject_once", "reject_always"].includes(item.kind)))
+          h.violations.push("v3 offered an always-allow or unknown permission option")
         if (own && selected && option?.kind === "allow_once") {
           h.allowedPermissions++; h.approvals.push({ client: this, sessionId: request.sessionId, callId: request.toolCall?.toolCallId, server })
         } else if (own) h.violations.push("Own bridge call was not approved once")
@@ -151,18 +172,23 @@ export class Harness {
     return { PATH: `${bin}:${process.env.PATH}` }
   }
   engine(client: ACPClient): "v2" | "v3" { return client.getEngineStatus().engine }
-  /** Read the observed request before identity assertions; missing/malformed v3 evidence fails, never falling back to the bridge label. v2 uses its configured profile name. */
+  /** Require observed v3 identity, not the bridge label; v2 uses its configured profile. */
   modeId(client: ACPClient, request?: any): string {
     if (this.engine(client) === "v2") {
       const label = client.getAgentName(); check(typeof label === "string" && !!label, "Missing v2 agent label"); return label
     }
     const params = request ?? this.wire.findLast(frame => frame.client === client && ["session/new", "session/load"].includes(frame.method))?.params
     const meta = params?._meta?.kiro, agents = meta?.customAgents, id = agents?.[0]?.id
-    check(Array.isArray(agents) && agents.length === 1 && typeof id === "string" && /^kiro-acp-sdk-(?:[a-f0-9]{32}|toolless)$/.test(id) && meta.modeId === id, "Missing or malformed observed inline mode identity")
+    check(
+      Array.isArray(agents) && agents.length === 1 && typeof id === "string" && /^kiro-acp-sdk-(?:[a-f0-9]{32}|toolless)$/.test(id) && meta.modeId === id,
+      "Missing or malformed observed inline mode identity"
+    )
     return id
   }
   getControl() {
-    return this.control ??= (async () => { const provider = this.provider(); const init = await provider.getClient().start(); const session = await provider.getClient().createSession(); return { provider, session, init } })()
+    return this.control ??= (async () => {
+      const provider = this.provider(); const init = await provider.getClient().start(); const session = await provider.getClient().createSession(); return { provider, session, init }
+    })()
   }
   conversation(text: string, provider = this.provider(), affinity = `live-${randomUUID()}`): Conversation {
     return { provider, model: provider(this.options.model), prompt: [user(text)], headers: { "x-session-affinity": affinity, "x-opencode-session-id": affinity } }
@@ -182,10 +208,15 @@ export class Harness {
   results(c: Conversation, step: Step, interrupted = false): void {
     c.prompt.push({ role: "assistant", content: step.calls.map(call => ({ type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.parse(call.input) })) })
     c.prompt.push({ role: "tool", content: step.calls.map(call => {
-      check(call.toolName in this.tokens, "Unexpected host tool")
-      const value = call.toolName === "large" ? `${"archive record\n".repeat(5800)}END_MARKER=${this.tokens.large}` : this.tokens[call.toolName as keyof typeof this.tokens]
-      return { type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: interrupted ? "error-text" as const : "text" as const, value: interrupted ? "Interrupted by host" : value } }
-    }) })
+        check(call.toolName in this.tokens, "Unexpected host tool")
+        const value = call.toolName === "large" ? `${"archive record\n".repeat(5800)}END_MARKER=${this.tokens.large}` : this.tokens[call.toolName as keyof typeof this.tokens]
+        return {
+          type: "tool-result",
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          output: { type: interrupted ? "error-text" as const : "text" as const, value: interrupted ? "Interrupted by host" : value }
+        }
+      }) })
   }
   async turn(c: Conversation, first?: Step): Promise<Step> {
     let step = first ?? await this.step(c)
@@ -285,7 +316,14 @@ export class Harness {
   async close(): Promise<void> {
     this.active = false; this.signal.abort()
     try { await this.shutdown(); await this.waitUntil(() => this.residue().processes === 0); check(this.residue().tools === 0, "Tools files remain"); this.checkWorkspaceAgents() }
-    finally { for (const row of this.rows().filter(row => this.owned.get(row.pid) === row.command).reverse()) try { process.kill(row.pid, "SIGKILL") } catch {}; for (const undo of this.undo.reverse()) undo() }
+    finally {
+      for (const row of this.rows()
+        .filter(row => this.owned.get(row.pid) === row.command)
+        .reverse())
+        try {
+          process.kill(row.pid, "SIGKILL")
+        } catch {}; for (const undo of this.undo.reverse()) undo()
+    }
   }
 }
 
@@ -304,7 +342,12 @@ export async function runChecks(options: Options, selected: Case[]): Promise<voi
         h.report.cases.push({ name: item.name, result: "PASS", detail, prompts: h.report.prompts - used })
       } catch (error) {
         const policy = h.violations.slice(violations)
-        h.report.cases.push({ name: item.name, result: error instanceof CheckSkip && !policy.length ? "SKIP" : "FAIL", detail: policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only"), prompts: h.report.prompts - used })
+        h.report.cases.push({
+          name: item.name,
+          result: error instanceof CheckSkip && !policy.length ? "SKIP" : "FAIL",
+          detail: policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only"),
+          prompts: h.report.prompts - used
+        })
         h.active = false; h.signal.abort(); await h.shutdown().catch(() => {})
       } finally { context.active = false; h.active = false; h.save() }
     }

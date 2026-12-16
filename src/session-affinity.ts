@@ -54,14 +54,15 @@ export function hashPromptMessages(prompt: LanguageModelV3Prompt): string[] {
     .map((m) => {
       const content = Array.isArray(m.content)
         ? (m.content as unknown[]).map((part) => {
-            const p = part as HashablePart
-            if (p.type === "text") return { t: "text", v: m.role === "user" && p.text !== undefined ? normalizeUserText(p.text) : p.text }
-            if (p.type === "file") return { t: "file", m: p.mediaType, f: p.filename }
-            if (p.type === "image") return { t: "image" }
-            if (p.type === "tool-call") return { t: "tc", id: p.toolCallId, n: p.toolName }
-            if (p.type === "tool-result") return { t: "tr", id: p.toolCallId }
-            return { t: p.type }
-          })
+          const p = part as HashablePart
+          if (p.type === "text")
+              return { t: "text", v: m.role === "user" && p.text !== undefined ? normalizeUserText(p.text) : p.text }
+          if (p.type === "file") return { t: "file", m: p.mediaType, f: p.filename }
+          if (p.type === "image") return { t: "image" }
+          if (p.type === "tool-call") return { t: "tc", id: p.toolCallId, n: p.toolName }
+          if (p.type === "tool-result") return { t: "tr", id: p.toolCallId }
+          return { t: p.type }
+        })
         : m.content
       return fastHash(JSON.stringify({ r: m.role, c: content }))
     })
@@ -101,8 +102,11 @@ function restoredPrefix(
   let i = turn.length - 1
   if (i < 0 || turn[i].role !== "user") return undefined
   while (i >= 0 && turn[i].role === "user") i--
-  // Only eligible v3 stores restore tool-result suffixes; interception hashes do not prove v2 delivery.
-  return i < 0 || turn[i].role === "assistant" || turn[i].role === "tool" && restoreToolResults && (stored.length > i || cancelled) ? stored : undefined
+  // Require eligible v3 storage before suffix restoration because hashes do not prove v2 delivery.
+  return i < 0 ||
+    turn[i].role === "assistant" || turn[i].role === "tool" && restoreToolResults && (stored.length > i || cancelled)
+    ? stored
+    : undefined
 }
 
 /** Restore stored prefixes before mutation; invalid prefixes use first-call resets.
@@ -124,9 +128,19 @@ export function interceptSessionAffinity(
   const memory = prompts.get(key)
   const stored = memory === undefined && !ephemeral ? store?.load(key) : undefined
   const restoreTools = !!stored && store?.canRestoreToolResults?.(key) === true
-  const prev = memory ?? restoredPrefix(stored, options.prompt, msgs, restoreTools && store?.cancelled?.(key, stored!) === true, restoreTools)
+  const prev =
+    memory ??
+    restoredPrefix(
+      stored,
+      options.prompt,
+      msgs,
+      restoreTools && store?.cancelled?.(key, stored!) === true,
+      restoreTools
+    )
   const hasHistory = options.prompt.some((m) => m.role === "assistant" || m.role === "tool")
-  const reset = prev ? diverged(prev, msgs) : hasHistory || (stored !== undefined && stored.length > 0 && diverged(stored, msgs))
+  const reset = prev
+    ? diverged(prev, msgs)
+    : hasHistory || (stored !== undefined && stored.length > 0 && diverged(stored, msgs))
   prompts.set(key, msgs)
   if (!ephemeral) store?.save(key, msgs)
 

@@ -10,7 +10,11 @@ for (const isError of [false, true]) test(`persistent bridge pages large ${isErr
   const server = createIPCServer()
   await server.start()
   const text = "X".repeat(80000)
-  const write = (generation: string) => writeFileSync(path, JSON.stringify({ tools: [{ name: "large", inputSchema: { type: "object" } }], ipcPort: server.getPort(), ipcSecret: server.getSecret(), refreshOnCall: true, laneGeneration: generation }))
+  const write = (generation: string) =>
+    writeFileSync(
+      path,
+      JSON.stringify({ tools: [{ name: "large", inputSchema: { type: "object" } }], ipcPort: server.getPort(), ipcSecret: server.getSecret(), refreshOnCall: true, laneGeneration: generation })
+    )
   write("turn")
   server.getLaneRouter().register("session", call => server.resolveToolResult({ callId: call.callId, result: text, isError,
     content: [{ type: "text", text }, { type: "image", data: "pixel", mimeType: "image/png" }],
@@ -47,7 +51,10 @@ test("paging does not revive an MCP-cancelled large result", async () => {
   const server = createIPCServer({ onToolCallCancelled: () => retired() })
   await server.start()
   server.getLaneRouter().register("session", call => { callId = call.callId; admitted() }, path, "turn")
-  writeFileSync(path, JSON.stringify({ tools: [{ name: "large", inputSchema: { type: "object" } }], ipcPort: server.getPort(), ipcSecret: server.getSecret(), refreshOnCall: true, laneGeneration: "turn" }))
+  writeFileSync(
+    path,
+    JSON.stringify({ tools: [{ name: "large", inputSchema: { type: "object" } }], ipcPort: server.getPort(), ipcSecret: server.getSecret(), refreshOnCall: true, laneGeneration: "turn" })
+  )
   const bridge = mcpProcess(path)
   try {
     await bridge.request("initialize").response

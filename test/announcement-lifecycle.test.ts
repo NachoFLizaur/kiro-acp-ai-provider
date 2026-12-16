@@ -73,7 +73,14 @@ test("native completion releases announcements even after a scoped segment close
   try {
     await h.client.start()
     pending = spyOn(h.client.getIPCServer()!, "hasPendingCall").mockReturnValue(true)
-    const stream = Reflect.get(model, "createPromptStream").call(model, { sessionId: "session", promptAbort: abort, initialOutputCharCount: 0, streamSegment: 0, options: { prompt: [], tools: [{ type: "function", name: "echo", inputSchema: {} }] }, savePendingTurn() {} })
+    const stream = Reflect.get(model, "createPromptStream").call(model, {
+      sessionId: "session",
+      promptAbort: abort,
+      initialOutputCharCount: 0,
+      streamSegment: 0,
+      options: { prompt: [], tools: [{ type: "function", name: "echo", inputSchema: {} }] },
+      savePendingTurn() {}
+    })
     const args = { text: "x".repeat(3 * 1024 * 1024) }
     for (let i = 0; i < 20; i++) stream.onUpdate({ sessionUpdate: "tool_call", toolCallId: `native-${i}`, toolName: "native", rawInput: args })
     stream.onToolCall({ callId: "host", toolName: "echo", args: {} })
@@ -114,7 +121,11 @@ for (const status of ["completed", "failed"] as const) test(`${status} host anno
   h.handle(message => { if (message.method === "session/prompt") { id = message.id; sid = message.params.sessionId; return true } })
   try {
     const result = await model.doStream({ tools: [{ type: "function", name: "echo", inputSchema: {} }], prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })
-    for (let i = 0; i < 4097; i++) { onUpdate({ sessionUpdate: "tool_call", toolCallId: `host-${i}`, toolName: "echo", rawInput: {} }); onUpdate({ sessionUpdate: "tool_call_update", toolCallId: `host-${i}`, status }); h.client.getLaneRouter()!.forgetToolCall(sid, `host-${i}`) }
+    for (let i = 0; i < 4097; i++) {
+      onUpdate({ sessionUpdate: "tool_call", toolCallId: `host-${i}`, toolName: "echo", rawInput: {} });
+      onUpdate({ sessionUpdate: "tool_call_update", toolCallId: `host-${i}`, status });
+      h.client.getLaneRouter()!.forgetToolCall(sid, `host-${i}`)
+    }
     expect(h.processes[0]!.messages.some(message => message.method === "session/cancel")).toBe(false)
     h.processes[0]!.reply(id, { stopReason: "end_turn" })
     for await (const _ of result.stream) {}
@@ -125,7 +136,13 @@ test("host announcements stay bounded when lane forgetting releases only their m
   const h = v3Harness(), model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
   let onUpdate: (update: any) => void = () => {}, id = 0, sid = ""
   const prompt = h.client.prompt.bind(h.client), observe = spyOn(h.client, "prompt").mockImplementation(options => { onUpdate = options.onUpdate; return prompt(options) })
-  h.handle((message, child) => { if (message.method === "session/prompt") { id = message.id; sid = message.params.sessionId; return true }; if (message.method === "session/cancel") { child.reply(id, { stopReason: "cancelled" }); return true } })
+  h.handle((message, child) => {
+    if (message.method === "session/prompt") {
+      id = message.id; sid = message.params.sessionId; return true
+    }; if (message.method === "session/cancel") {
+      child.reply(id, { stopReason: "cancelled" }); return true
+    }
+  })
   try {
     const result = await model.doStream({ tools: [{ type: "function", name: "echo", inputSchema: {} }], prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })
     for (let i = 0; i <= 4096; i++) { onUpdate({ sessionUpdate: "tool_call", toolCallId: `host-${i}`, toolName: "echo", rawInput: {} }); h.client.getLaneRouter()!.forgetToolCall(sid, `host-${i}`) }
@@ -140,7 +157,10 @@ test("a real scoped lane releases its attached model budget on forgetting", asyn
   h.handle(message => { if (message.method === "session/prompt") { sid = message.params.sessionId; id = message.id; return true } })
   try {
     const result = await model.doStream({ tools: [{ type: "function", name: "echo", inputSchema: {} }], prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })
-    const abort = Reflect.get(model, "promptAborts").get(sid), budget = Reflect.get(model, "announcementBudgets").get(abort), router = h.client.getLaneRouter()!, own = Reflect.get(h.client, "sessionMcpEntries").get(sid)[0].name
+    const abort = Reflect.get(model, "promptAborts").get(sid),
+      budget = Reflect.get(model, "announcementBudgets").get(abort),
+      router = h.client.getLaneRouter()!,
+      own = Reflect.get(h.client, "sessionMcpEntries").get(sid)[0].name
     budget.accept("native", "echo", {}); router.correlate(sid, "native", "echo", {}, own); router.forgetToolCall(sid, "native")
     expect(Reflect.get(budget, "count")).toBe(0)
     h.processes[0]!.reply(id, { stopReason: "end_turn" }); for await (const _ of result.stream) {}

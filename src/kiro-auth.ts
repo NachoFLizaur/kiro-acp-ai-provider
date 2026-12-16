@@ -54,7 +54,9 @@ const envMemos = new Map<string, EnvMemo>()
 const MAX_ENV_MEMOS = 32
 
 function envMemo(env: Record<string, string>): EnvMemo {
-  const key = createHash("sha256").update(JSON.stringify(Object.entries(env).sort(([a], [b]) => a.localeCompare(b)))).digest("hex")
+  const key = createHash("sha256")
+    .update(JSON.stringify(Object.entries(env).sort(([a], [b]) => a.localeCompare(b))))
+    .digest("hex")
   const entry = envMemos.get(key) ?? { expiresAt: 0 }
   envMemos.delete(key)
   envMemos.set(key, entry)
@@ -237,7 +239,11 @@ function execSyncOutcome(args: readonly string[], timeoutMs: number, env?: Recor
  * surfaces as `signal: "SIGTERM"`, which isTimeoutError already classifies.
  * Never rejects.
  */
-function execAsyncOutcome(args: readonly string[], timeoutMs: number, env?: Record<string, string>): Promise<ExecOutcome> {
+function execAsyncOutcome(
+  args: readonly string[],
+  timeoutMs: number,
+  env?: Record<string, string>
+): Promise<ExecOutcome> {
   let launch: ReturnType<typeof kiroLaunch>
   let cwd: string
   try {

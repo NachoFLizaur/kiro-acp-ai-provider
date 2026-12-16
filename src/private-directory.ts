@@ -40,7 +40,7 @@ export function checkedLocation(path: string): { ancestor: string; missing: stri
   }
 }
 
-/** Shared parents are retained, never rolled back by an individual client. Concurrent mkdir is rechecked; transient ENOENT from an older sibling's cleanup is retried at most three times. Unsafe replacements still fail validation. */
+/** Recheck shared parents after races so sibling cleanup cannot authorize unsafe replacements. */
 export function prepareDirectory(path: string): string {
   for (let attempt = 0; ; attempt++) {
     try { return prepareSharedDirectory(path) } catch (error) {

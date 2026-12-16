@@ -30,7 +30,10 @@ test("shared replay omits calls without a matching later result in the rendered 
   expect(formatConversationReplay(prompt.slice(0, 2))).not.toContain("Earlier tool call")
   const result = prompt[2]
   expect(formatConversationReplay([result, ...prompt.slice(0, 2)])).not.toContain("Earlier tool call")
-  const wrongName: LanguageModelV3Prompt = [...prompt.slice(0, 2), { role: "tool", content: [{ type: "tool-result", toolCallId: "write-1", toolName: "other", output: { type: "text", value: "done" } }] }]
+  const wrongName: LanguageModelV3Prompt = [
+    ...prompt.slice(0, 2),
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "write-1", toolName: "other", output: { type: "text", value: "done" } }] }
+  ]
   expect(formatConversationReplay(wrongName)).not.toContain("Earlier tool call")
 })
 
@@ -47,7 +50,10 @@ test.each(["created", "reset", "held", "retired", "crash", "tool continuation"])
     return true
   })
   const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
-  const result = await model.doStream({ headers: { "x-session-affinity": affinity, ...(kind === "reset" ? { "x-session-reset": "true" } : {}) }, prompt: history(kind !== "tool continuation" && kind !== "crash") })
+  const result = await model.doStream({
+    headers: { "x-session-affinity": affinity, ...(kind === "reset" ? { "x-session-reset": "true" } : {}) },
+    prompt: history(kind !== "tool continuation" && kind !== "crash")
+  })
   for await (const _ of result.stream) {}
   expect(h.processes.flatMap(p => p.messages).filter(m => m.method === "session/load")).toHaveLength(["held", "crash"].includes(kind) ? 1 : 0)
   const sent = h.processes.at(-1).messages.find((m: any) => m.method === "session/prompt").params.prompt[0].text

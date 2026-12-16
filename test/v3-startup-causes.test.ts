@@ -33,19 +33,24 @@ for (const [text, cause] of [
   } finally { await other.stop(); warning.mockRestore(); await h.dispose() }
 })
 
-for (const [missing, cause] of [["loadSession", "loadSession missing"], ["strictSessionLoad", "strictSessionLoad missing"], ["close", "session close missing"]] as const) test(`initialize has a distinct cause for ${missing}`, async () => {
-  const h = v3Harness()
-  h.handle((m, p) => {
-    if (m.method !== "initialize") return
-    const result = structuredClone(v3Initialize) as any
-    if (missing === "loadSession") delete result.agentCapabilities.loadSession
-    if (missing === "strictSessionLoad") delete result.agentCapabilities._meta.kiro.strictSessionLoad
-    if (missing === "close") delete result.agentCapabilities.sessionCapabilities.close
-    p.reply(m.id, result); return true
+for (const [missing, cause] of [
+  ["loadSession", "loadSession missing"],
+  ["strictSessionLoad", "strictSessionLoad missing"],
+  ["close", "session close missing"]
+] as const)
+  test(`initialize has a distinct cause for ${missing}`, async () => {
+    const h = v3Harness()
+    h.handle((m, p) => {
+      if (m.method !== "initialize") return
+      const result = structuredClone(v3Initialize) as any
+      if (missing === "loadSession") delete result.agentCapabilities.loadSession
+      if (missing === "strictSessionLoad") delete result.agentCapabilities._meta.kiro.strictSessionLoad
+      if (missing === "close") delete result.agentCapabilities.sessionCapabilities.close
+      p.reply(m.id, result); return true
+    })
+    try { await expect(h.client.start()).rejects.toThrow(cause); expect(h.processes[0]!.messages.some(m => m.method === "session/prompt")).toBe(false) }
+    finally { await h.dispose() }
   })
-  try { await expect(h.client.start()).rejects.toThrow(cause); expect(h.processes[0]!.messages.some(m => m.method === "session/prompt")).toBe(false) }
-  finally { await h.dispose() }
-})
 
 for (const failure of ["vibe", "foreign", "config", "not found", "malformed", "tools"]) test(`a toolless probe names ${failure} evidence without prompting`, async () => {
   const h = v3Harness()
@@ -55,10 +60,26 @@ for (const failure of ["vibe", "foreign", "config", "not found", "malformed", "t
     expect(m.params._meta.kiro.customAgents[0].prompt.trim()).not.toBe("")
     if (failure === "not found") p.notify("_kiro/customAgent/not_found", { sessionId: "probe" })
     p.notify("_kiro/tools/didChange", { sessionId: "probe", tags: failure === "tools" ? [{ tag: "fs_read", source: "builtin" }] : [] })
-    p.reply(m.id, failure === "malformed" ? { sessionId: "probe" } : { sessionId: "probe", modes: { currentModeId: failure === "vibe" ? "vibe" : failure === "foreign" ? "other" : mode }, configOptions: [{ id: "mode", currentValue: failure === "config" ? "vibe" : mode }] })
+    p.reply(
+      m.id,
+      failure === "malformed"
+        ? { sessionId: "probe" }
+        : {
+          sessionId: "probe",
+          modes: { currentModeId: failure === "vibe" ? "vibe" : failure === "foreign" ? "other" : mode },
+          configOptions: [{ id: "mode", currentValue: failure === "config" ? "vibe" : mode }]
+        }
+    )
     return true
   })
-  const cause = { vibe: "vibe mode", foreign: "foreign mode", config: "config mode mismatch", "not found": "custom agent not found", malformed: "malformed probe reply", tools: "unexpected probe tools" }[failure]!
+  const cause = {
+    vibe: "vibe mode",
+    foreign: "foreign mode",
+    config: "config mode mismatch",
+    "not found": "custom agent not found",
+    malformed: "malformed probe reply",
+    tools: "unexpected probe tools"
+  }[failure]!
   try {
     await expect(h.client.start()).rejects.toThrow(cause)
     expect(h.processes[0]!.messages.filter(m => m.method === "session/close").map(m => m.params.sessionId)).toEqual(["probe"])

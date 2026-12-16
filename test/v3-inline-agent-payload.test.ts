@@ -20,7 +20,9 @@ for (const agent of [undefined, "code"]) test(`every new and load carries a stab
       expect(inline.includeMcpJson).toBe(false)
       expect(inline.mcpServers).toEqual({})
       expect(inline.tools).toEqual(request.params.mcpServers.map((server: any) => `@${server.name}`))
-      expect(inline.permissions.rules).toEqual(["builtin", "fs_read", "fs_write", "shell", "web_fetch", "web_search", "subagent", "skill", "power", "context"].map(capability => ({ capability, effect: "deny" })))
+      expect(inline.permissions.rules).toEqual(
+        ["builtin", "fs_read", "fs_write", "shell", "web_fetch", "web_search", "subagent", "skill", "power", "context"].map(capability => ({ capability, effect: "deny" }))
+      )
       if (request.method === "session/load") expect(kiro.requireExisting).toBe(true)
     }
     const saved = requests.at(-1).params._meta.kiro.modeId

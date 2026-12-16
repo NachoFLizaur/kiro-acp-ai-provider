@@ -17,7 +17,15 @@ test("the runner defaults to an omitted engine, with validated explicit override
 })
 
 test("login isolation keeps HOME/original XDG while removing debug/profile overrides", () => {
-  const env = buildEnvironment("/scratch", "/real/kiro-cli", { HOME: "/account", USERPROFILE: "/profile", PATH: "/bin", XDG_DATA_HOME: "/login-data", KIRO_AGENT_CONFIG_DIR: "/foreign", KIRO_ACP_DEBUG_FILE: "/raw-wire", KIRO_LIVE_AUTHENTICATED: "1" })
+  const env = buildEnvironment("/scratch", "/real/kiro-cli", {
+    HOME: "/account",
+    USERPROFILE: "/profile",
+    PATH: "/bin",
+    XDG_DATA_HOME: "/login-data",
+    KIRO_AGENT_CONFIG_DIR: "/foreign",
+    KIRO_ACP_DEBUG_FILE: "/raw-wire",
+    KIRO_LIVE_AUTHENTICATED: "1"
+  })
   expect(env.HOME).toBe("/account"); expect(env.USERPROFILE).toBe("/profile")
   expect(env.XDG_DATA_HOME).toBe("/scratch/data"); expect(env.KIRO_LIVE_AUTH_XDG_DATA_HOME).toBe("/login-data")
   expect(env.KIRO_LIVE_AUTH_XDG_CONFIG_HOME).toBe("/account/.config")
@@ -35,7 +43,12 @@ test("the guard allows only protocol/login-status/version and classifies the two
 
 test("the inline-dropping wrapper preserves every other request byte value", () => {
   for (const method of ["session/new", "session/load"]) {
-    const before = { jsonrpc: "2.0", id: 7, method, params: { cwd: "/work", sessionId: "id", mcpServers: [], _meta: { host: "kept", kiro: { customAgents: [{ id: "own" }], modeId: "own", requireExisting: true } } } }
+    const before = {
+      jsonrpc: "2.0",
+      id: 7,
+      method,
+      params: { cwd: "/work", sessionId: "id", mcpServers: [], _meta: { host: "kept", kiro: { customAgents: [{ id: "own" }], modeId: "own", requireExisting: true } } }
+    }
     const after = JSON.parse(stripInline(JSON.stringify(before)))
     expect(after.params._meta.kiro.customAgents).toBeUndefined()
     after.params._meta.kiro.customAgents = before.params._meta.kiro.customAgents
@@ -60,7 +73,8 @@ test("scratch publication has private modes and conservative dead-owner cleanup"
     const kill = spyOn(process, "kill").mockImplementation((pid) => { if (pid === process.pid) return true; throw Object.assign(new Error("dead"), { code: "ESRCH" }) })
     try { cleanupScratch(root) } finally { kill.mockRestore() }
     expect(existsSync(join(root, "kiro-live-dead"))).toBe(false)
-    for (const path of [active, ...["kiro-live-unknown", "kiro-live-invalid", ".kiro-live-unpublished", "kiro-live-link", "outside/keep"].map(name => join(root, name))]) expect(existsSync(path)).toBe(true)
+    for (const path of [active, ...["kiro-live-unknown", "kiro-live-invalid", ".kiro-live-unpublished", "kiro-live-link", "outside/keep"].map(name => join(root, name))])
+      expect(existsSync(path)).toBe(true)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -86,17 +100,18 @@ test("cancelled login preparation cannot continue into worker work", async () =>
   expect(started).toBe(false)
 })
 
-for (const args of [[], ["--engine", "v2"], ["--engine", "v3"], ["--only", "cross-engine,wrapper-fallback", "--max-prompts", "0"]]) test(`dry run is side-effect-free: ${args.join(" ") || "default"}`, () => {
-  const root = mkdtempSync(join(tmpdir(), "live-dry-"))
-  try {
-    const report = join(root, "report.json")
-    const result = spawnSync(process.execPath, ["scripts/live/run.ts", ...args, "--report", report, "--dry-run"], {
-      cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 10000,
-      env: { ...process.env, HOME: root, TMPDIR: root, KIRO_LIVE_WORKER: "1", KIRO_LIVE_ROOT: "/must-not-use", KIRO_LIVE_AUTHENTICATED: "0", PATH: root, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "" },
-    })
-    expect(result.status).toBe(0); expect(result.stderr).toBe("")
-    expect(result.stdout).toContain("No SDK import, build, credentials, scratch cleanup or Kiro invocation")
-    if (!args.includes("--engine")) expect(result.stdout).toContain("default (no engine option")
-    expect(readdirSync(root)).toEqual([])
-  } finally { rmSync(root, { recursive: true, force: true }) }
-})
+for (const args of [[], ["--engine", "v2"], ["--engine", "v3"], ["--only", "cross-engine,wrapper-fallback", "--max-prompts", "0"]])
+  test(`dry run is side-effect-free: ${args.join(" ") || "default"}`, () => {
+    const root = mkdtempSync(join(tmpdir(), "live-dry-"))
+    try {
+      const report = join(root, "report.json")
+      const result = spawnSync(process.execPath, ["scripts/live/run.ts", ...args, "--report", report, "--dry-run"], {
+        cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8", timeout: 10000,
+        env: { ...process.env, HOME: root, TMPDIR: root, KIRO_LIVE_WORKER: "1", KIRO_LIVE_ROOT: "/must-not-use", KIRO_LIVE_AUTHENTICATED: "0", PATH: root, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "" },
+      })
+      expect(result.status).toBe(0); expect(result.stderr).toBe("")
+      expect(result.stdout).toContain("No SDK import, build, credentials, scratch cleanup or Kiro invocation")
+      if (!args.includes("--engine")) expect(result.stdout).toContain("default (no engine option")
+      expect(readdirSync(root)).toEqual([])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })

@@ -1,4 +1,19 @@
-import { chmodSync, closeSync, fchmodSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  closeSync,
+  fchmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync
+} from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomBytes } from "node:crypto"
@@ -20,7 +35,11 @@ function owner(directory: string): Owner {
   const data = JSON.parse(regular(join(directory, MARKER)).bytes.toString()) as Owner
   if (Object.keys(data).sort().join() !== "agent,created,hostname,package,pid" || data.package !== PACKAGE ||
     !Number.isSafeInteger(data.pid) || data.pid <= 0 || typeof data.hostname !== "string" ||
-    !Number.isFinite(data.created) || data.created <= 0 || typeof data.agent !== "string" || !/^[a-zA-Z0-9_-]+$/.test(data.agent)) {
+    !Number.isFinite(data.created) ||
+    data.created <= 0 ||
+    typeof data.agent !== "string" ||
+    !/^[a-zA-Z0-9_-]+$/.test(data.agent)
+  ) {
     throw new Error("Invalid private agent marker")
   }
   return data
@@ -44,7 +63,7 @@ function remove(directory: string, name: string): void {
   for (const dir of dirs.reverse()) rmdirSync(dir)
 }
 
-/** Sweep only marked, same-host directories after ESRCH proves their pid dead; ambiguity keeps them. */
+/** Require same-host markers and ESRCH before sweeping so uncertain ownership retains files. */
 export function sweepPrivateAgents(parent: string): void {
   try {
     checkAncestors(parent); checkDirectory(parent, true)
@@ -72,7 +91,7 @@ export interface PrivateAgent {
   cleanup: () => void
 }
 
-/** Verify the real directory inventory, ownership, modes and bytes before use; mismatches fail. Windows skips directory owner/mode checks. */
+/** Verify inventory and bytes before use so replaced profiles cannot inherit changes. */
 export function createPrivateAgent(config: Record<string, unknown>, workspace?: string): PrivateAgent {
   const name = config.name
   if (typeof name !== "string" || !/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error("Invalid private agent name")
@@ -83,7 +102,8 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
     let directory: string | undefined
     try {
       const location = checkedLocation(parent)
-      if (excluded && isInsideDirectory(excluded, join(location.ancestor, ...location.missing))) throw new Error("Private agent parent is inside the workspace")
+      if (excluded && isInsideDirectory(excluded, join(location.ancestor, ...location.missing)))
+        throw new Error("Private agent parent is inside the workspace")
       const canonical = prepareDirectory(parent)
       sweepPrivateAgents(canonical)
       directory = mkdtempSync(join(canonical, "client-"))
@@ -91,15 +111,21 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
       const kiro = join(directory, ".kiro"), agentsDirectory = join(kiro, "agents")
       mkdirSync(kiro, { mode: 0o700 }); mkdirSync(agentsDirectory, { mode: 0o700 })
       const path = join(agentsDirectory, `${name}.json`)
-      const markerBytes = Buffer.from(JSON.stringify({ package: PACKAGE, pid: process.pid, hostname: hostname(), created: Date.now(), agent: name }))
+      const markerBytes = Buffer.from(
+        JSON.stringify({ package: PACKAGE, pid: process.pid, hostname: hostname(), created: Date.now(), agent: name })
+      )
       writeFileSync(join(directory, MARKER), markerBytes, { flag: "wx", mode: 0o400 })
       chmodSync(join(directory, MARKER), 0o400)
       const dirs = [directory, kiro, agentsDirectory]
       const identities = dirs.map(dir => lstatSync(dir))
       const chain = () => {
         checkAncestors(canonical)
-        dirs.forEach((dir, i) => { checkDirectory(dir, true); if (!sameIdentity(lstatSync(dir), identities[i]!)) throw new Error(`${dir}: directory replaced`) })
-        if (!regular(join(directory!, MARKER)).bytes.equals(markerBytes)) throw new Error("Private agent marker changed")
+        dirs.forEach((dir, i) => {
+          checkDirectory(dir, true);
+          if (!sameIdentity(lstatSync(dir), identities[i]!)) throw new Error(`${dir}: directory replaced`)
+        })
+        if (!regular(join(directory!, MARKER)).bytes.equals(markerBytes))
+          throw new Error("Private agent marker changed")
       }
       const write = () => {
         chain()
@@ -121,7 +147,8 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
         try {
           const file = regular(path)
           valid = file.bytes.equals(bytes) && (file.info.mode & 0o222) === 0 &&
-            (process.platform === "win32" || ((file.info.mode & 0o777) === 0o444 && dirs.every(dir => (lstatSync(dir).mode & 0o777) === 0o555)))
+            (process.platform === "win32" ||
+              ((file.info.mode & 0o777) === 0o444 && dirs.every(dir => (lstatSync(dir).mode & 0o777) === 0o555)))
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
         }
@@ -130,11 +157,13 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
       write(); verify()
       const ownDirectory = directory
       return { directory, agentsDirectory, path, verify, cleanup: () => {
-        try { chain(); remove(ownDirectory, name) } catch { /* retain unexpected content */ }
-      } }
+          try { chain(); remove(ownDirectory, name) } catch { /* retain unexpected content */ }
+        } }
     } catch (error) {
       failures.push(`${parent}: ${(error as Error).message}`)
-      if (directory) { try { remove(directory, name) } catch { /* retain partial or unexpected content */ } }
+      if (directory) {
+        try { remove(directory, name) } catch { /* retain partial or unexpected content */ }
+      }
       if ((error as NodeJS.ErrnoException).code === "ENOENT" && retry < 3) return attempt(parent, retry + 1)
       return undefined
     }

@@ -53,11 +53,11 @@ export interface ToolExecuteResponse {
 }
 
 export interface IPCServerOptions {
-  /** @internal Resolve the currently registered v3 bridge rather than trusting incoming tool identity. */
+  /** @internal Registered v3 ownership, not peer identity, authorizes the bridge. */
   laneOwner?: (sessionId: string) => { serverName: string; laneId: string; generation: string } | undefined
   host?: string
   callMs?: number
-  /** Read cached ownership at admission, settlement and held-response write; false or throw cancels. Omit for legacy delivery. */
+  /** Recheck ownership before delivery so false or throw cancels instead of leaking results. */
   canDeliverResult?: (call: Pick<PendingToolCall, "callId" | "laneId" | "laneGeneration">) => boolean
   /** Observe newly retired call ids; subscribe before admitting host work. */
   onToolCallCancelled?: (callId: string) => void
@@ -66,9 +66,9 @@ export interface IPCServerOptions {
 }
 
 export interface IPCServer {
-  /** Read pending work for one bridge without coupling unrelated sessions or retaining another call store. */
+  /** Inspect one bridge without coupling unrelated sessions. */
   hasPendingLane?(laneId: string): boolean
-  /** Cancel the selected bridge generation, or all its pending calls when no generation is supplied. */
+  /** Omitting generation intentionally cancels all pending calls for this bridge. */
   cancelLane?(laneId: string, generation?: string): void
   /** Observe unmarked pending-request disconnects using their captured generation. */
   onLaneDisconnect?(listener: (laneId: string, generation?: string) => void): () => void
@@ -91,10 +91,14 @@ export interface IPCServer {
 // ---------------------------------------------------------------------------
 
 /* Charge shared intake bytes before buffering on every route; over-limit uploads are destroyed.
-   Completion or failure detaches reader listeners and releases chunks/charges before the held phase. */
+   Completion or failure releases intake charges before the held response. */
 function readBody(req: http.IncomingMessage, intake: { bytes: number }): Promise<string>
 function readBody<T>(req: http.IncomingMessage, intake: { bytes: number }, decode: (raw: string) => T): Promise<T>
-function readBody(req: http.IncomingMessage, intake: { bytes: number }, decode: (raw: string) => unknown = raw => raw): Promise<unknown> {
+function readBody(
+  req: http.IncomingMessage,
+  intake: { bytes: number },
+  decode: (raw: string) => unknown = raw => raw
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let settled = false
     const chunks: Buffer[] = []
@@ -178,7 +182,11 @@ const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
 const MAX_BODY_INTAKE = 64 * 1024 * 1024
 const MAX_PENDING_CALLS = 1_000
 const MAX_RETIRED_CALL_IDS = 1_000
-const CANCELLED_RESULT: ToolExecuteResponse = { status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" }
+const CANCELLED_RESULT: ToolExecuteResponse = {
+  status: "error",
+  code: "TOOL_CANCELLED",
+  error: "Tool execution was cancelled"
+}
 
 class IPCServerImpl implements IPCServer {
   private server: http.Server | null = null
@@ -198,7 +206,10 @@ class IPCServerImpl implements IPCServer {
   constructor(options: IPCServerOptions = {}) {
     this.laneRouter = new LaneRouter(call => this.cancelToolCall(call.callId), options.laneOwner, call => {
       const pending = this.pendingCalls.get(call.callId)
-      return pending !== undefined && pending.laneId === call.laneId && pending.laneGeneration === call.laneGeneration && this.callAllowed(call.callId, pending)
+      return pending !== undefined &&
+        pending.laneId === call.laneId &&
+        pending.laneGeneration === call.laneGeneration &&
+        this.callAllowed(call.callId, pending)
     }, call => { this.cancelToolCall(call.callId) })
     this.host = options.host ?? "127.0.0.1"
     this.callMs = options.callMs ?? deriveToolTimeLimits().callMs
@@ -215,9 +226,11 @@ class IPCServerImpl implements IPCServer {
 
   cancelLane(laneId: string, generation?: string): void {
     for (const [id, call] of this.pendingCalls) {
-      if (call.laneId === laneId && (generation === undefined || call.laneGeneration === generation)) this.cancelToolCall(id)
+      if (call.laneId === laneId && (generation === undefined || call.laneGeneration === generation))
+        this.cancelToolCall(id)
     }
-    if (!this.canDeliverResult || generation !== undefined || this.laneRouter.getLaneGeneration(laneId) !== undefined) this.laneRouter.cancel(laneId, generation)
+    if (!this.canDeliverResult || generation !== undefined || this.laneRouter.getLaneGeneration(laneId) !== undefined)
+      this.laneRouter.cancel(laneId, generation)
   }
 
   async start(): Promise<number> {
@@ -337,7 +350,7 @@ class IPCServerImpl implements IPCServer {
     pending.resolve(this.admitResult(callId, pending, response))
   }
 
-  // Read the one ownership hook and existing retirement marker at each boundary; refusal always strips all host content.
+  // Recheck ownership and retirement at each boundary so refusal always strips host content.
   private callAllowed(callId: string, call: Pick<PendingCallEntry, "laneId" | "laneGeneration">): boolean {
     if (!this.canDeliverResult) return true
     if (this.hasRetiredCall(callId) || this.laneRouter.isCancelled(call)) return false
@@ -345,7 +358,11 @@ class IPCServerImpl implements IPCServer {
     catch { return false }
   }
 
-  private admitResult(callId: string, call: Pick<PendingCallEntry, "laneId" | "laneGeneration">, result: ToolExecuteResponse): ToolExecuteResponse {
+  private admitResult(
+    callId: string,
+    call: Pick<PendingCallEntry, "laneId" | "laneGeneration">,
+    result: ToolExecuteResponse
+  ): ToolExecuteResponse {
     if (this.callAllowed(callId, call)) return result
     this.retireCall(callId)
     return CANCELLED_RESULT
@@ -409,7 +426,9 @@ class IPCServerImpl implements IPCServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    let body: { callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string; laneGeneration?: string }
+    let body: {
+      callId?: string; toolName?: string; args?: Record<string, unknown>; laneId?: string; laneGeneration?: string
+    }
     try {
       body = await readPendingBody(req, this.bodyIntake)
     } catch {
@@ -456,12 +475,20 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
-    const pendingCall: PendingToolCall = { callId, toolName, args: body.args ?? {}, ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}),
+    const pendingCall: PendingToolCall = {
+      callId,
+      toolName,
+      args: body.args ?? {},
+      ...(typeof body.laneId === "string" ? { laneId: body.laneId } : {}),
       ...(typeof body.laneGeneration === "string" ? { laneGeneration: body.laneGeneration } : {}),
     }
     body.args = undefined
     if (!this.laneRouter.admit(pendingCall)) {
-      respond(res, 503, { status: "error", error: "Pending tool call exceeds the admission limits", code: "PENDING_ARGUMENT_LIMIT" })
+      respond(res, 503, {
+        status: "error",
+        error: "Pending tool call exceeds the admission limits",
+        code: "PENDING_ARGUMENT_LIMIT"
+      })
       return
     }
 
@@ -577,7 +604,8 @@ class IPCServerImpl implements IPCServer {
 
     const callId = body.callId!
     const pending = this.pendingCalls.get(callId)
-    if (typeof callId === "string" && (body.reason === "mcp-cancelled" || body.reason === "bridge-closed")) this.retireCall(callId)
+    if (typeof callId === "string" && (body.reason === "mcp-cancelled" || body.reason === "bridge-closed"))
+      this.retireCall(callId)
     const cancelled = this.cancelToolCall(callId)
     if (body.reason === "bridge-closed") {
       const laneId = pending?.laneId ?? body.laneId, generation = pending?.laneGeneration ?? body.laneGeneration

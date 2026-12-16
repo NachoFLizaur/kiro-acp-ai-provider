@@ -18,7 +18,10 @@ for (const action of ["cancelTurn", "Kiro cancellation"]) test(`${action} signal
       if (m.method === "session/prompt") {
         const bridge = Reflect.get(client, "sessionMcpEntries").get(m.params.sessionId)[0]
         const path = bridge.args[bridge.args.indexOf("--tools") + 1], file = JSON.parse(readFileSync(path, "utf8"))
-        p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "kiro-call", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: bridge.name } } } })
+        p.notify("session/update", {
+          sessionId: m.params.sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "kiro-call", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: bridge.name } } }
+        })
         p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage", usagePercentage: 1 } } } })
         const server = client.getIPCServer()!
         held = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` },
@@ -66,14 +69,14 @@ test("mixed late results cannot lend shared synthetic media to a fresh user quer
     h.server.retireCall("cancelled")
     const model = new KiroACPLanguageModel("model", { client: h.client })
     const options: any = { prompt: [
-      { role: "assistant", content: [{ type: "tool-call", toolCallId: "cancelled", toolName: "echo", input: {} }, { type: "tool-call", toolCallId: "other", toolName: "echo", input: {} }] },
-      { role: "tool", content: [
-        { type: "tool-result", toolCallId: "cancelled", toolName: "echo", output: { type: "text", value: "LATE_SECRET" } },
-        { type: "tool-result", toolCallId: "other", toolName: "echo", output: { type: "text", value: "allowed" } },
-      ] },
-      { role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, { type: "file", mediaType: "image/png", data: "SECRET_IMAGE" }] },
-      { role: "user", content: [{ type: "text", text: "new query" }] },
-    ] }
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "cancelled", toolName: "echo", input: {} }, { type: "tool-call", toolCallId: "other", toolName: "echo", input: {} }] },
+        { role: "tool", content: [
+            { type: "tool-result", toolCallId: "cancelled", toolName: "echo", output: { type: "text", value: "LATE_SECRET" } },
+            { type: "tool-result", toolCallId: "other", toolName: "echo", output: { type: "text", value: "allowed" } },
+          ] },
+        { role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, { type: "file", mediaType: "image/png", data: "SECRET_IMAGE" }] },
+        { role: "user", content: [{ type: "text", text: "new query" }] },
+      ] }
     const filtered = Reflect.get(model, "withoutCancelledResults").call(model, options)
     expect(JSON.stringify(filtered.prompt)).not.toContain("LATE_SECRET")
     expect(JSON.stringify(filtered.prompt)).not.toContain("SECRET_IMAGE")

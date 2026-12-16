@@ -27,7 +27,9 @@ test("clear wins an invalidation during replacement setup and blocks prompts unt
     clearing = h.client.executeCommand(previous, "clear")
     await deadline(entered)
     h.processes[0]!.notify("session/update", { sessionId: previous, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
-    await expect(model.doStream({ tools, headers, prompt: [...old, { role: "user", content: [{ type: "text", text: "racing request" }] }] })).rejects.toMatchObject({ data: { reason: "session-busy" } })
+    await expect(model.doStream({ tools, headers, prompt: [...old, { role: "user", content: [{ type: "text", text: "racing request" }] }] })).rejects.toMatchObject({
+      data: { reason: "session-busy" }
+    })
     const mode = pending.m.params._meta.kiro.modeId
     pending.p.notify("_kiro/tools/didChange", { sessionId: "replacement", tags: [{ tag: `@${pending.m.params.mcpServers[0].name}/echo`, source: "mcp" }] })
     pending.p.reply(pending.m.id, { sessionId: "replacement", modes: { currentModeId: mode }, configOptions: [{ id: "mode", currentValue: mode }, ...v3ConfigOptions()] })

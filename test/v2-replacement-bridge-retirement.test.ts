@@ -11,7 +11,11 @@ const test = isolatedTests(import.meta.url)
 test("a confirmed v2 replacement closes only its idle superseded SDK bridge", async () => {
   const h = v3Harness({ engine: "v2" }), model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true), headers = { "x-session-affinity": "conversation" }
-  const options = { headers, tools: [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }], prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "query" }] }] }
+  const options = {
+    headers,
+    tools: [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }],
+    prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "query" }] }]
+  }
   let oldBridge: ReturnType<typeof mcpProcess> | undefined, newBridge: ReturnType<typeof mcpProcess> | undefined
   try {
     for await (const _ of (await model.doStream(options)).stream) {}
@@ -50,7 +54,14 @@ for (const guard of ["prompt", "pending call", "unowned file", "shared file", "m
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
   let pending: Promise<Response> | undefined, running: Promise<unknown> | undefined, promptId = 0
   try {
-    for await (const _ of (await model.doStream({ headers: { "x-session-affinity": "guard" }, tools: [{ type: "function", name: "echo", inputSchema: {} }], prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }] })).stream) {}
+    for await (const _ of (
+      await model.doStream({
+        headers: { "x-session-affinity": "guard" },
+        tools: [{ type: "function", name: "echo", inputSchema: {} }],
+        prompt: [{ role: "user", content: [{ type: "text", text: "query" }] }]
+      })
+    ).stream) {
+    }
     const id = loadPersistedSession(h.cwd, "guard")!.kiroSessionId
     const entries = Reflect.get(h.client, "sessionMcpEntries"), entry = entries.get(id)[0]
     const path = entry.args[entry.args.indexOf("--tools") + 1], owned = Reflect.get(h.client, "sessionToolsFiles") as Set<string>
@@ -61,7 +72,11 @@ for (const guard of ["prompt", "pending call", "unowned file", "shared file", "m
       expect(server.hasPendingLane(path)).toBe(false)
     } else if (guard === "pending call") {
       server.getLaneRouter().register(id, () => {}, path)
-      pending = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: "held", toolName: "echo", args: {}, laneId: path }) })
+      pending = fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${server.getSecret()}` },
+        body: JSON.stringify({ callId: "held", toolName: "echo", args: {}, laneId: path })
+      })
       for (let i = 0; !server.hasPendingCall("held") && i < 100; i++) await Bun.sleep(1)
       expect(server.hasPendingLane(path)).toBe(true)
     } else if (guard === "unowned file") owned.delete(path)

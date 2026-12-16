@@ -79,7 +79,9 @@ export class LaneRouter {
   private pendingArgumentBytes = 0
 
   constructor(private readonly cancelCall: (call: PendingToolCall) => void = () => {},
-    private readonly owner?: (sessionId: string) => { serverName: string; laneId: string; generation: string } | undefined,
+    private readonly owner?: (
+      sessionId: string
+    ) => { serverName: string; laneId: string; generation: string } | undefined,
     private readonly pending?: (call: PendingToolCall) => boolean,
     private readonly retireCall: (call: PendingToolCall) => void = () => {}) {}
 
@@ -93,7 +95,13 @@ export class LaneRouter {
   // Lane lifecycle
   // -------------------------------------------------------------------------
 
-  register(sessionId: string, handler: (call: PendingToolCall) => void, laneId?: string, generation?: string, modelAnnouncements?: ToolAnnouncements): void {
+  register(
+    sessionId: string,
+    handler: (call: PendingToolCall) => void,
+    laneId?: string,
+    generation?: string,
+    modelAnnouncements?: ToolAnnouncements
+  ): void {
     this.lanes.set(sessionId, {
       sessionId,
       laneId,
@@ -109,7 +117,7 @@ export class LaneRouter {
     this.drainBufferedCalls()
   }
 
-  /** Remove only a matching stream handler; omitting the owner retains explicit administrative cleanup. */
+  /** Omitting the handler intentionally allows administrative cleanup of the session. */
   unregister(sessionId: string, handler?: (call: PendingToolCall) => void): void {
     if (handler && this.lanes.get(sessionId)?.handler !== handler) return
     this.lanes.delete(sessionId)
@@ -127,12 +135,18 @@ export class LaneRouter {
       this.withdraw(call.callId)
     }
     for (const [sessionId, lane] of this.lanes) {
-      if (lane.laneId === laneId && (generation === undefined || lane.generation === generation)) this.lanes.delete(sessionId)
+      if (lane.laneId === laneId && (generation === undefined || lane.generation === generation))
+        this.lanes.delete(sessionId)
     }
     for (let i = this.bufferedCalls.length - 1; i >= 0; i--) {
       const buffered = this.bufferedCalls[i]
       if (buffered.call.laneId !== laneId) continue
-      if (generation !== undefined && buffered.call.laneGeneration !== undefined && buffered.call.laneGeneration !== generation) continue
+      if (
+        generation !== undefined &&
+        buffered.call.laneGeneration !== undefined &&
+        buffered.call.laneGeneration !== generation
+      )
+        continue
       clearTimeout(buffered.timer)
       this.bufferedCalls.splice(i, 1)
       this.rejectCall(buffered.call)
@@ -166,7 +180,14 @@ export class LaneRouter {
     const lane = this.lanes.get(sessionId)
     if (!lane) return
     const owner = this.owner?.(sessionId)
-    if (this.owner && (!owner || owner.laneId !== lane.laneId || owner.generation !== lane.generation || serverName !== owner.serverName)) return
+    if (
+      this.owner &&
+      (!owner ||
+        owner.laneId !== lane.laneId ||
+        owner.generation !== lane.generation ||
+        serverName !== owner.serverName)
+    )
+      return
     // Sweep stale correlations (older than TTL)
     const now = Date.now()
     for (const [id, correlation] of lane.pendingCorrelations) {
@@ -210,16 +231,27 @@ export class LaneRouter {
     return this.lanes.get(sessionId)?.pendingCorrelations.get(toolCallId)?.hostCallId
   }
 
-  /** Check current bridge, correlation, lane and IPC ownership together before settlement; conflicting or absent proof refuses.
-   * @internal Peer identity may be omitted, never contradicted or malformed. */
-  getOwnedHostCallId(sessionId: string, toolCallId: string, identity: { present: boolean; value?: unknown }): string | undefined {
+  /** Check all current owners before settlement so absent or conflicting proof refuses.
+   * @internal */
+  getOwnedHostCallId(
+    sessionId: string,
+    toolCallId: string,
+    identity: { present: boolean; value?: unknown }
+  ): string | undefined {
     const owner = this.owner?.(sessionId), lane = this.lanes.get(sessionId)
     if (!owner || !lane || lane.laneId !== owner.laneId || lane.generation !== owner.generation) return
     if (identity.present && identity.value !== owner.serverName) return
     const correlation = lane.pendingCorrelations.get(toolCallId)
     if (correlation?.serverName !== owner.serverName || !correlation.hostCallId) return
     const call = lane.calls.get(correlation.hostCallId)
-    if (!call || call.laneId !== lane.laneId || call.laneGeneration !== lane.generation || this.isCancelled(call) || !this.pending?.(call)) return
+    if (
+      !call ||
+      call.laneId !== lane.laneId ||
+      call.laneGeneration !== lane.generation ||
+      this.isCancelled(call) ||
+      !this.pending?.(call)
+    )
+      return
     return call.callId
   }
 
@@ -234,18 +266,27 @@ export class LaneRouter {
   // Routing
   // -------------------------------------------------------------------------
 
-  /** Check UTF-8 identity limits and retained argument totals before admission; refusal stores nothing, withdrawal clears shared arguments.
-   * @internal No announcement or engine bypass; repeated admission of the same object is free. */
+  /** Charge identities and arguments before admission so no engine can bypass retained limits.
+   * @internal */
   admit(call: PendingToolCall): boolean {
     const previous = this.admittedCalls.get(call.callId)
     if (previous) return previous.call === call
-    for (const [value, limit] of [[call.callId, TOOL_ANNOUNCEMENT_LIMITS.idBytes], [call.toolName, TOOL_ANNOUNCEMENT_LIMITS.idBytes], [call.laneId, 4096], [call.laneGeneration, TOOL_ANNOUNCEMENT_LIMITS.idBytes]] as const) {
+    for (const [value, limit] of [
+      [call.callId, TOOL_ANNOUNCEMENT_LIMITS.idBytes],
+      [call.toolName, TOOL_ANNOUNCEMENT_LIMITS.idBytes],
+      [call.laneId, 4096],
+      [call.laneGeneration, TOOL_ANNOUNCEMENT_LIMITS.idBytes]
+    ] as const) {
       if (value !== undefined && (typeof value !== "string" || Buffer.byteLength(value) > limit)) return false
     }
     const key = call.laneId ?? ""
     let bytes: number
     try { bytes = Buffer.byteLength(JSON.stringify(call.args)) } catch { return false }
-    if ((this.argumentBytes.get(key) ?? 0) + bytes > MAX_PENDING_ARGUMENT_BYTES || this.pendingArgumentBytes + bytes > MAX_SERVER_ARGUMENT_BYTES) return false
+    if (
+      (this.argumentBytes.get(key) ?? 0) + bytes > MAX_PENDING_ARGUMENT_BYTES ||
+      this.pendingArgumentBytes + bytes > MAX_SERVER_ARGUMENT_BYTES
+    )
+      return false
     try { rememberToolCallArguments(call) } catch { return false }
     this.admittedCalls.set(call.callId, { call, key, bytes })
     this.argumentBytes.set(key, (this.argumentBytes.get(key) ?? 0) + bytes)
@@ -299,7 +340,8 @@ export class LaneRouter {
       admitted.call.args = {}
     }
     for (const lane of this.lanes.values()) {
-      for (const [id, correlation] of lane.pendingCorrelations) if (correlation.hostCallId === callId) this.forgetToolCall(lane.sessionId, id)
+      for (const [id, correlation] of lane.pendingCorrelations)
+        if (correlation.hostCallId === callId) this.forgetToolCall(lane.sessionId, id)
       lane.calls.delete(callId); lane.boundCalls.delete(callId)
     }
     for (let index = this.bufferedCalls.length - 1; index >= 0; index--) {
@@ -310,8 +352,8 @@ export class LaneRouter {
     }
   }
 
-  /** Release only the captured admission after synchronous result settlement succeeds; replacement calls remain untouched.
-   * @internal A failed resolver preserves the still-pending charge. */
+  /** Release captured admission only after settlement so failures retain the pending charge.
+   * @internal */
   settle(callId: string, resolve: () => void): void {
     const admission = this.admittedCalls.get(callId)
     resolve()
@@ -466,7 +508,7 @@ export class LaneRouter {
     return [...this.lanes.values()].find((lane) => lane.laneId === call.laneId)
   }
 
-  /** Read existing cancellation markers and current generation before routing/delivery; stale snapshots refuse, legacy unmarked lanes bypass. */
+  /** Check markers and generation before routing so stale snapshots refuse delivery. */
   isCancelled(call: Pick<PendingToolCall, "laneId" | "laneGeneration">): boolean {
     const laneId = call.laneId!
     if (this.cancelledLanes.has(laneId)) return true

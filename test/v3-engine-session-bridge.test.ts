@@ -93,9 +93,9 @@ test("two host-tool continuations reuse the bridge but not an old turn generatio
         const file = JSON.parse(readFileSync(path, "utf8"))
         snapshots.push({ path, file, sessionId: m.params.sessionId })
         p.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 100 + turn, method: "session/request_permission", params: {
-          sessionId: m.params.sessionId, toolCall: { toolCallId: `call-${turn}` }, options: [{ optionId: "accept", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }],
-          _meta: { kiro: { mcpTool: { identity: { serverName: bridge.name } } } },
-        } }) + "\n")
+            sessionId: m.params.sessionId, toolCall: { toolCallId: `call-${turn}` }, options: [{ optionId: "accept", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }],
+            _meta: { kiro: { mcpTool: { identity: { serverName: bridge.name } } } },
+          } }) + "\n")
         return true
       }
       if (m.result?.outcome) {
@@ -108,7 +108,10 @@ test("two host-tool continuations reuse the bridge but not an old turn generatio
     const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
     for (let index = 1; index <= 2; index++) {
       const prompt: any[] = [{ role: "user", content: [{ type: "text", text: `turn ${index}` }] }]
-      const options = { headers: { "x-session-affinity": "tools" }, tools: [{ type: "function" as const, name: "echo", description: `turn ${index}`, inputSchema: { type: "object" as const, properties: {} } }] }
+      const options = {
+        headers: { "x-session-affinity": "tools" },
+        tools: [{ type: "function" as const, name: "echo", description: `turn ${index}`, inputSchema: { type: "object" as const, properties: {} } }]
+      }
       const parts: any[] = []
       for await (const part of (await model.doStream({ ...options, prompt })).stream) parts.push(part)
       expect(parts.some(part => part.type === "tool-call" && part.toolCallId === `call-${index}`)).toBe(true)

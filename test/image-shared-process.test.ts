@@ -16,7 +16,13 @@ test("a cancelled image handoff keeps a sibling conversation on the legacy proce
     if (imageSession) { siblingSession = message.params.sessionId; siblingId = message.id; return true }
     imageSession = message.params.sessionId
     const lane = Reflect.get(model, "sessionToolsFiles").get(imageSession), server = h.client.getIPCServer()!
-    requests.push(fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` }, body: JSON.stringify({ callId: "image", toolName: "echo", args: {}, laneId: lane.filePath }) }))
+    requests.push(
+      fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${server.getSecret()}` },
+        body: JSON.stringify({ callId: "image", toolName: "echo", args: {}, laneId: lane.filePath })
+      })
+    )
     return true
   })
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
@@ -27,7 +33,19 @@ test("a cancelled image handoff keeps a sibling conversation on the legacy proce
     const stop = spyOn(h.client, "stop")
     const schedule = globalThis.setTimeout, timers = spyOn(globalThis, "setTimeout").mockImplementation(schedule)
     try {
-      const waiting = model.doStream({ tools, headers, abortSignal: abort.signal, prompt: [user("image"), { role: "assistant", content: [{ type: "tool-call", toolCallId: "image", toolName: "echo", input: {} }] }, { role: "tool", content: [{ type: "tool-result", toolCallId: "image", toolName: "echo", output: { type: "content", value: [{ type: "image-data", data: "aW1hZ2U=", mediaType: "image/png" }] } }] }] })
+      const waiting = model.doStream({
+        tools,
+        headers,
+        abortSignal: abort.signal,
+        prompt: [
+          user("image"),
+          { role: "assistant", content: [{ type: "tool-call", toolCallId: "image", toolName: "echo", input: {} }] },
+          {
+            role: "tool",
+            content: [{ type: "tool-result", toolCallId: "image", toolName: "echo", output: { type: "content", value: [{ type: "image-data", data: "aW1hZ2U=", mediaType: "image/png" }] } }]
+          }
+        ]
+      })
       await new Promise(resolve => setImmediate(resolve)); abort.abort()
       for await (const _ of (await deadline(waiting)).stream) {}
       expect(stop).not.toHaveBeenCalled()

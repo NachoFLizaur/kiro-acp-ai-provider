@@ -1,5 +1,20 @@
 import { randomBytes } from "node:crypto"
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
@@ -86,11 +101,10 @@ function cleanupOldBridges(directory: string, current: string, legacy: string): 
   } catch { /* best effort */ }
 }
 
-/**
- * Verify directories before atomically repairing regular files; verify() rechecks and repairs cached bytes.
- * Cleanup only regular stale files under verified parents; unsafe directories fall back or fail. Windows skips ownership and modes.
- */
-export function extractBridge(source: EmbeddedBridge): { path: string; verify: () => boolean; temporaryDirectory?: string; cleanup?: () => void } {
+/** Recheck directories before repair so unsafe cache paths cannot be overwritten. */
+export function extractBridge(source: EmbeddedBridge): {
+  path: string; verify: () => boolean; temporaryDirectory?: string; cleanup?: () => void
+} {
   const { bytes, sha256 } = source
   const failures: string[] = []
   const recordFailure = (path: string, error: unknown) => {
@@ -115,7 +129,11 @@ export function extractBridge(source: EmbeddedBridge): { path: string; verify: (
           return true
         } catch { return false }
       }
-      return { path: bridge, verify, ...(temporary ? { temporaryDirectory: directory, cleanup: () => cleanupPaths(files, directories) } : {}) }
+      return {
+        path: bridge,
+        verify,
+        ...(temporary ? { temporaryDirectory: directory, cleanup: () => cleanupPaths(files, directories) } : {})
+      }
     } catch (error) {
       recordFailure(path, error)
       cleanupPaths(files, directories)
@@ -138,5 +156,7 @@ export function extractBridge(source: EmbeddedBridge): { path: string; verify: (
       if (result) return result
     } catch (error) { recordFailure(prefix, error) }
   }
-  throw new Error(`Could not extract the packaged MCP bridge. ${failures.join("; ")}. Use chmod go-w <dir> for writable directories, or set XDG_DATA_HOME to a private directory.`)
+  throw new Error(
+    `Could not extract the packaged MCP bridge. ${failures.join("; ")}. Use chmod go-w <dir> for writable directories, or set XDG_DATA_HOME to a private directory.`
+  )
 }

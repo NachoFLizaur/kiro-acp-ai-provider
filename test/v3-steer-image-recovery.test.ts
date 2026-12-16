@@ -8,7 +8,8 @@ for (const injected of [false, true]) for (const partial of [false, true]) test(
   h.history.push({ role: "user", content: [{ type: "text", text: "new steering request" }] })
   h.handle((m, p) => {
     if (m.method === "_session/steer") {
-      if (injected) p.notify("session/update", { sessionId: h.previous, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "steering_injected", content: "new steering request" } } } })
+      if (injected)
+        p.notify("session/update", { sessionId: h.previous, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "steering_injected", content: "new steering request" } } } })
       if (partial) p.notify("session/update", { sessionId: h.previous, update: { sessionUpdate: "agent_message_chunk", content: { text: "partial steering answer" } } })
       p.notify("session/update", { sessionId: h.previous, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
       p.reply(m.id, { queued: true }); return true
@@ -46,9 +47,16 @@ test("a healthy image follow-up advances its bridge generation and can admit ano
     if (m.method !== "session/prompt") return
     const binding = Reflect.get(h.client, "sessionMcpEntries").get(m.params.sessionId)[0], path = binding.args[binding.args.indexOf("--tools") + 1]
     const file = JSON.parse(readFileSync(path, "utf8")), ipc = h.client.getIPCServer()!
-    p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "image-tool", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: binding.name } } } })
+    p.notify("session/update", {
+      sessionId: m.params.sessionId,
+      update: { sessionUpdate: "tool_call", toolCallId: "image-tool", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: binding.name } } }
+    })
     p.notify("session/update", { sessionId: m.params.sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage", usagePercentage: 1 } } } })
-    held = fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, { method: "POST", headers: { authorization: `Bearer ${ipc.getSecret()}` }, body: JSON.stringify({ callId: "image-call", toolName: "echo", laneId: path, laneGeneration: file.laneGeneration }) })
+    held = fetch(`http://127.0.0.1:${ipc.getPort()}/tool/pending`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ipc.getSecret()}` },
+      body: JSON.stringify({ callId: "image-call", toolName: "echo", laneId: path, laneGeneration: file.laneGeneration })
+    })
     return true
   })
   try {

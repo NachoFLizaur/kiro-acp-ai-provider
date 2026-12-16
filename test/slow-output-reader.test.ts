@@ -16,7 +16,14 @@ test("unread tool payloads refuse at the 256 MiB ledger boundary", async () => {
   try {
     await h.client.start()
     pending = spyOn(h.client.getIPCServer()!, "hasPendingCall").mockReturnValue(true)
-    const stream = Reflect.get(model, "createPromptStream").call(model, { sessionId: "session", promptAbort: abort, initialOutputCharCount: 0, streamSegment: 0, options: { prompt: [] }, savePendingTurn() {} })
+    const stream = Reflect.get(model, "createPromptStream").call(model, {
+      sessionId: "session",
+      promptAbort: abort,
+      initialOutputCharCount: 0,
+      streamSegment: 0,
+      options: { prompt: [] },
+      savePendingTurn() {}
+    })
     const budget = Reflect.get(model, "outputBudgets").get(stream.readable)
     budget.toolBytes = 256 * 1024 * 1024 - 1
     stream.onToolCall({ callId: "tool", toolName: "echo", args: {} })
@@ -33,12 +40,28 @@ for (const engine of ["v2", "v3"] as const) for (const count of [2000, 20000]) t
   let send = () => {}
   h.handle((message, child) => {
     if (message.method !== "session/prompt") return
-    send = () => child.stdout.write(Array.from({ length: count }, (_, i) => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: message.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: `${i},` } } } })).join("\n") + "\n" + JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } }) + "\n")
+    send = () =>
+      child.stdout.write(
+        Array.from({ length: count }, (_, i) =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: message.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: `${i},` } } }
+          })
+        ).join("\n") +
+        "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } }) +
+        "\n"
+      )
     return true
   })
   try {
     const result = await model.doStream({ prompt }), got: string[] = [], errors: unknown[] = []
-    const reading = (async () => { for await (const part of result.stream) { if (part.type === "text-delta") got.push(part.delta); if (part.type === "error") errors.push(part.error); await (count === 2000 ? new Promise(resolve => setTimeout(resolve, 1)) : tick()) } })()
+    const reading = (async () => {
+      for await (const part of result.stream) {
+        if (part.type === "text-delta") got.push(part.delta); if (part.type === "error") errors.push(part.error); await (count === 2000 ? new Promise(resolve => setTimeout(resolve, 1)) : tick())
+      }
+    })()
     send(); await reading; await tick()
     expect(got).toEqual(Array.from({ length: count }, (_, i) => `${i},`))
     expect(errors).toEqual([]); expect(failures).toEqual([])
@@ -61,7 +84,9 @@ for (const engine of ["v2", "v3"] as const) test(`${engine} delivers five megaby
       return true
     })
     const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } }), parts: any[] = []
-    for await (const part of (await model.doStream({ prompt, tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }] })).stream) { parts.push(part); await new Promise(resolve => setTimeout(resolve, 1)) }
+    for await (const part of (await model.doStream({ prompt, tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }] })).stream) {
+      parts.push(part); await new Promise(resolve => setTimeout(resolve, 1))
+    }
     expect(parts.find(part => part.type === "tool-call")?.input).toBe(JSON.stringify(input)); expect(failures).toEqual([])
   } finally { pending?.mockRestore(); ready?.mockRestore(); await h.dispose(); process.off("unhandledRejection", unhandled) }
 })
@@ -82,15 +107,30 @@ for (const engine of ["v2", "v3"] as const) test(`${engine} answers permission a
     if (engine === "v2") ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(undefined)
     result = await model.doStream({ prompt, tools: [{ type: "function", name: "echo", inputSchema: { type: "object" } }] })
     const child = h.processes[0]!, own = Reflect.get(h.client, "sessionMcpEntries").get(sid)[0].name
-    child.stdout.write(Array.from({ length: 5000 }, () => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(256) } } } })).join("\n") + "\n")
+    child.stdout.write(
+      Array.from({ length: 5000 }, () =>
+        JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(256) } } } })
+      ).join("\n") + "\n"
+    )
     let answered!: () => void
     const answer = new Promise<void>(resolve => { answered = resolve }), handle = child.stdin.on.bind(child.stdin)
     const response = (chunk: Buffer) => { for (const line of chunk.toString().trim().split("\n")) if (JSON.parse(line).id === 900) answered() }
     handle("data", response)
     try {
       const start = Date.now()
-      child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 900, method: "session/request_permission", params: { sessionId: sid, toolCall: { toolCallId: "permission", title: `@${own}/echo` }, options: [{ optionId: "accept", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }],
-        _meta: engine === "v3" ? { kiro: { mcpTool: { identity: { serverName: own } } } } : { mcpToolIdentity: { serverName: own } } } }) + "\n")
+      child.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 900,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "permission", title: `@${own}/echo` },
+            options: [
+              { optionId: "accept", kind: "allow_once" },
+              { optionId: "reject", kind: "reject_once" }
+            ],
+            _meta: engine === "v3" ? { kiro: { mcpTool: { identity: { serverName: own } } } } : { mcpToolIdentity: { serverName: own } } } }) + "\n")
       await deadline(answer, 1000)
       expect(Date.now() - start).toBeLessThan(1000)
       expect(child.messages.find(message => message.id === 900)?.result).toEqual({ outcome: { outcome: "selected", optionId: "accept" } })
@@ -105,7 +145,13 @@ for (const engine of ["v2", "v3"] as const) test(`${engine} stopped output stays
   const h = v3Harness({ engine }), model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } }), failures: unknown[] = []
   const unhandled = (error: unknown) => { failures.push(error) }; process.on("unhandledRejection", unhandled)
   let sid = "", id = 0
-  h.handle((message, child) => { if (message.method === "session/prompt") { sid = message.params.sessionId; id = message.id; return true }; if (message.method === "session/cancel") { child.reply(id, { stopReason: "cancelled" }); return true } })
+  h.handle((message, child) => {
+    if (message.method === "session/prompt") {
+      sid = message.params.sessionId; id = message.id; return true
+    }; if (message.method === "session/cancel") {
+      child.reply(id, { stopReason: "cancelled" }); return true
+    }
+  })
   try {
     const result = await model.doStream({ prompt })
     for (let i = 0; i < 20; i++) h.processes[0]!.notify("session/update", { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: "x".repeat(1024 * 1024) } } })
