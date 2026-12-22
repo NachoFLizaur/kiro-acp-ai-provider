@@ -398,6 +398,10 @@ const STOP_TIMEOUT_MS = 10_000
 const PROCESS_CLOSE_TIMEOUT_MS = 1_000
 const PRIVATE_AGENT_UPDATE_HINT = "Update kiro-cli or the SDK to a compatible build that honors KIRO_AGENT_CONFIG_DIR."
 
+class StartCancelledError extends KiroACPConnectionError {
+  constructor() { super("Client stopped during startup") }
+}
+
 /** One stdio MCP server entry in a `session/new` / `session/load` request. */
 export interface AcpStdioMcpServer {
   name: string
@@ -472,6 +476,8 @@ export class ACPClient {
   private privateProcessDirectory?: PrivateProcessDirectory
   private agentFailure?: KiroACPConnectionError
   private agentTeardown: Promise<void> = Promise.resolve()
+  private lifetime = new AbortController()
+  private starting?: { signal: AbortSignal; result: Promise<InitializeResult> }
   private kiroVersion = "unknown"
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
@@ -545,7 +551,23 @@ export class ACPClient {
   // -------------------------------------------------------------------------
 
   async start(toolsFilePath?: string): Promise<InitializeResult> {
+    const signal = this.lifetime.signal, current = this.starting
+    if (current?.signal === signal) return current.result
     if (this.running) throw new KiroACPConnectionError("Client is already running")
+    const attempt = this.starting = { signal, result: (async () => {
+      await current?.result.catch(() => {})
+      return this.startEngine(toolsFilePath, signal)
+    })() }
+    try { return await attempt.result }
+    finally { if (this.starting === attempt) this.starting = undefined }
+  }
+
+  private assertNotStopped(signal: AbortSignal): void {
+    if (signal.aborted) throw new StartCancelledError()
+  }
+
+  private async startEngine(toolsFilePath: string | undefined, signal: AbortSignal): Promise<InitializeResult> {
+    this.assertNotStopped(signal)
     this.startupReady = false
     await this.agentTeardown
     if (this.process && !await this.terminateProcess(this.process, false)) {
@@ -553,43 +575,50 @@ export class ACPClient {
         "Previous kiro-cli did not close after SIGKILL; refusing to start another process"
       )
     }
+    this.assertNotStopped(signal)
     this.agentFailure = undefined
     if (hasLostProcess(this)) await this.ipcServer?.stop()
+    this.assertNotStopped(signal)
     if (engineFor(this).scopedTools) {
       const identity = kiroCliIdentity(this.options)
       this.v3StartupReady = false
       if (this.process || this.ipcServer) await this.preserveStartupTools(toolsFilePath, () => this.releaseResources())
       try {
         let initialized: InitializeResult | undefined
-        await checkEngineCompatibility(identity, async () => {
-          initialized = await this.startV3Process(toolsFilePath)
-          await this.checkV3Compatibility()
+        await this.checkSharedCompatibility(identity, signal, async () => {
+          initialized = await this.startV3Process(toolsFilePath, signal)
+          this.assertNotStopped(signal)
+          await this.checkV3Compatibility(signal)
         })
-        initialized ??= await this.startV3Process(toolsFilePath)
+        this.assertNotStopped(signal)
+        initialized ??= await this.startV3Process(toolsFilePath, signal)
+        this.assertNotStopped(signal)
         this.engineCommitted = true
         this.v3StartupReady = true
         this.startupReady = true
         if (this.options.trustAllTools) warnIgnoredV3Trust()
         return initialized
       } catch (error) {
+        this.assertNotStopped(signal)
         if (error instanceof KiroV3CompatibilityError) cacheEngineIncompatibility(identity, error.compatibilityCause)
         // Check before cleanup so explicit or committed clients cannot downgrade.
         const fallback = error instanceof KiroV3CompatibilityError && !this.explicitEngine && !this.engineCommitted
           ? error.compatibilityCause : undefined
         const cleanup = () =>
-          this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.stop())
+          this.preserveStartupTools(fallback === undefined ? undefined : toolsFilePath, () => this.shutdown())
         if (fallback !== undefined) await preserveLostPrompts(this, cleanup)
         else await cleanup()
         if (fallback !== undefined) {
+          this.assertNotStopped(signal)
           const selected = engineFor(this)
           bindEngine(this, v2Engine)
           try {
-            const initialized = await this.start(toolsFilePath)
+            const initialized = await this.startEngine(toolsFilePath, signal)
             this.fallbackReason = fallback
             warnEngineFallback(fallback)
             return initialized
           } catch (fallbackError) {
-            await this.stop()
+            await this.shutdown()
             bindEngine(this, selected)
             if (fallbackError instanceof KiroV2CompatibilityError)
               throw new KiroACPError(
@@ -604,22 +633,25 @@ export class ACPClient {
     }
     const evidence = new EngineLaunchEvidence()
     try {
-      const initialized = await this.startProcess(toolsFilePath, true, evidence)
+      const initialized = await this.startProcess(toolsFilePath, true, signal, evidence)
+      this.assertNotStopped(signal)
       this.engineCommitted = true
       this.startupReady = true
       return initialized
     } catch (error) {
+      this.assertNotStopped(signal)
       const refusal =
         this.isStartupRPCFailure(error, "initialize") &&
           !evidence.initialized &&
           !evidence.failedToSpawn &&
           !evidence.prerequisiteFailure()
           ? documentedEngineRefusal("v2", this.rpcFailures.get(error)?.message) : undefined
-      if (refusal) { await this.stop(); throw new KiroV2CompatibilityError(refusal) }
+      if (refusal) { await this.shutdown(); throw new KiroV2CompatibilityError(refusal) }
       if (!(error instanceof KiroACPConnectionError)) throw error
       await this.waitForLaunchClose(evidence)
+      this.assertNotStopped(signal)
       const unavailable = evidence.unavailable("v2")
-      if (unavailable) { await this.stop(); throw new KiroV2CompatibilityError(unavailable) }
+      if (unavailable) { await this.shutdown(); throw new KiroV2CompatibilityError(unavailable) }
       const rejection = evidence?.rejection("v2")
       if (rejection === "v2 value rejected") throw new KiroV2CompatibilityError("v2 engine value rejected")
       if (rejection !== "engine flag rejected") throw error
@@ -629,16 +661,40 @@ export class ACPClient {
       await this.ipcServer?.stop()
       this.ipcServer = null
       this.ipcPort = null
-      const initialized = await this.startProcess(toolsFilePath, false)
+      this.assertNotStopped(signal)
+      const initialized = await this.startProcess(toolsFilePath, false, signal)
+      this.assertNotStopped(signal)
       this.engineCommitted = true
       this.startupReady = true
       return initialized
     }
   }
 
-  private async startV3Process(toolsFilePath?: string): Promise<InitializeResult> {
+  // A client waiting for another client's check leaves at once when it is stopped.
+  private async checkSharedCompatibility(
+    identity: string | undefined,
+    signal: AbortSignal,
+    check: () => Promise<void>
+  ): Promise<void> {
+    this.assertNotStopped(signal)
+    let checking = false, onStop = () => {}
+    const stopped = new Promise<never>((_, reject) => {
+      onStop = () => { if (!checking) reject(new StartCancelledError()) }
+      signal.addEventListener("abort", onStop)
+    })
+    try {
+      await Promise.race([stopped, checkEngineCompatibility(identity, async () => {
+        this.assertNotStopped(signal)
+        checking = true
+        try { await check() }
+        catch (error) { this.assertNotStopped(signal); throw error }
+      })])
+    } finally { signal.removeEventListener("abort", onStop) }
+  }
+
+  private async startV3Process(toolsFilePath: string | undefined, signal: AbortSignal): Promise<InitializeResult> {
     const evidence = new EngineLaunchEvidence()
-    try { return await this.startProcess(toolsFilePath, true, evidence) }
+    try { return await this.startProcess(toolsFilePath, true, signal, evidence) }
     catch (error) {
       if (
         isKiroNotLoggedInError(error) ||
@@ -693,6 +749,7 @@ export class ACPClient {
   private async startProcess(
     toolsFilePath: string | undefined,
     pinEngine: boolean,
+    signal: AbortSignal,
     evidence = new EngineLaunchEvidence()
   ): Promise<InitializeResult> {
     this.stderrBuffer = ""
@@ -729,8 +786,10 @@ export class ACPClient {
         retiredCallIds: this.retiredToolCalls,
       } : {}),
     })
+    const port = await server.start()
+    if (signal.aborted) { await server.stop(); throw new StartCancelledError() }
     this.ipcServer = server
-    this.ipcPort = await this.ipcServer.start()
+    this.ipcPort = port
     if (engineFor(this).scopedTools) server.onLaneDisconnect?.((path, generation) => {
       if (this.ipcServer !== server) return
       for (const [sessionId, owned] of this.sessionBridgePaths) {
@@ -746,7 +805,7 @@ export class ACPClient {
     if (this.options.agent && !engineFor(this).scopedTools) {
       void cleanupLegacyAgentConfigs(cwd)
       try { this.setupAgentConfig(toolsFilePath) } catch (error) {
-        await this.stop()
+        await this.shutdown()
         throw new KiroACPConnectionError(`Private agent profile verification failed: ${(error as Error).message}`)
       }
     }
@@ -778,7 +837,7 @@ export class ACPClient {
     try {
       launch = kiroLaunch(resolveKiroExecutable(env, this.options.cwd), env as Record<string, string>)
     } catch (error) {
-      await this.stop()
+      await this.shutdown()
       throw new KiroACPConnectionError((error as Error).message)
     }
     const { command, ...launchOptions } = launch
@@ -910,13 +969,14 @@ export class ACPClient {
 
     const initResult = result as InitializeResult
     evidence.initialized = true
+    this.assertNotStopped(signal)
     if (isUnauthenticatedInitialize(result)) {
-      await this.stop()
+      await this.shutdown()
       throw new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON })
     }
     if (evidence.prerequisiteFailure()) {
       const error = new KiroACPConnectionError(`Kiro startup prerequisite failed${this.formatRecentStderr()}`)
-      await this.stop()
+      await this.shutdown()
       throw error
     }
     const initializeError = engineFor(this).checkInitialize(result)
@@ -934,7 +994,7 @@ export class ACPClient {
     return initResult
   }
 
-  private async checkV3Compatibility(): Promise<void> {
+  private async checkV3Compatibility(signal = this.lifetime.signal): Promise<void> {
     // Check scoped evidence before exposure so incomplete or foreign probes refuse startup.
     const options = { ...this.sessionOptions(), agent: undefined, agentPrompt: undefined }
     let sessionId: string | undefined
@@ -943,6 +1003,8 @@ export class ACPClient {
     let overflow = false
     let primaryFailure: unknown
     let changed = () => {}
+    const onStop = () => changed()
+    signal.addEventListener("abort", onStop)
     this.compatibilityObserver = (method, params) => {
       if (typeof params.sessionId !== "string") return
       if (method !== "_kiro/customAgent/not_found" && method !== "_kiro/tools/didChange") return
@@ -995,6 +1057,7 @@ export class ACPClient {
           5000
         )
         changed = () => {
+          if (signal.aborted) { clearTimeout(timer); reject(new StartCancelledError()); return }
           const own = observations.filter(observation => observation.sessionId === sessionId)
           if (overflow || own.some(observation => observation.cause)) {
             clearTimeout(timer)
@@ -1028,6 +1091,7 @@ export class ACPClient {
           : error
       throw primaryFailure
     } finally {
+      signal.removeEventListener("abort", onStop)
       this.compatibilityObserver = undefined
       if (sessionId) {
         try { await retireSession(this, sessionId, { probe: true }) }
@@ -1044,6 +1108,13 @@ export class ACPClient {
 
   /** Serialize teardown, retaining ownership and refusing replacement until the child closes. */
   async stop(): Promise<void> {
+    this.lifetime.abort()
+    this.lifetime = new AbortController()
+    await this.shutdown()
+  }
+
+  // Internal teardown must not cancel the start attempt that requested it.
+  private async shutdown(): Promise<void> {
     const previous = this.agentTeardown
     const graceful = this.running
     this.running = false
