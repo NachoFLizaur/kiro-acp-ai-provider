@@ -2,14 +2,14 @@ import { createHash } from "node:crypto"
 import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 
-/** Check interruption before and after login preparation. An abort rejects without starting a worker; it does not undo a CLI refresh already in flight. */
-export async function runPreflight<T>(prepare: () => Promise<T>, signal: AbortSignal): Promise<T> {
+/** An abort rejects without starting a worker, but only once the login check has settled or `settleMs` has passed: the check cannot be cancelled and has its own 20 s limit. */
+export async function runPreflight<T>(prepare: () => Promise<T>, signal: AbortSignal, settleMs = 25000): Promise<T> {
   signal.throwIfAborted()
-  let abort!: () => void
-  const interrupted = new Promise<never>((_, reject) => { abort = () => reject(signal.reason) })
+  let abort!: () => void, timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<never>((_, reject) => { abort = () => { timer = setTimeout(() => reject(signal.reason), settleMs) } })
   signal.addEventListener("abort", abort, { once: true })
-  try { const result = await Promise.race([prepare(), interrupted]); signal.throwIfAborted(); return result }
-  finally { signal.removeEventListener("abort", abort) }
+  try { return await Promise.race([prepare(), expired]) }
+  finally { clearTimeout(timer); signal.removeEventListener("abort", abort); signal.throwIfAborted() }
 }
 
 /** Publish only after owner creation. Cleanup ignores unpublished staging names, so another runner cannot collect pending login work. */

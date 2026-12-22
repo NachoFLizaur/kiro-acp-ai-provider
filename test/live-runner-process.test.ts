@@ -47,3 +47,9 @@ test("an interrupted run keeps its exit code and still writes a report when the 
   expect(result.report?.version).toBe("kiro-cli 3.13.0")
   expect(result.scratch).toEqual([])
 }, 20000)
+
+test("an interrupted login check ends before its scratch directory is removed", async () => {
+  const check = 'sleep 1; if [ -d "$TMPDIR" ]; then echo kept; else echo removed; fi > "$LIVE_TEST_ROOT/note"'
+  const result = await interrupted(check, scratch => existsSync(join(scratch, "argv.jsonl")), "SIGINT")
+  expect(result).toMatchObject({ exit: 130, note: "kept", scratch: [], report: undefined })
+}, 20000)
