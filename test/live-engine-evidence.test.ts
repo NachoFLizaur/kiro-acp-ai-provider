@@ -243,17 +243,17 @@ for (const name of ["cross-engine", "wrapper-no-v2", "wrapper-fallback"])
 test("cross-engine accepts both switches when each mapping was saved", async () => {
   expect(await run(faulty(), "cross-engine")).toContain("Both directions")
 })
-for (const engine of ["v3", "v2"] as const)
+for (const [engine, turn, nth] of [["v3", "first", 1], ["v2", "fallback", 1], ["v3", "returned", 2]] as const)
   for (const [name, change] of [["is missing", undefined], ["names another engine", { engine: "other" }], ["names another session", { kiroSessionId: "other" }]] as const)
-    test(`cross-engine refuses a switch when the ${engine} mapping ${name}`, async () => {
-      const h = faulty(), provider = h.provider.bind(h)
+    test(`cross-engine refuses when the ${turn} ${engine} mapping ${name}`, async () => {
+      const h = faulty(), provider = h.provider.bind(h); let seen = 0
       h.provider = extra => {
         const created = provider(extra), shutdown = created.shutdown.bind(created)
         created.shutdown = async () => {
           const last = created.getClient().getEngineStatus().engine; await shutdown()
           const directory = join(process.env.XDG_DATA_HOME!, "kiro-acp-ai-provider/sessions")
           for (const file of last === engine && existsSync(directory) ? readdirSync(directory, { recursive: true }) as string[] : []) {
-            if (!/cross-[a-f0-9-]+\.json$/.test(file)) continue
+            if (!/cross-[a-f0-9-]+\.json$/.test(file) || ++seen !== nth) continue
             const path = join(directory, file)
             if (change) writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), ...change })); else rmSync(path)
           }

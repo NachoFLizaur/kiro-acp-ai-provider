@@ -229,6 +229,7 @@ export const cases: Case[] = [
         returned.session.sessionId !== replacement.session.sessionId && !h.wire.slice(start).some(f => f.method === "session/load" && f.params.sessionId === replacement.session.sessionId),
         "Foreign v2 mapping loaded by v3"
       )
+      await back.shutdown(); await checkMapping(h, affinity, "v3", returned.session.sessionId)
       check(h.casePrompts === 0, "Cross-engine check sent a prompt"); return "Both directions replaced foreign mappings without prompts"
     } },
   { name: "wrapper-fallback", prompts: 0, description: "Reject trust flag and drop customAgents: default falls back, forced v3 refuses", async run(h) {
