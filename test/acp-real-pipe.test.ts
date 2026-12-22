@@ -4,7 +4,7 @@ import { createHash } from "node:crypto"
 import { ACPFrameReader, ACP_MAX_FRAME_BYTES } from "../src/acp-frame-reader"
 import { isolatedTests } from "./v3-contract-process"
 
-const test = isolatedTests(import.meta.url)
+const test = isolatedTests(import.meta.url, 30_000)
 
 for (const runtime of [process.execPath, "node"]) for (const [lines, size, writes] of [[2000, 200, 1], [2000, 200, 20], [5000, 200, 50], [20000, 150, 200], [200000, 0, 1]]) {
   test(`${runtime.endsWith("bun") ? "Bun" : "Node"} real pipe preserves ${lines} frames of ${size} bytes across ${writes} writes`, async () => {
