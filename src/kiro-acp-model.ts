@@ -164,7 +164,7 @@ interface ModelDelivery {
 const modelDeliveries = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, () => ModelDelivery | undefined>()
 /** Finished calls of interrupted turns, so a repeated request cannot restart one. */
 const interruptedResults = new WeakMap<ACPClient, Set<string>>()
-const preparedClearPrompts = new WeakSet<LanguageModelV3Prompt>()
+const preparedClearPrompts = new WeakMap<LanguageModelV3Prompt, ClearBoundary>()
 const forkedContinuation = Symbol("forked-continuation")
 const supersededLegacySession = Symbol("superseded-legacy-session")
 type InternalCallOptions = LanguageModelV3CallOptions & {
@@ -1847,7 +1847,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private applyClearBoundary(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
     // Check clear hashes before interception so changed proof cannot restore pre-clear history.
-    if (!engineFor(this.client).scopedTools || preparedClearPrompts.has(options.prompt)) return options
+    if (!engineFor(this.client).scopedTools) return options
     const affinity = affinityFromOptions(options)
     const key =
       affinity && this.config.affinityPrompts && !(options.tools ?? []).length ? `${affinity}:ephemeral` : affinity
@@ -1867,6 +1867,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           ? {}
           : cached)
     if (!boundary) return options
+    // A clear that landed since interception changes the boundary and must be applied again.
+    const prepared = preparedClearPrompts.get(options.prompt)
+    if (prepared && prepared.start === boundary.start && String(prepared.prefix) === String(boundary.prefix))
+      return options
     if (boundary.prefix !== undefined &&
       (!Array.isArray(boundary.prefix) ||
         !boundary.prefix.every(hash => typeof hash === "string" && /^[a-f0-9]{40}$/.test(hash))) ||
@@ -1906,7 +1910,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     ) {
       this.config.affinityPrompts?.set(key, tracked.slice(count))
     }
-    preparedClearPrompts.add(prompt)
+    preparedClearPrompts.set(prompt, boundary)
     return { ...options, prompt }
   }
 
@@ -1947,7 +1951,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
     if (engineFor(this.client).scopedTools)
-      options = this.applyClearBoundary({ ...options, prompt: [...options.prompt] })
+      options = this.applyClearBoundary(options)
     const affinityId = affinityFromOptions(options)
     const isChild = typeof options.headers?.["x-parent-session-id"] === "string"
     if (isChild) {
