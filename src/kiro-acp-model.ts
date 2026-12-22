@@ -177,8 +177,11 @@ const forkedContinuation = Symbol("forked-continuation")
 const supersededLegacySession = Symbol("superseded-legacy-session")
 /** The affinity the host uses for a turn that runs without it, so its next result is matched. */
 const conversationOwner = Symbol("conversation-owner")
+/** The client whose conversation locks a request took before its engine could still fall back to v2. */
+const lockedClient = Symbol("locked-client")
 type InternalCallOptions = LanguageModelV3CallOptions & {
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
+  [lockedClient]?: ACPClient
 }
 
 interface TurnCarry {
@@ -2080,7 +2083,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options.abortSignal?.throwIfAborted()
       this.client.assertHistoryIdle(affinityFromOptions(options))
       const keys = this.conversationKeys(options)
-      return await withConversationLocks(this.client, keys, () => this.doStreamUnlocked(options), options.abortSignal)
+      const locked: InternalCallOptions = { ...options, [lockedClient]: this.client }
+      return await withConversationLocks(this.client, keys, () => this.doStreamUnlocked(locked), options.abortSignal)
     }
     catch (error) { if (options.abortSignal?.aborted) return this.cancelledStreamResult(); throw error }
   }
@@ -3729,7 +3733,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     ...rest: [reset?: boolean, preferredSessionId?: string, recoveryBudget?: number, recoveryImages?: ContentBlock[]]
   ): Promise<LanguageModelV3StreamResult> {
     // v3 callers already hold these locks for the whole request.
-    if (engineFor(this.client).scopedTools) return this.sendFreshPrompt(options, ...rest)
+    if (engineFor(this.client).scopedTools || (options as InternalCallOptions)[lockedClient] === this.client)
+      return this.sendFreshPrompt(options, ...rest)
     let entered = false
     try {
       return await withConversationLocks(this.client, this.conversationKeys(options), () => {
