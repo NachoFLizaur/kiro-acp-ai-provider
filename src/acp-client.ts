@@ -1830,7 +1830,7 @@ export class ACPClient {
   private async setConfigOption(sessionId: string, configId: string, value: string): Promise<void> {
     this.assertSessionMode(sessionId)
     const entry = this.v3Sessions.get(sessionId)!
-    const previous = entry.configOptions
+    const previous = entry.configOptions ?? []
     const result = await this.sendSessionRequest("session/set_config_option", { sessionId, configId, value })
     if (!isRecord(result) || !Array.isArray(result.configOptions))
       throw new KiroACPError("Invalid response from session/set_config_option: missing configOptions", -1)
@@ -1846,7 +1846,19 @@ export class ACPClient {
           ? this.v3Sessions.observe(sessionId, { kind: "mode", modeId: mode.currentValue })
           : undefined
     if (cause) { this.invalidateSession(sessionId, cause); throw new KiroModeError(cause) }
-    if (entry.configOptions === previous) this.v3Sessions.observe(sessionId, event)
+    if (event.kind === "config") {
+      const reply = event.configOptions, current = entry.configOptions ?? []
+      const value = (options: SessionConfigOption[], id: string) => options.find(option => option.id === id)?.currentValue
+      // A value notified after the request is newer than the reply; effort belongs to its model.
+      const newer = new Set(current.map(option => option.id).filter(id =>
+        value(current, id) !== value(previous, id) && value(current, id) !== value(reply, id)))
+      if (newer.has("model")) newer.add("effortLevel")
+      const configOptions = [
+        ...reply.filter(option => !newer.has(option.id)),
+        ...current.filter(option => newer.has(option.id))
+      ]
+      this.v3Sessions.observe(sessionId, { kind: "config", configOptions })
+    }
     this.assertSessionAction(sessionId, entry)
   }
 
