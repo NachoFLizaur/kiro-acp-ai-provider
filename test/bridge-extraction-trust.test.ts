@@ -349,7 +349,7 @@ for (const temporary of [false, true]) test(`rechecks cached bridge content befo
 })
 
 test("stopping clears a temporary bridge and a later entry re-extracts", async () => {
-  const { client, directory } = await fixture()
+  const { client, data } = await fixture()
   const spawn = spyOn(childProcess, "spawn").mockImplementation(() => {
     const proc = new EventEmitter() as any
     proc.stdin = new PassThrough(); proc.stdout = new PassThrough(); proc.stderr = new PassThrough()
@@ -361,8 +361,7 @@ test("stopping clears a temporary bridge and a later entry re-extracts", async (
     return proc
   })
   cleanups.push(() => spawn.mockRestore())
-  fs.mkdirSync(directory, { recursive: true })
-  fs.chmodSync(directory, 0o777)
+  fs.writeFileSync(data, "not a directory")
   await client.start()
   const first = entryBridgePath(client.mcpEntriesForToolsFile("tools.json")[0])
   await client.stop()
