@@ -759,6 +759,20 @@ export class ACPClient {
     }
   }
 
+  private async openIPCServer(server: IPCServer, signal: AbortSignal): Promise<number> {
+    let onStop = () => {}
+    const stopped = new Promise<never>((_, reject) => {
+      onStop = () => reject(new StartCancelledError())
+      signal.addEventListener("abort", onStop)
+    })
+    try {
+      const port = await Promise.race([server.start(), stopped])
+      this.assertNotStopped(signal)
+      return port
+    } catch (error) { await server.stop(); throw error }
+    finally { signal.removeEventListener("abort", onStop) }
+  }
+
   private async startProcess(
     toolsFilePath: string | undefined,
     pinEngine: boolean,
@@ -799,8 +813,7 @@ export class ACPClient {
         retiredCallIds: this.retiredToolCalls,
       } : {}),
     })
-    const port = await server.start()
-    if (signal.aborted) { await server.stop(); throw new StartCancelledError() }
+    const port = await this.openIPCServer(server, signal)
     this.ipcServer = server
     this.ipcPort = port
     if (engineFor(this).scopedTools) server.onLaneDisconnect?.((path, generation) => {

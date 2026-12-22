@@ -78,16 +78,19 @@ for (const engine of ["v2", "v3"] as const) {
     expect(alive(h)).toEqual([])
   })
 
-  test(`${engine}: stopping while the tool server opens closes it and launches nothing`, async () => {
+  test(`${engine}: stopping while the tool server opens settles the start, closes it and launches nothing`, async () => {
     const h = harness({ engine }), listen = heldListen()
     const starting = failure(h.client.start())
     await until(() => listen.held.length === 1)
     await deadline(h.client.stop())
-    listen.release()
     expect(await deadline(starting)).toBeInstanceOf(KiroACPConnectionError)
-    expect(listen.servers[0]!.listening).toBe(false)
+    const server = listen.servers[0]!, opened = new Promise<void>(resolve => server.once("listening", () => resolve()))
+    listen.release()
+    await deadline(opened)
+    await until(() => !server.listening)
     expect(h.processes).toEqual([])
     expect(h.client.getIPCServer()).toBeNull()
+    await deadline(h.client.start())
   })
 
   test(`${engine}: a start requested after a stop waits for the stopped one and succeeds`, async () => {

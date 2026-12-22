@@ -257,7 +257,7 @@ class IPCServerImpl implements IPCServer {
     }
 
     this.startTime = Date.now()
-    this.server = http.createServer((req, res) => {
+    const server = this.server = http.createServer((req, res) => {
       this.handleRequest(req, res).catch((err) => {
         if (!res.headersSent) {
           if (err instanceof Error && err.message === "PAYLOAD_TOO_LARGE") {
@@ -270,12 +270,14 @@ class IPCServerImpl implements IPCServer {
     })
 
     return new Promise<number>((resolve, reject) => {
-      this.server!.listen(0, this.host, () => {
-        const addr = this.server!.address() as net.AddressInfo
+      server.listen(0, this.host, () => {
+        // stop() cannot close a server whose listen is still under way.
+        if (this.server !== server) { server.close(); reject(new Error("IPC server was stopped")); return }
+        const addr = server.address() as net.AddressInfo
         this.port = addr.port
         resolve(this.port)
       })
-      this.server!.on("error", reject)
+      server.on("error", reject)
     })
   }
 
