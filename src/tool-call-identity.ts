@@ -18,9 +18,16 @@ function fingerprint(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(canonical(value))).digest("hex")
 }
 
-/** @internal Hash before withdrawal so cleared shared arguments cannot erase admission identity. */
+/** @internal Hash before withdrawal so released arguments cannot erase admission identity. */
 export function rememberToolCallArguments(call: PendingToolCall): void {
   identities.set(call, fingerprint(call.args))
+}
+
+/** @internal Copy the call without its arguments; the copy keeps the admitted identity. */
+export function releaseToolCallArguments(call: PendingToolCall): PendingToolCall {
+  const released = { ...call, args: {} }
+  identities.set(released, identities.get(call) ?? fingerprint(call.args))
+  return released
 }
 
 /** @internal Use the saved digest so withdrawal cannot erase continuation identity. */
