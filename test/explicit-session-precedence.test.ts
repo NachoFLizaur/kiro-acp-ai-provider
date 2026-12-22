@@ -60,7 +60,6 @@ for (const engine of engines) {
       prompt.push(assistant("A2"), user("Q3"))
       expect((await turn(model, { headers: affinity("chat"), prompt })).body).toBe("Q3")
       expect(h.log().filter(entry => entry === "new")).toEqual([])
-      if (engine === "v2") return
       await turn(model, { headers: affinity("chat"), prompt: [user("edited"), assistant("A1"), user("Q2")] })
       expect(h.log().filter(entry => entry === "new")).toHaveLength(1)
     } finally { await provider.shutdown(); restore(); await h.dispose() }

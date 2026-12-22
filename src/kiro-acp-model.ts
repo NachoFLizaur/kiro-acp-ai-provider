@@ -1157,10 +1157,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     signal?: AbortSignal,
     preferredSessionId?: string,
     preparedToolsPath?: string,
-    fresh = false,
+    fresh: boolean | "reset" = false,
   ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
     if (engineFor(this.client).scopedTools)
-      return this.acquireV3Session(tools, affinityId, signal, preferredSessionId, fresh)
+      return this.acquireV3Session(tools, affinityId, signal, preferredSessionId, !!fresh)
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined = preparedToolsPath
@@ -1298,7 +1298,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     if (affinityId) {
       this.persistSessionBinding(session.sessionId, affinityId)
-    } else if (!fresh && this.config.sessionId) rememberRefusal(this.client, this.config.sessionId, session.sessionId)
+    } else if (fresh !== true && this.config.sessionId) rememberRefusal(this.client, this.config.sessionId, session.sessionId)
 
     return { session, created: true, replacedSessionId }
   }
@@ -3610,7 +3610,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         options.abortSignal,
         preferredSessionId,
         undefined,
-        detached
+        detached || (reset && !engineFor(this.client).scopedTools && "reset")
       )
       this.assertHistoryCurrent(acquired.session.sessionId)
       await this.ensureModel(acquired.session)
