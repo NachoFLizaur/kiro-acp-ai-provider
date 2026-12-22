@@ -394,6 +394,7 @@ interface PendingRequest {
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000 // 5 minutes (prompts can be long)
 const INITIALIZE_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 10_000
+const STOP_CLOSE_TIMEOUT_MS = 1_000
 const PROCESS_CLOSE_TIMEOUT_MS = 1_000
 const PRIVATE_AGENT_UPDATE_HINT = "Update kiro-cli or the SDK to a compatible build that honors KIRO_AGENT_CONFIG_DIR."
 
@@ -431,6 +432,7 @@ export class ACPClient {
   private readonly promptTokens = new Map<string, symbol>()
   private running = false
   private draining = false
+  private closingSessions = false
   startedToolless = false
   private stderrBuffer = ""
   private toolsFilePath: string | null = null
@@ -893,6 +895,7 @@ export class ACPClient {
 
     this.running = true
     this.draining = false
+    this.closingSessions = false
 
     proc.stderr?.on("data", (chunk: Buffer) => {
       evidence.stderr(chunk)
@@ -1146,6 +1149,7 @@ export class ACPClient {
     const teardown = this.agentTeardown = (async () => {
       await previous
       const proc = this.process
+      if (proc && graceful && engineFor(this).scopedTools) await this.closeOpenSessions(proc)
       if (proc && !await this.terminateProcess(proc, graceful)) {
         this.rejectStoppedRequests()
         await this.stopIPCServer()
@@ -1154,6 +1158,35 @@ export class ACPClient {
       await this.releaseResources()
     })()
     await teardown
+  }
+
+  // An open session can stay locked after kiro-cli ends, so close it but keep its saved mapping.
+  private async closeOpenSessions(proc: ChildProcess): Promise<void> {
+    const open = [...new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()])].filter(id =>
+      ["registering", "loading", "ready"].includes(this.v3Sessions.get(id)?.status.kind ?? ""))
+    const input = proc.stdin
+    if (!open.length || !input?.writable || this.closedProcesses.has(proc)) return
+    if (proc.exitCode != null || proc.signalCode != null) return
+    this.closingSessions = true
+    const ids: number[] = []
+    await new Promise<void>(resolve => {
+      const done = () => { clearTimeout(timer); proc.off("exit", done); proc.off("close", done); resolve() }
+      const timer = setTimeout(done, STOP_CLOSE_TIMEOUT_MS)
+      proc.once("exit", done)
+      proc.once("close", done)
+      input.on("error", done)
+      const send = (frame: object) => { input.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n") }
+      let waiting = open.length
+      const answered = () => { if (--waiting === 0) done() }
+      for (const sessionId of open) {
+        const id = this.nextId++
+        ids.push(id)
+        this.pending.set(id, { resolve: answered, reject: answered, method: "session/close", timer: null, sessionId })
+        if (this.promptTokens.has(sessionId)) send({ method: "session/cancel", params: { sessionId } })
+        send({ id, method: "session/close", params: { sessionId } })
+      }
+    })
+    for (const id of ids) this.pending.delete(id)
   }
 
   private async stopIPCServer(): Promise<void> {
@@ -1366,7 +1399,7 @@ export class ACPClient {
       return session
     }
     catch (error) {
-      if (scoped && entry && this.v3Sessions.get(sessionId) === entry) {
+      if (scoped && entry && !this.closingSessions && this.v3Sessions.get(sessionId) === entry) {
         if (error instanceof KiroModeError) this.v3Sessions.fail(sessionId, error.modeCause)
         await retireSession(this, sessionId)
       }
@@ -1590,7 +1623,7 @@ export class ACPClient {
 
   private invalidateSession(sessionId: string, cause: V3SessionCause): void {
     const entry = this.v3Sessions.get(sessionId)
-    if (!entry || entry.status.kind === "closing") return
+    if (!entry || entry.status.kind === "closing" || this.closingSessions) return
     this.v3Sessions.fail(sessionId, cause)
     this.invalidateInstructions(sessionId)
     void retireSession(this, sessionId)
@@ -2693,7 +2726,7 @@ export class ACPClient {
 
   private handleResponse(msg: JsonRpcResponse): void {
     const pending = this.pending.get(msg.id)
-    if (!pending) return
+    if (!pending || this.closingSessions && pending.method !== "session/close") return
 
     clearTimeout(pending.timer ?? undefined)
     this.pending.delete(msg.id)
@@ -2874,6 +2907,8 @@ export class ACPClient {
   }
 
   private handleNotification(msg: JsonRpcNotification): void {
+    // Only the closes of a stop are still of interest; their side effects must not retire a session.
+    if (this.closingSessions) return
     const params = (msg.params ?? {}) as Record<string, unknown>
     if (engineFor(this).scopedTools && !isRecord(params)) return
     this.compatibilityObserver?.(msg.method, params)

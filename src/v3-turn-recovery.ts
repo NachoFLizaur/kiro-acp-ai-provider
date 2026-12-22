@@ -136,7 +136,9 @@ export async function unloadSession(owner: object, sessionId: string): Promise<v
   const context = owners.get(owner), entry = context?.registry.get(sessionId)
   if (!context?.enabled() || !entry || !context.registry.close(sessionId)) return
   try { await context.request("session/close", { sessionId }) } catch (error) {
-    await retireSession(owner, sessionId)
+    // A stopped or crashed process holds the session no longer, so the next one can load it.
+    if (context.running()) await retireSession(owner, sessionId)
+    else context.registry.release(entry)
     throw error
   }
   context.registry.release(entry)
