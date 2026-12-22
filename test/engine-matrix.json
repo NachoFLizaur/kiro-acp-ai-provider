@@ -13,6 +13,7 @@
     "test/affinity-tool-delivery-proof.test.ts",
     "test/image-cancellation-settlement.test.ts",
     "test/image-shared-process.test.ts",
+    "test/image-follow-up-tools.test.ts",
     "test/image-result-delivery.test.ts",
     "test/ipc-result-written.test.ts",
     "test/history-command-serialization.test.ts",

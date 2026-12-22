@@ -153,6 +153,11 @@ export class LaneRouter {
     }
   }
 
+  /** Accept calls again on a lane without generations whose prompt the SDK itself interrupted. */
+  reopen(laneId: string): void {
+    this.cancelledLanes.delete(laneId)
+  }
+
   /** Update the handler for an existing lane (used during resumption). */
   updateHandler(sessionId: string, handler: (call: PendingToolCall) => void): void {
     const lane = this.lanes.get(sessionId)

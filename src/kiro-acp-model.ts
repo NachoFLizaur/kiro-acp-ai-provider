@@ -3966,7 +3966,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const laneRouter = this.client.getLaneRouter()
     const lane = this.sessionToolsFiles.get(sessionId)
-    if (engineFor(this.client).scopedTools && lane)
+    if (!engineFor(this.client).scopedTools && lane) laneRouter?.reopen(lane.filePath)
+    if (lane)
       laneRouter?.register(
         sessionId,
         onToolCall,
