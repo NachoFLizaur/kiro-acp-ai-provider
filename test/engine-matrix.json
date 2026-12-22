@@ -92,6 +92,7 @@
     "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
+    "test/bridge-version-retention.test.ts": "Bridge extraction checks run in the full suite.",
     "test/bridge-workspace-config.test.ts": "Bridge runtime configuration checks run in the full suite.",
     "test/client-tools.test.ts": "Tools-file ownership checks run in the full suite.",
     "test/explicit-session.test.ts": "Explicit v2 session/profile fixtures run in the pinned full suite.",

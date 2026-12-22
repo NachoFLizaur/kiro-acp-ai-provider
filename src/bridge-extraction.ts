@@ -7,7 +7,6 @@ import {
   lstatSync,
   mkdtempSync,
   openSync,
-  readdirSync,
   readSync,
   realpathSync,
   renameSync,
@@ -16,8 +15,8 @@ import {
   writeFileSync
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
-import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
+import { join } from "node:path"
+import { checkAncestors, checkDirectory, prepareDirectory } from "./private-directory"
 import { getXdgDataHome } from "./session-storage"
 import type { EmbeddedBridge } from "./bridge-launch"
 
@@ -79,28 +78,6 @@ function ensureBridge(path: string, source: Buffer, written?: () => void): void 
   if (!verifyFile(path, source)) throw new Error(`${path}: content mismatch after extraction`)
 }
 
-function removeRegular(path: string): void {
-  try {
-    const info = lstatSync(path)
-    if (info.isFile() && !info.isSymbolicLink()) unlinkSync(path)
-  } catch { /* best effort */ }
-}
-
-function cleanupOldBridges(directory: string, current: string, legacy: string): void {
-  try {
-    for (const name of readdirSync(directory)) {
-      const path = join(directory, name)
-      if (path !== current && /^mcp-bridge-.*\.mjs$/.test(name)) removeRegular(path)
-    }
-  } catch { /* best effort */ }
-  try {
-    const { ancestor, missing } = checkedLocation(legacy)
-    if (missing.length) return
-    checkDirectory(ancestor, true)
-    for (const name of ["mcp-bridge.mjs", "mcp-bridge.js"]) removeRegular(join(ancestor, name))
-  } catch { /* best effort */ }
-}
-
 /** Recheck directories before repair so unsafe cache paths cannot be overwritten. */
 export function extractBridge(source: EmbeddedBridge): {
   path: string; verify: () => boolean; temporaryDirectory?: string; cleanup?: () => void
@@ -118,14 +95,11 @@ export function extractBridge(source: EmbeddedBridge): {
       const directory = prepareDirectory(path)
       const bridge = join(directory, `mcp-bridge-${sha256}.mjs`)
       ensureBridge(bridge, bytes, () => files.push(bridge))
-      cleanupOldBridges(directory, bridge, dirname(preferred))
       const verify = () => {
         try {
           checkDirectory(directory, true)
           checkAncestors(directory)
-          let repaired = false
-          ensureBridge(bridge, bytes, () => { repaired = true })
-          if (repaired) cleanupOldBridges(directory, bridge, dirname(preferred))
+          ensureBridge(bridge, bytes)
           return true
         } catch { return false }
       }
