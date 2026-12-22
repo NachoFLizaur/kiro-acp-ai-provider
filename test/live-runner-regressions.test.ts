@@ -115,3 +115,14 @@ for (const state of ["PASS", "FAIL"] as const) test(`an interrupt or watchdog ad
   runner.finalizeWorkerReport(report, null, "Stopped by the watchdog")
   expect(report.cases.slice(1)).toEqual([{ name: "worker", result: "FAIL", prompts: 0, detail: "Stopped by the watchdog" }])
 })
+
+test("cancel-next gives Kiro as long as the SDK does to end a cancelled prompt", async () => {
+  let clock = 0, steps = 0
+  const now = spyOn(Date, "now").mockImplementation(() => clock), sleep = spyOn(Bun, "sleep").mockImplementation(async ms => { clock += Number(ms) })
+  const provider = { cancelTurn: () => true, getClient: () => ({ promptTokens: { has: () => clock < 5000 } }) }
+  const h: any = { tokens: { alpha: "ALPHA" }, conversation: () => ({ provider, headers: {}, prompt: [] }), promptedSession: () => "s", results() {},
+    step: async () => ({ calls: [{}], step: ++steps }), turn: async () => ({ text: "ALPHA" }), waitUntil: Harness.prototype.waitUntil }
+  try { expect(await cases.find(c => c.name === "cancel-next")!.run(h)).toBe("Cancelled and resumed") }
+  finally { now.mockRestore(); sleep.mockRestore() }
+  expect(steps).toBe(2)
+})

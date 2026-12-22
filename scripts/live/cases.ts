@@ -125,7 +125,7 @@ export const cases: Case[] = [
   { name: "cancel-next", prompts: 2, description: "Cancel held call then complete fresh tool turn", async run(h) {
       const c = h.conversation(callAlpha), first = await h.step(c); check(first.calls.length === 1, "No held call")
       check(c.provider.cancelTurn({ sessionId: c.headers["x-opencode-session-id"]! }), "Cancel not registered")
-      await h.waitUntil(() => !(c.provider.getClient() as any).promptTokens.has(h.promptedSession(c)))
+      await h.waitUntil(() => !(c.provider.getClient() as any).promptTokens.has(h.promptedSession(c)), 6000)
       h.results(c, first, true); c.prompt.push(user(`Earlier call was interrupted. New task: ${callAlpha}`))
       const next = await h.step(c); check(next.calls.length === 1, "No new host call after cancellation")
       check((await h.turn(c, next)).text.includes(h.tokens.alpha), "Next tool result lost"); return "Cancelled and resumed"

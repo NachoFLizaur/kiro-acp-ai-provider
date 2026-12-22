@@ -343,8 +343,8 @@ export class Harness {
     writeFileSync(join(directory, `${affinity}.prompt.json`), JSON.stringify({ hashes: this.sdk.hashPromptMessages(prefix), lastUsed: Date.now() }), { mode: 0o600 })
     return path
   }
-  async waitUntil(predicate: () => boolean): Promise<void> {
-    const end = Date.now() + 2000
+  async waitUntil(predicate: () => boolean, ms = 2000): Promise<void> {
+    const end = Date.now() + ms
     do { if (predicate()) return; await Bun.sleep(25) } while (Date.now() < end)
     throw new CheckFailure("Condition did not settle")
   }
