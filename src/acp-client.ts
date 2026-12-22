@@ -842,11 +842,14 @@ export class ACPClient {
     const { command, ...launchOptions } = launch
     if (engineFor(this).scopedTools) this.privateProcessDirectory = createPrivateProcessDirectory(this.options.cwd)
     const processDirectory = this.privateProcessDirectory
-    const proc = this.process = childProcess.spawn(command, args, {
-      cwd: processDirectory?.directory ?? this.privateAgent?.directory ?? this.options.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      ...launchOptions,
-    })
+    let proc: ChildProcess
+    try {
+      proc = this.process = childProcess.spawn(command, args, {
+        cwd: processDirectory?.directory ?? this.privateAgent?.directory ?? this.options.cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        ...launchOptions,
+      })
+    } catch (error) { await this.shutdown(); throw error }
     this.processClosed = new Promise(resolve => { proc.once("close", () => {
         this.closedProcesses.add(proc)
         evidence.close()
