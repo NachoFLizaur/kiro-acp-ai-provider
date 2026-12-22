@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
 import { failureFixture } from "./failure-fixtures"
@@ -42,5 +42,13 @@ for (const where of ["workspace", "global"]) for (const target of ["present", "m
     symlinkSync(join(h.cwd, "outside.json"), join(h.agents, "linked.json"))
     await expect(h.client.createSession()).rejects.toThrow("unexpected mode ids: linked")
     expect(h.client.isRunning()).toBe(false)
+  })
+}
+
+for (const where of ["workspace", "global"]) for (const path of [".kiro", ".kiro/agents"]) {
+  test(`a ${where} ${path} that is a plain file counts as no agents`, async () => {
+    const h = await fixture(where, []), root = join(h.agents, "../..")
+    rmSync(join(root, path), { recursive: true }); writeFileSync(join(root, path), "")
+    expect((await h.client.createSession()).sessionId).toBe("session")
   })
 }

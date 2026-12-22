@@ -11,7 +11,7 @@ export function externalAgentNames(workspace: string): Set<string> {
   for (const directory of [join(homedir(), ".kiro", "agents"), join(workspace, ".kiro", "agents")]) {
     let entries: string[]
     try { entries = readdirSync(directory) } catch (error) {
-      if (["ENOENT", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) continue
+      if (["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) continue
       throw error
     }
     for (const entry of entries) {
