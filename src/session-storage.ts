@@ -76,6 +76,8 @@ export function getSessionFilePath(cwd: string, affinityId?: string): string {
     : plain
 }
 
+function sessionHash(sessionId: string): string { return createHash("sha256").update(sessionId).digest("hex") }
+
 function promptHashesPath(sessionPath: string): string { return sessionPath.replace(/\.json$/, ".prompt.json") }
 
 // A case-insensitive file system can hold another id's file at this path.
@@ -221,7 +223,10 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
         lastUsed: previous?.lastUsed ?? Date.now(),
         cleared: true,
         clearPrefix: boundary.prefix,
-        clearStart: boundary.start
+        clearStart: boundary.start,
+        clearOwners: owned
+          ? [sessionId, data.supersededSessionId].filter(id => id !== undefined).map(sessionHash)
+          : previous?.clearOwners
       }),
       { mode: 0o600 }
     )
@@ -229,11 +234,14 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
   } catch {}
 }
 
-/** Read clear intent independently: neither native retirement nor session expiry may erase it. */
-export function loadClearBoundary(cwd: string, affinity: string): ClearBoundary | undefined {
+/** Read clear intent independently: neither native retirement nor session expiry may erase it.
+ * An explicit session needs proof that the clear was its own or that of a session replacing it. */
+export function loadClearBoundary(cwd: string, affinity: string, explicit?: string): ClearBoundary | undefined {
   try {
     const data = loadPromptRecord(cwd, affinity)
     if (data?.cleared !== true) return
+    if (explicit !== undefined && !(Array.isArray(data.clearOwners) && data.clearOwners.includes(sessionHash(explicit))))
+      return
     return {
       prefix:
         Array.isArray(data.clearPrefix) &&
@@ -264,6 +272,7 @@ interface PersistedPromptHashes {
   cleared?: true
   clearPrefix?: string[]
   clearStart?: string
+  clearOwners?: string[]
   cancelledSession?: string
 }
 
@@ -289,12 +298,13 @@ export function persistPromptHashes(
     const filePath = getPromptHashesFilePath(cwd, affinityId)
     mkdirSync(join(filePath, ".."), { recursive: true, mode: 0o700 })
     const data: PersistedPromptHashes = { hashes, lastUsed: Date.now(), affinityId }
-    if (cancelledSession) data.cancelledSession = createHash("sha256").update(cancelledSession).digest("hex")
+    if (cancelledSession) data.cancelledSession = sessionHash(cancelledSession)
     // Preserve clear intent across fingerprint changes so expiry cannot restore old history.
     const previous = loadPromptRecord(cwd, affinityId)
     if (previous?.cleared)
       Object.assign(data, {
-        cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart
+        cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart,
+        clearOwners: previous.clearOwners
       })
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
@@ -314,7 +324,7 @@ export function loadPromptCancellation(cwd: string, affinityId: string, hashes: 
       Array.isArray(data.hashes) &&
       data.hashes.length === hashes.length &&
       data.hashes.every((hash, index) => hash === hashes[index]) &&
-      data.cancelledSession === createHash("sha256").update(saved.kiroSessionId).digest("hex")
+      data.cancelledSession === sessionHash(saved.kiroSessionId)
   } catch { return false }
 }
 
@@ -351,7 +361,7 @@ export function dropClearBoundary(cwd: string, affinityId: string): void {
   try {
     const path = getPromptHashesFilePath(cwd, affinityId), record = loadPromptRecord(cwd, affinityId)
     if (!record?.cleared) return
-    const { cleared: _cleared, clearPrefix: _prefix, clearStart: _start, ...rest } = record
+    const { cleared: _cleared, clearPrefix: _prefix, clearStart: _start, clearOwners: _owners, ...rest } = record
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(temporary, JSON.stringify(rest), { mode: 0o600 })
     renameSync(temporary, path)

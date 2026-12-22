@@ -1357,8 +1357,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   private persistSessionBinding(sessionId: string, affinityId: string): void {
-    const saved = loadPersistedSession(this.client.getCwd(), affinityId)
-    if (saved && saved.kiroSessionId !== sessionId && this.explicitSession(affinityId) === sessionId)
+    if (this.explicitSession(affinityId) === sessionId && !loadClearBoundary(this.client.getCwd(), affinityId, sessionId))
       dropClearBoundary(this.client.getCwd(), affinityId)
     const superseded = this.config.sessionId && this.config.sessionId !== sessionId ? this.config.sessionId : undefined
     persistSession(
@@ -1991,7 +1990,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         : undefined
     const cached = id ? this.client.getClearPrefix(id) : undefined
     const marker =
-      key && !unrelated && (!saved || saved.engine === "v3") ? loadClearBoundary(this.client.getCwd(), key) : undefined
+      key && !unrelated && (!saved || saved.engine === "v3")
+        ? loadClearBoundary(this.client.getCwd(), key, explicit) : undefined
     let boundary: ClearBoundary | undefined =
       marker ??
       (saved?.engine === "v3" && saved.cleared
