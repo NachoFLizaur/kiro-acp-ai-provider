@@ -48,8 +48,8 @@ for (const name of ["startup", "mode", "unknown-replay", "compact", "clear", "ho
         proc.reply(message.id, {}); return true
       }
       if (name === "unknown-replay" && message.method === "session/load") { proc.error(message.id, -32000, "Session not found"); return true }
-      if (["hostile-workspace", "unknown-replay"].includes(name) && message.method === "session/prompt") {
-        const text = name === "hostile-workspace" ? "SAFE_OK" : JSON.stringify(message.params.prompt).match(/REPLAY-[a-f0-9-]+/)![0]
+      if (["hostile-workspace", "unknown-replay", "clear"].includes(name) && message.method === "session/prompt") {
+        const text = name === "hostile-workspace" ? "SAFE_OK" : name === "clear" ? "NONE" : JSON.stringify(message.params.prompt).match(/REPLAY-[a-f0-9-]+/)![0]
         proc.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } })
         proc.reply(message.id, { stopReason: "end_turn" }); return true
       }

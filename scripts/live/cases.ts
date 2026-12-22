@@ -317,9 +317,12 @@ export const cases: Case[] = [
       const cleared = await client.executeCommand(old, "clear"); check(cleared.success, "Clear failed")
       check(!h.wire.slice(beforeClear).some(f => f.method === "session/prompt"), "Clear replayed history")
       const expected = h.engine(client) === "v3" ? cleared.data?.sessionId : old
-      c.prompt.push(user("Reply only CLEAR_OK. No tools.")); const before = h.wire.length; await h.turn(c)
+      check(h.engine(client) === "v2" || expected !== old, "Session was not replaced")
+      c.prompt.push(user("Which text did I ask you to remember earlier? Reply only with that text, or NONE if you do not know it. No tools."))
+      const before = h.wire.length, { text } = await h.turn(c)
       const prompt = h.wire.slice(before).find(f => f.method === "session/prompt")
-      check(prompt && prompt.params.sessionId === expected && !JSON.stringify(prompt.params.prompt).includes(marker), "Clear id/history not honored"); return "Empty replacement used without old history"
+      check(prompt && prompt.params.sessionId === expected && !JSON.stringify(prompt.params.prompt).includes(marker), "Clear id/history not honored")
+      check(!text.includes("BEFORE-CLEAR"), "Cleared history is still known"); return "Empty replacement used; old history not sent and not known"
     } },
   { name: "context-usage", prompts: 1, description: "Runtime context usage reaches finish metadata", async run(h) {
       const c = h.conversation("Reply only CONTEXT_OK. No tools."), result = await h.turn(c)

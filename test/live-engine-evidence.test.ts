@@ -236,3 +236,27 @@ for (const [engine, done] of [["v2", "completed"], ["v3", "success"]] as const) 
     })
 }
 
+for (const engine of ["v2", "v3"] as const) {
+  const answers = (answer: (history: string) => string) => {
+    let history = ""
+    return fixture(["--engine", engine], (message, proc) => {
+      if (message.method !== "session/prompt") return
+      const { sessionId, prompt } = message.params, text = answer(history); history += JSON.stringify(prompt)
+      proc.notify("session/update", { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } })
+      proc.reply(message.id, { stopReason: "end_turn" }); return true
+    }).h
+  }
+  const known = (history: string) => history.match(/BEFORE-CLEAR-[a-f0-9-]+/)?.[0] ?? "READY"
+  test(`clear refuses a ${engine} answer that still knows the marker`, async () => {
+    await expect(run(answers(known), "clear")).rejects.toThrow("still known")
+  })
+  test(`clear accepts a ${engine} answer that does not know the marker`, async () => {
+    expect(await run(answers(() => "NONE"), "clear")).toContain("not known")
+  })
+}
+test("clear refuses a v3 session that was not replaced", async () => {
+  const { h } = fixture(["--engine", "v3"])
+  const command = spyOn(ACPClient.prototype, "executeCommand").mockImplementation(async sessionId => ({ success: true, message: "", data: { sessionId } }))
+  cleanups.push(() => command.mockRestore())
+  await expect(run(h, "clear")).rejects.toThrow("not replaced")
+})
