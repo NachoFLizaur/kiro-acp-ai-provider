@@ -53,7 +53,9 @@ test("v2 a message after the private agent was refused does not wait for a cance
   const h = cancelledPromptFixture("v2"), model = h.model()
   try {
     await h.interrupted(model, chat)
-    await h.client.setMode(h.prompts[0]!.sessionId, "other").catch(() => {})
+    const { process, sessionId } = h.prompts[0]!
+    process.notify("session/update", { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "other" } })
+    while (h.client.isRunning()) await new Promise(setImmediate)
     expect(await deadline(answered(model, chat, second), 1500)).toBe("new")
     expect(h.prompts).toHaveLength(2)
   } finally { await h.dispose() }

@@ -133,6 +133,7 @@
     "test/acp-prompt-lifecycle.test.ts": "Manually marks an unregistered real client running; v3 must require registration.",
     "test/acp-steering.test.ts": "Direct unregistered real-client transport manipulation bypasses the v3 registry.",
     "test/agent-isolation.test.ts": "Legacy profile/mode setup and first-process assumptions; private-profile coverage stays pinned.",
+    "test/mode-switch-refusal.test.ts": "Pins v2, the only engine with this refusal; full-suite coverage.",
     "test/anonymous-continuation.test.ts": "Legacy real-client lifecycle stubs do not establish v3 registration.",
     "test/cancel-turn.test.ts": "Mixed registry logic and manually running, unregistered real-client fixtures; explicit v3 cancellation is covered separately.",
     "test/context-window.test.ts": "Partially stubs a real provider client and expects the legacy 1M estimate; v3 requires a known window and registration.",

@@ -1977,7 +1977,7 @@ export class ACPClient {
 
   async setMode(sessionId: string, modeId: string): Promise<void> {
     if (!engineFor(this).scopedTools && this.options.agent && modeId !== this.agentName)
-      throw this.failAgent("Refusing to switch away from the private agent")
+      throw new KiroACPConnectionError("Refusing to switch away from the private agent", "agent-isolation")
     if (engineFor(this).scopedTools) {
       this.assertSessionMode(sessionId)
       if (modeId !== this.v3Sessions.get(sessionId)?.modeId) throw new KiroModeError("foreign-mode-selection")
