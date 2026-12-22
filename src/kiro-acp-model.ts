@@ -709,17 +709,25 @@ export function formatConversationReplay(
     if (taskIndexes.size > 0 && message.role === "assistant" && !message.content.some(part => part.type === "tool-call")) break
   }
   const queryMessages: string[] = []
-  const results = new Map<string, number>()
+  // Ids can be reused, so a result belongs to the latest call with its id and name.
+  const openCalls = new Map<string, object>()
+  const results = new Map<object, { end: number; parts: object[] }>()
+  const callLabels = new Map<object, string>()
   for (const [index, message] of prompt.entries()) {
-    if (message.role !== "tool") continue
+    if (message.role !== "assistant" && message.role !== "tool") continue
     for (const part of message.content) {
-      if (part.type === "tool-result") results.set(JSON.stringify([part.toolCallId, part.toolName]), index)
+      if (part.type !== "tool-call" && part.type !== "tool-result") continue
+      const key = JSON.stringify([part.toolCallId, part.toolName])
+      if (part.type === "tool-call") openCalls.set(key, part)
+      const call = openCalls.get(key)
+      if (part.type === "tool-result" && call)
+        results.set(call, { end: index, parts: [...results.get(call)?.parts ?? [], part] })
     }
   }
   for (let index = historyStart - 1; index >= 0; index--) {
     const message = prompt[index]
-    if (message.role === "assistant" && message.content.some(part => part.type === "tool-call"
-      && (results.get(JSON.stringify([part.toolCallId, part.toolName])) ?? -1) >= historyStart)) historyStart = index
+    if (message.role === "assistant" && message.content.some(part => (results.get(part)?.end ?? -1) >= historyStart))
+      historyStart = index
   }
 
   for (const [index, message] of prompt.entries()) {
@@ -764,17 +772,18 @@ export function formatConversationReplay(
       const parts: string[] = []
       const callNames: string[] = []
       let end = index
+      const completed = message.content.filter(part => results.has(part))
       for (const part of message.content) {
         if (part.type === "text") {
           parts.push(part.text)
         }
-        if (
-          part.type === "tool-call" &&
-          (results.get(JSON.stringify([part.toolCallId, part.toolName])) ?? -1) > index
-        ) {
-          parts.push(`Earlier tool call: ${part.toolName} ${JSON.stringify(part.input)}`)
+        const result = results.get(part)
+        if (part.type === "tool-call" && result) {
+          const label = completed.length > 1 ? ` (call ${completed.indexOf(part) + 1})` : ""
+          for (const item of result.parts) callLabels.set(item, label)
+          parts.push(`Earlier tool call: ${part.toolName}${label} ${JSON.stringify(part.input)}`)
           callNames.push(escapeMarkupText(part.toolName))
-          end = Math.max(end, results.get(JSON.stringify([part.toolCallId, part.toolName]))!)
+          end = Math.max(end, result.end)
         }
       }
       if (parts.length > 0) {
@@ -835,6 +844,7 @@ export function formatConversationReplay(
             text = output.reason ?? ""
             break
         }
+        label += callLabels.get(part) ?? ""
         historyParts.push({
           index,
           text: escapeMarkupText(text ? `${label}:\n${text}` : `${label}: (no output)`),
