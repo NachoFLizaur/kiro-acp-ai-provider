@@ -86,7 +86,7 @@ Read the main client's selected engine after startup with `kiro.getClient().getE
 
 ### v2 isolation
 
-With an `agent`, v2 uses a fresh read-only private profile outside the workspace and sets `KIRO_AGENT_CONFIG_DIR`. The SDK checks its bytes and directory inventory before launch, after initialization and before new/load/prompt requests. Active mode and a per-launch description prove the private origin. The SDK also reads the agent names (the filename and `name` field of each `.json`) in the workspace's `.kiro/agents` and in `~/.kiro/agents`, only to check that no mode Kiro lists comes from them. Process, profile and session cwd stay outside the workspace. Stop/restart removes known private files and retains unexpected content. Windows checks links, types, bytes and read-only files, but does not audit ownership or DACLs.
+With an `agent`, v2 uses a fresh read-only private profile outside the workspace and sets `KIRO_AGENT_CONFIG_DIR`. The SDK checks its bytes and directory inventory before launch, after initialization and before new/load/prompt requests. Active mode and a per-launch description prove the private origin. The SDK also reads the agent names (the filename and `name` field of each `.json` file it can read) in the workspace's `.kiro/agents` and in `~/.kiro/agents`, only to check that no mode Kiro lists comes from them. Process, profile and session cwd stay outside the workspace. Stop/restart removes known private files and retains unexpected content. Windows checks links, types, bytes and read-only files, but does not audit ownership or DACLs.
 
 Configured v2 also excludes global agent definitions. The SDK does not change your Kiro settings. Agentless **v2** chat keeps Kiro-native behavior and uses the workspace as its process and session directory. Use `engine: "v2"` for Kiro-native agentless behavior; the v3 default denies built-in tools even without an agent. Model discovery uses private process and session directories on both engines.
 
@@ -153,7 +153,7 @@ The `x-session-reset: true` header retires the v3 session and creates a fresh se
 
 Earlier messages are sent as `<context>` in order; images/files in history use placeholders. Current-query images are attached natively. User-only prompts stay queries, and healthy loaded sessions stay incremental. A healthy finished tool turn starts another prompt on that same session, without replay; only an unusable v3 session requires replacement replay.
 
-Without `x-opencode-session-id` or `x-session-affinity`, tool results resume the waiting turn when the pending calls match and the earlier messages are the ones the session saw, a pruned form of them, or a shorter summary in place of the oldest ones. The summary's text and changed output of earlier finished calls are not compared; Kiro keeps what it saw. Otherwise the request is replayed on a new session, and the waiting turn is cancelled if its pending calls match.
+Without `x-opencode-session-id` or `x-session-affinity`, tool results resume the waiting turn when the pending calls match and any earlier messages are the ones the session saw, a pruned form of them, or a shorter summary in place of the oldest ones. The summary's text and changed output of earlier finished calls are not compared; Kiro keeps what it saw. Otherwise the request is replayed on a new session, and the waiting turn is cancelled if its pending calls match.
 
 ### Compact and clear
 
@@ -317,7 +317,7 @@ On both engines, a tool result of type `error-text`, `error-json` or `execution-
 
 Text over 20,000 characters is paged by a bridge-local `read_tool_result_*` tool. The first page is returned with its opaque id; read later pages through that tool, not a file path. Each page has up to 20,000 characters plus a navigation footer. Images in successful structured results stay on the first response.
 
-Storage is bounded to 500,000 characters per result, 2,000,000 characters in total and 8 results per bridge. Extra text is discarded with a marker. Pages expire 5 minutes after storage, or when the bridge generation changes; when storage is full, the oldest results are dropped first, even within those 5 minutes. IDs belong only to that bridge and turn; unknown/expired IDs fail. v2 results are not paged by this reader. On both engines, a result over 10 MiB is neither delivered nor paged: Kiro gets a tool error.
+Storage is bounded to 500,000 characters per result, 2,000,000 characters in total and 8 results per bridge. Extra text is discarded with a marker. Pages expire 5 minutes after storage, or when the bridge generation changes; when storage is full, the oldest results are dropped first, even within those 5 minutes. IDs belong only to that bridge and turn; unknown/expired IDs fail. v2 results are not paged by this reader. On both engines, a result whose response to the bridge is over 10 MiB is neither delivered nor paged: Kiro gets a tool error.
 
 ### Credits and token estimates
 
