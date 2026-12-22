@@ -857,8 +857,7 @@ export class ACPClient {
     if (this.privateAgent || engineFor(this).scopedTools) {
       // These CLI test overrides bypass normal agent/settings discovery. Strip
       // both inherited and option values before spawn; agentless v2 is unchanged.
-      delete env.KIRO_TEST_AGENTS_DIR
-      delete env.KIRO_TEST_SETTINGS_PATH
+      for (const key of Object.keys(env)) if (/^KIRO_TEST_(?:AGENTS_DIR|SETTINGS_PATH)$/i.test(key)) delete env[key]
     }
     let launch: ReturnType<typeof kiroLaunch>
     try {
