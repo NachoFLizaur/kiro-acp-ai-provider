@@ -5,7 +5,7 @@ import { failureFixture } from "./failure-fixtures"
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })
 
-test("unclosed children retain resources after stop and prevent replacement until close", async () => {
+test("unclosed children retain their directories after stop, lose the tool server and prevent replacement until close", async () => {
   const h = failureFixture(); cleanups.push(() => h.dispose())
   await h.client.start(); await h.client.createSession()
   const proc = h.processes[0], profile = Reflect.get(h.client, "privateAgent"), session = Reflect.get(h.client, "privateSessionDirectory"), ipc = h.client.getIPCServer()
@@ -17,7 +17,8 @@ test("unclosed children retain resources after stop and prevent replacement unti
     expect(existsSync(profile.path)).toBe(true)
     expect(Reflect.get(h.client, "privateAgent")).toBe(profile)
     expect(Reflect.get(h.client, "privateSessionDirectory")).toBe(session)
-    expect(h.client.getIPCServer()).toBe(ipc); expect(ipc!.getPort()).not.toBeNull()
+    expect(Reflect.get(h.client, "process")).toBe(proc)
+    expect(h.client.getIPCServer()).toBeNull(); expect(ipc!.getPort()).toBeNull()
     await expect(h.client.start()).rejects.toThrow("did not close after SIGKILL")
     expect(h.processes).toHaveLength(1)
   } finally {

@@ -660,19 +660,26 @@ export class ACPClient {
         await this.shutdown()
         throw new KiroV2CompatibilityError("v2 engine value rejected")
       }
-      if (rejection !== "engine flag rejected") throw error
+      if (rejection !== "engine flag rejected") {
+        await preserveLostPrompts(this, () => this.shutdown())
+        throw error
+      }
       this.readline?.close()
       this.readline = null
       this.process = null
-      await this.ipcServer?.stop()
-      this.ipcServer = null
-      this.ipcPort = null
+      await this.stopIPCServer()
       this.assertNotStopped(signal)
-      const initialized = await this.startProcess(toolsFilePath, false, signal)
-      this.assertNotStopped(signal)
-      this.engineCommitted = true
-      this.startupReady = true
-      return initialized
+      try {
+        const initialized = await this.startProcess(toolsFilePath, false, signal)
+        this.assertNotStopped(signal)
+        this.engineCommitted = true
+        this.startupReady = true
+        return initialized
+      } catch (retryError) {
+        this.assertNotStopped(signal)
+        await preserveLostPrompts(this, () => this.shutdown())
+        throw retryError
+      }
     }
   }
 
@@ -1120,10 +1127,21 @@ export class ACPClient {
     const teardown = this.agentTeardown = (async () => {
       await previous
       const proc = this.process
-      if (proc && !await this.terminateProcess(proc, graceful)) { this.rejectStoppedRequests(); return }
+      if (proc && !await this.terminateProcess(proc, graceful)) {
+        this.rejectStoppedRequests()
+        await this.stopIPCServer()
+        return
+      }
       await this.releaseResources()
     })()
     await teardown
+  }
+
+  private async stopIPCServer(): Promise<void> {
+    const server = this.ipcServer
+    this.ipcServer = null
+    this.ipcPort = null
+    try { await server?.stop() } catch { /* nothing else depends on it */ }
   }
 
   private rejectStoppedRequests(): void {
@@ -1213,16 +1231,7 @@ export class ACPClient {
     }
     this.startedToolless = false
 
-    const ipcServer = this.ipcServer
-    this.ipcServer = null
-    this.ipcPort = null
-    if (ipcServer) {
-      try {
-        await ipcServer.stop()
-      } catch {
-        // Server already closed or failed to close; nothing else depends on it
-      }
-    }
+    await this.stopIPCServer()
 
     if (this.toolsFilePath) this.sessionToolsFiles.add(this.toolsFilePath)
     this.toolsFilePath = null
@@ -1366,6 +1375,7 @@ export class ACPClient {
       await previous
       if (!proc || await this.terminateProcess(proc, false))
         await preserveLostPrompts(this, () => this.releaseResources())
+      else await this.stopIPCServer()
     })()
     return error
   }
