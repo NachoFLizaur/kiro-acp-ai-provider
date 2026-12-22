@@ -72,12 +72,7 @@ export class ACPFrameReader extends EventEmitter {
         !this.closed &&
         (++this.frames >= this.batchSize || (this.batchSize !== Infinity && this.frameBytes >= 65536))
       ) {
-        this.input.pause()
-        this.pending = setImmediate(() => {
-          this.pending = undefined
-          this.consume()
-        })
-        this.consuming = false
+        this.yield()
         return
       }
     }
@@ -94,7 +89,18 @@ export class ACPFrameReader extends EventEmitter {
     const line = this.buffer.toString("utf8", 0, end)
     this.frameBytes += this.length
     this.length = 0
-    this.onLine(line)
+    let delivered = false
+    try { this.onLine(line); delivered = true }
+    finally { if (!delivered && !this.closed) this.yield() }
+  }
+
+  private yield(): void {
+    this.input.pause()
+    this.pending = setImmediate(() => {
+      this.pending = undefined
+      this.consume()
+    })
+    this.consuming = false
   }
 
   private readonly end = (): void => {
