@@ -3607,6 +3607,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes)
       let deliversInstructions = false
       let promptBlocks: ContentBlock[]
+      let resultImages = recoveryImages
 
       // Loaded sessions already retain history in kiro-cli.
       const trailing = options.prompt.at(-1)
@@ -3628,7 +3629,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const compositeText = formatConversationReplay(options.prompt, query, historyStart, replayWindow)
         // Replay placeholders do not carry the current query's image bytes.
         const imageBlocks = userParts.filter((p) => p.type === "image")
-        promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks, ...recoveryImages]
+        if (resultImages.length === 0) resultImages = this.unansweredResultImages(options.prompt)
+        promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks, ...resultImages]
         deliversInstructions = !!systemPrompt
       } else {
         deliversInstructions = !!systemPrompt && this.client.needsInstructions(
@@ -3677,7 +3679,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         options,
         recoverPrompt: engineFor(this.client).scopedTools
           ? (error, partial) =>
-            this.recoverPromptStream(sessionId, options, promptAbort, error, recoveryBudget, recoveryImages, partial)
+            this.recoverPromptStream(sessionId, options, promptAbort, error, recoveryBudget, resultImages, partial)
           : undefined,
         savePendingTurn: (state) => {
           this.pendingTurns.set(sessionId, {
@@ -3776,6 +3778,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
   // Resumption flow — doStream() called with tool results
   // -------------------------------------------------------------------------
+
+  private unansweredResultImages(prompt: LanguageModelV3Prompt): ContentBlock[] {
+    const last = prompt.findLastIndex(message => message.role === "assistant")
+    const message = prompt[last]
+    const calls = new Set(message?.role === "assistant"
+      ? message.content.flatMap(part => part.type === "tool-call" ? [part.toolCallId] : []) : [])
+    return this.extractToolResults(prompt.slice(last + 1).filter(message => message.role === "tool"))
+      .filter(result => calls.has(result.toolCallId))
+      .flatMap(result => result.content ?? [])
+      .flatMap(({ type, data, mimeType }) =>
+        type === "image" && data && mimeType && !/^https?:/i.test(data) ? [{ type: "image" as const, data, mimeType }] : [])
+  }
 
   // Kiro can load a session that never got a prompt, and a retry would then omit the history.
   private async discardUnsentSession(sessionId: string, affinityId: string | undefined): Promise<void> {
