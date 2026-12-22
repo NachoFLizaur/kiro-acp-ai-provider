@@ -217,7 +217,8 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
         hashes: [],
         ...previous,
         affinityId: affinity,
-        lastUsed: Date.now(),
+        // The boundary does not expire, and saving it must not renew evidence that does.
+        lastUsed: previous?.lastUsed ?? Date.now(),
         cleared: true,
         clearPrefix: boundary.prefix,
         clearStart: boundary.start
