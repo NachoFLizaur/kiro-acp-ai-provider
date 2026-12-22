@@ -1,6 +1,7 @@
 {
   "files": [
     "test/generate-failed-prompt.test.ts",
+    "test/long-affinity-storage.test.ts",
     "test/v2-fallback-tools-file.test.ts",
     "test/replay-assistant-results.test.ts",
     "test/aborted-stream-end.test.ts",

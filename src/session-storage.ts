@@ -49,6 +49,8 @@ export function getXdgDataHome(): string {
 
 const APP_DIR = "kiro-acp-ai-provider"
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000
+// Leaves room for the suffixes of temporary files within 255 characters.
+const MAX_PLAIN_ID_CHARS = 220
 
 function hasFreshTimestamp(lastUsed: unknown): boolean {
   if (typeof lastUsed !== "number") return false
@@ -70,6 +72,7 @@ export function getSessionFilePath(cwd: string, affinityId?: string): string {
   const unique = join(directory, `${readable}~${hash}.json`)
   if (!/^[a-zA-Z0-9_-]+$/.test(affinityId) || affinityId.toLowerCase() === "_default") return unique
   const plain = join(directory, `${affinityId}.json`)
+  if (affinityId.length > MAX_PLAIN_ID_CHARS && ![plain, promptHashesPath(plain)].some(existsSync)) return unique
   return existsSync(unique) || existsSync(promptHashesPath(unique)) ||
     [plain, promptHashesPath(plain)].some(path => storedName(path) !== basename(path))
     ? unique
