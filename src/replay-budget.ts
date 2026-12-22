@@ -5,13 +5,20 @@ export interface ReplayWindow {
   reportedContextWindow?: number
 }
 
+/** One escaped field: the head is always kept, the body can be shortened. */
+export interface ReplayPart {
+  head: string
+  body: string
+  /** Call arguments keep their start when shortened; other bodies keep their end. */
+  args?: boolean
+}
+
 export interface ReplayEntry {
   index: number
-  text: string
+  parts: ReplayPart[]
   protected: boolean
   /** Dropped after other history because the current turn started or continued with it. */
   task?: boolean
-  callNames: string[]
   end: number
 }
 
@@ -49,6 +56,40 @@ function safeTail(text: string, size: number): string {
   return text.slice(start)
 }
 
+function safeHead(text: string, size: number): string {
+  let end = size
+  const entity = text.lastIndexOf("&", end - 1)
+  if (entity >= 0 && text.indexOf(";", entity) >= end) end = entity
+  const code = text.charCodeAt(end - 1)
+  if (code >= 0xD800 && code <= 0xDBFF) end--
+  return text.slice(0, end)
+}
+
+function renderEntries(entries: ReplayEntry[], shorten = (part: ReplayPart): string => part.body): string {
+  return entries.map(entry =>
+    entry.parts.map(part => part.head + (entry.protected ? part.body : shorten(part))).join("\n")).join("\n\n")
+}
+
+/** Shorten the longest fields first, so short arguments and results stay whole and in order. */
+function shortenGroup(entries: ReplayEntry[], length: number, size: number): string {
+  const parts = entries.flatMap(entry => entry.protected ? [] : entry.parts)
+  const marker = parts.some(part => part.args) ? "[Replay group truncated.]" : "[Replay message truncated.]"
+  const minimum = marker.length + 2
+  const excess = parts.map(part => Math.max(0, part.body.length - minimum)).sort((a, b) => a - b)
+  let room = Math.max(0, size - (length - excess.reduce((sum, value) => sum + value, 0)))
+  let share = 0
+  for (const [index, value] of excess.entries()) {
+    share = Math.floor(room / (excess.length - index))
+    if (value > share) break
+    room -= value
+  }
+  return renderEntries(entries, ({ body, args }) => {
+    if (body.length - minimum <= share) return body
+    if (args) return `${safeHead(body, share)}\n${marker}`
+    return `\n${marker}${share > 0 ? `\n${safeTail(body, share)}` : ""}`
+  })
+}
+
 /** Measure rendered history before sending so framing cannot bypass the replay budget. */
 export function boundReplay(
   system: string | undefined,
@@ -65,7 +106,7 @@ export function boundReplay(
     sections.push(footer)
     return sections.join("\n\n")
   }
-  const protectedText = render(entries.filter(entry => entry.protected).map(entry => entry.text))
+  const protectedText = render(entries.filter(entry => entry.protected).map(entry => renderEntries([entry])))
   assertReplayProtectedSize(protectedText, window)
   const fullLimit = replayWindowChars(window)
   const limit =
@@ -82,7 +123,7 @@ export function boundReplay(
     group.entries.push(entry)
     group.end = Math.max(group.end, entry.end)
   }
-  for (const group of groups) group.text = group.entries.map(item => item.text).join("\n\n")
+  for (const group of groups) group.text = renderEntries(group.entries)
   let text = render(groups.map(group => group.text))
   if (text.length <= limit) return text
 
@@ -101,19 +142,7 @@ export function boundReplay(
   text = render(groups.map(group => group.text), true)
   if (text.length <= limit) return text
   for (const group of groups) {
-    const names = group.entries.flatMap(entry => entry.callNames)
-    const protectedParts = group.entries.filter(entry => entry.protected).map(entry => entry.text)
-    const unprotected = group.entries.filter(entry => !entry.protected).map(entry => entry.text).join("\n\n")
-    if (!unprotected) continue
-    const marker = names.length > 0 ? "[Replay group truncated.]" : "[Replay message truncated.]"
-    const prefix = names.length > 0
-      ? `${names.map(name => `Earlier tool call: ${name}`).join("\n")}\nTool output:`
-      : unprotected.slice(0, unprotected.indexOf(":") + 1)
-    const minimum = [...protectedParts, `${prefix}\n${marker}`].join("\n\n")
-    if (minimum.length >= group.text.length) continue
-    const allowance = group.text.length - (text.length - limit)
-    const suffixSize = Math.max(0, allowance - minimum.length - 1)
-    group.text = minimum + (suffixSize > 0 ? `\n${safeTail(unprotected, suffixSize)}` : "")
+    group.text = shortenGroup(group.entries, group.text.length, group.text.length - (text.length - limit))
     text = render(groups.map(item => item.text), true)
     if (text.length <= limit) return text
   }

@@ -57,7 +57,7 @@ import { writeTrackedToolsFile } from "./client-tools"
 import { consumeLostPrompt, hasLostProcess, hasLostPrompt } from "./client-failure"
 import { cancelLostTurns, lostTurn, rememberLostTurn, replayLostTurns } from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
-import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
+import { boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLock } from "./conversation-lock"
 import { anyAbortSignal } from "./abort-signals"
@@ -759,39 +759,40 @@ export function formatConversationReplay(
       else if (text)
         historyParts.push({
           index,
-          text: escapeMarkupText(`User: ${text}`),
+          parts: [{ head: "User:", body: ` ${escapeMarkupText(text)}` }],
           protected: protectedIndexes.has(index),
           task: taskIndexes.has(index),
-          callNames: [],
           end: index
         })
       continue
     }
 
     if (message.role === "assistant") {
-      const parts: string[] = []
-      const callNames: string[] = []
+      const parts: ReplayPart[] = []
       let end = index
       const completed = message.content.filter(part => results.has(part))
       for (const part of message.content) {
+        const speaker = parts.length === 0 ? "Assistant:" : ""
         if (part.type === "text") {
-          parts.push(part.text)
+          parts.push({ head: speaker, body: `${speaker && " "}${escapeMarkupText(part.text)}` })
         }
         const result = results.get(part)
         if (part.type === "tool-call" && result) {
           const label = completed.length > 1 ? ` (call ${completed.indexOf(part) + 1})` : ""
           for (const item of result.parts) callLabels.set(item, label)
-          parts.push(`Earlier tool call: ${part.toolName}${label} ${JSON.stringify(part.input)}`)
-          callNames.push(escapeMarkupText(part.toolName))
+          parts.push({
+            head: `${speaker && `${speaker} `}Earlier tool call: ${escapeMarkupText(part.toolName)}${label}`,
+            body: ` ${escapeMarkupText(JSON.stringify(part.input) ?? "")}`,
+            args: true
+          })
           end = Math.max(end, result.end)
         }
       }
       if (parts.length > 0) {
         historyParts.push({
           index,
-          text: escapeMarkupText(`Assistant: ${parts.join("\n")}`),
+          parts,
           protected: false,
-          callNames,
           end
         })
       }
@@ -847,9 +848,8 @@ export function formatConversationReplay(
         label += callLabels.get(part) ?? ""
         historyParts.push({
           index,
-          text: escapeMarkupText(text ? `${label}:\n${text}` : `${label}: (no output)`),
+          parts: [{ head: `${label}:`, body: text ? `\n${escapeMarkupText(text)}` : " (no output)" }],
           protected: false,
-          callNames: [],
           end: index
         })
       }
