@@ -16,7 +16,7 @@ function requireV3(h: Harness, client: import("../../src/index").ACPClient): voi
 // Skip only when the SDK itself refuses this Kiro's v3, so a v3 that breaks still fails the case.
 async function needV3(h: Harness): Promise<void> {
   const provider = h.provider({ engine: "v3" })
-  try { await provider.getClient().start() } catch (error: any) { if (error?.data?.reason === "v3-unsupported") skip(error.message); throw error }
+  try { await provider.getClient().start() } catch (error: any) { if (error?.data?.reason === "v3-unsupported" && error.compatibilityCause) skip("v3 check inconclusive: the SDK refuses v3 of this Kiro as unsupported"); throw error }
   await provider.shutdown()
 }
 async function checkMapping(h: Harness, affinity: string, engine: "v2" | "v3", id: string): Promise<void> {

@@ -228,12 +228,16 @@ for (const fault of ["reject-trust", "drop-inline"])
   })
 
 const crash: Answer = (message, proc) => { if (message.method === "initialize") { proc.exit(1); return true } }
+const claim: Answer = (message, proc) => {
+  if (message.method !== "initialize") return
+  proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "PRIVATE", data: { reason: "v3-unsupported" } } }) + "\n"); return true
+}
 for (const name of ["cross-engine", "wrapper-no-v2", "wrapper-fallback"])
-  for (const [result, plain] of [["SKIP", rejectV3], ["FAIL", crash]] as const)
-    test(`${name} is ${result} when the unchanged Kiro ${result === "SKIP" ? "has no supported v3" : "crashes on v3"}`, async () => {
+  for (const [result, plain] of [["SKIP", rejectV3], ["FAIL", crash], ["FAIL", claim]] as const)
+    test(`${name} is ${result} when the unchanged Kiro ${plain === rejectV3 ? "has no supported v3" : plain === crash ? "crashes on v3" : "only claims the reason in an error"}`, async () => {
       const h = faulty({}, plain); await runCases(h, [cases.find(c => c.name === name)!])
       expect(h.report.cases[0]).toMatchObject({ result, prompts: 0 })
-      if (result === "SKIP") expect(h.report.cases[0]!.detail).toContain("loadSession missing")
+      if (result === "SKIP") expect(h.report.cases[0]!.detail).toBe("v3 check inconclusive: the SDK refuses v3 of this Kiro as unsupported")
     })
 
 test("cross-engine accepts both switches when each mapping was saved", async () => {
