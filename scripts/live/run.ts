@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import { cases } from "./cases"
-import { buildEnvironment, cleanupScratch, createScratch, runPreflight, snapshotConfiguration } from "./safety"
+import { buildEnvironment, checkLogin, cleanupScratch, clearActive, createScratch, markActive, releaseScratch, snapshotConfiguration, stopGroup } from "./safety"
 import { runChecks, type Options, type Report } from "./harness"
 import { guardScript } from "./guard"
 
@@ -70,10 +70,14 @@ async function main(): Promise<void> {
   const home = homedir(), before = snapshotConfiguration(home)
   cleanupScratch(tmpdir()); const scratch = createScratch(tmpdir())
   let child: ReturnType<typeof spawn> | undefined
-  const kill = () => { if (child?.pid) try { process.kill(-child.pid, "SIGKILL") } catch {} }
+  const stopWorker = async (): Promise<boolean> => {
+    if (!child) return true
+    if (!child.pid || !await stopGroup(child.pid)) return false
+    child = undefined; clearActive(scratch); return true
+  }
   const abort = new AbortController()
-  const interrupt = () => { abort.abort(new Error("Interrupted")); process.exitCode = 130; kill() }
-  const terminate = () => { abort.abort(new Error("Terminated")); process.exitCode = 143; kill() }
+  const interrupt = () => { abort.abort(new Error("Interrupted")); process.exitCode = 130 }
+  const terminate = () => { abort.abort(new Error("Terminated")); process.exitCode = 143 }
   process.once("SIGINT", interrupt); process.once("SIGTERM", terminate)
   try {
     for (const name of ["project", "bin", "data", "config", "cache", "state", "tmp"]) mkdirSync(join(scratch, name), { mode: 0o700 })
@@ -81,28 +85,37 @@ async function main(): Promise<void> {
     const env = buildEnvironment(scratch, real)
     const sdk: typeof import("../../src/index") = await import(new URL("../../dist/index.js", import.meta.url).href)
     const authEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined))
-    const auth = await runPreflight(() => sdk.verifyAuthAsync({ fresh: true, env: authEnv }), AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]))
+    const auth = await checkLogin(scratch, () => sdk.verifyAuthAsync({ fresh: true, env: authEnv }), AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]))
     if (!auth.installed || !auth.authenticated || auth.inconclusive) throw new Error("Existing login required; run kiro-cli login normally outside the runner")
     env.KIRO_LIVE_AUTHENTICATED = "1"; env.KIRO_LIVE_VERSION = reportedVersion(auth.version)
     abort.signal.throwIfAborted()
+    markActive(scratch, "launching")
     child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { cwd: repository, env, detached: true, stdio: ["ignore", "ignore", "pipe"] })
+    if (child.pid) markActive(scratch, String(child.pid))
     child.stderr?.resume()
-    const timer = setTimeout(kill, watchdogMs(selected.length, options.timeout))
-    const exit = await new Promise<number | null>((done, reject) => { child!.once("error", reject); child!.once("exit", done) }).finally(() => clearTimeout(timer))
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const exit = await new Promise<number | null>((done, reject) => {
+      child!.once("error", reject); child!.once("exit", done)
+      abort.signal.addEventListener("abort", () => done(null), { once: true })
+      timer = setTimeout(() => done(null), watchdogMs(selected.length, options.timeout))
+    }).finally(() => clearTimeout(timer))
+    const stopped = await stopWorker()
     const report = readWorkerReport(env.KIRO_LIVE_REPORT!,
       { engine: options.engine ?? "default", model: options.model, prompts: 0, maxPrompts: options.maxPrompts, cases: [], version: env.KIRO_LIVE_VERSION })
     finalizeWorkerReport(report, exit)
-    kill()
-    if (snapshotConfiguration(home) !== before) report.cases.push({ name: "configuration-integrity", result: "FAIL", prompts: 0, detail: "Real settings/agents changed; inspect before another run" })
+    if (!stopped) report.cases.push({ name: "configuration-integrity", result: "FAIL", prompts: 0, detail: "Not verified: worker processes may still run" })
+    else if (snapshotConfiguration(home) !== before) report.cases.push({ name: "configuration-integrity", result: "FAIL", prompts: 0, detail: "Real settings/agents changed; inspect before another run" })
     writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n", { mode: 0o600, flag: "wx" })
     console.log("case | result | detail | prompts")
     for (const row of report.cases) console.log(`${row.name} | ${row.result} | ${row.detail.replace(/[\r\n|]/g, " ")} | ${row.prompts}`)
     console.log(`Prompts: ${report.prompts}/${report.maxPrompts}; report: ${options.report}`)
     if (report.cases.some(row => row.result === "FAIL")) process.exitCode = failureExit(process.exitCode)
   } finally {
-    kill(); process.removeListener("SIGINT", interrupt); process.removeListener("SIGTERM", terminate)
-    rmSync(scratch, { recursive: true, force: true })
-    if (snapshotConfiguration(home) !== before) { console.error("Real Kiro settings or agents changed; no automatic restore attempted"); process.exitCode = failureExit(process.exitCode) }
+    await stopWorker(); process.removeListener("SIGINT", interrupt); process.removeListener("SIGTERM", terminate)
+    if (!releaseScratch(scratch)) {
+      console.error(`Scratch kept at ${scratch}: a login check or worker may still use it. Real Kiro settings and agents were not verified`)
+      process.exitCode = failureExit(process.exitCode)
+    } else if (snapshotConfiguration(home) !== before) { console.error("Real Kiro settings or agents changed; no automatic restore attempted"); process.exitCode = failureExit(process.exitCode) }
   }
 }
 if (import.meta.main) await main().catch(error => { console.error(error instanceof Error ? error.message : "Live runner failed"); process.exitCode = failureExit(process.exitCode) })

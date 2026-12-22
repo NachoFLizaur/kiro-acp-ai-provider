@@ -4,6 +4,7 @@ import { spawn } from "node:child_process"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
+import { cleanupScratch, stopGroup } from "../scripts/live/safety"
 
 // The copied runner loads this module as its built package; the worker leaves half a report and never finishes.
 const sdk = `
@@ -11,13 +12,13 @@ import { execFile } from "node:child_process"
 import { writeFileSync } from "node:fs"
 if (process.env.KIRO_LIVE_WORKER === "1") {
   writeFileSync(process.env.KIRO_LIVE_REPORT, '{"cases":[')
-  await new Promise(() => setInterval(() => {}, 1000))
+  await new Promise(done => setTimeout(done, 15000)); process.exit(1)
 }
 export const verifyAuthAsync = ({ env }) => new Promise(done => execFile("kiro-cli", ["whoami"], { env }, () =>
   done({ installed: true, authenticated: true, version: "kiro-cli 3.13.0" })))
 `
 
-async function interrupted(cli: string, ready: (scratch: string) => boolean, signal: NodeJS.Signals) {
+async function interrupted(cli: string, ready: (scratch: string) => boolean, signal: NodeJS.Signals, after?: (temp: string) => Promise<void>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "live-process-"))), temp = join(root, "tmp"), report = join(root, "report.json")
   try {
     for (const name of ["tmp", "bin", "dist"]) mkdirSync(join(root, name))
@@ -34,6 +35,7 @@ async function interrupted(cli: string, ready: (scratch: string) => boolean, sig
       while (child.exitCode === null && child.signalCode === null && !scratch().some(ready)) await Bun.sleep(10)
       child.kill(signal)
       const exit = await exited
+      await after?.(temp)
       return { exit, stderr, scratch: scratch(), report: existsSync(report) ? JSON.parse(readFileSync(report, "utf8")) : undefined,
         note: existsSync(join(root, "note")) ? readFileSync(join(root, "note"), "utf8").trim() : undefined }
     } finally { clearTimeout(limit); child.kill("SIGKILL") }
@@ -52,4 +54,14 @@ test("an interrupted login check ends before its scratch directory is removed", 
   const check = 'sleep 1; if [ -d "$TMPDIR" ]; then echo kept; else echo removed; fi > "$LIVE_TEST_ROOT/note"'
   const result = await interrupted(check, scratch => existsSync(join(scratch, "argv.jsonl")), "SIGINT")
   expect(result).toMatchObject({ exit: 130, note: "kept", scratch: [], report: undefined })
+}, 20000)
+
+test("a killed runner's scratch directory stays until its worker group is gone", async () => {
+  const result = await interrupted("exit 0", scratch => existsSync(join(scratch, "report.json")), "SIGKILL", async temp => {
+    cleanupScratch(temp)
+    const [scratch] = readdirSync(temp); expect(scratch).toStartWith("kiro-live-")
+    expect(await stopGroup(Number(readFileSync(join(temp, scratch!, "active"), "utf8")))).toBe(true)
+    cleanupScratch(temp)
+  })
+  expect(result.scratch).toEqual([])
 }, 20000)
