@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { cases } from "../scripts/live/cases"
-import { Harness } from "../scripts/live/harness"
+import { Harness, runCases } from "../scripts/live/harness"
 
 function fixture(overlap = false, together = false, wrapped = false) {
   const client: any = { sessionMcpEntries: new Map([["s", [{ name: "ours" }]]]) }, conversation: any = { provider: { getClient: () => client } }
@@ -62,6 +63,7 @@ for (const kind of ["missing-approval", "repeated-approval", "repeated-ask", "fo
 test("shared baseline records split delivery instead of asserting parallelism", async () => {
   const h: any = {
     ended: () => false,
+    violations: [],
     report: { prompts: 0 },
     tokens: { alpha: "ALPHA", beta: "BETA" },
     conversation: () => ({}),
@@ -93,4 +95,17 @@ for (const refused of [true, false])
     const result = cases.find(c => c.name === "parallel")!.run(f.h)
     if (refused) expect(await result).toContain("wrappedCalls=1")
     else await expect(result).rejects.toThrow("one-time approval")
+  })
+
+for (const during of [false, true])
+  test(`parallel judges only violations since its baseline began: ${during ? "during" : "in an earlier failed case"}`, async () => {
+    const { h, baseline } = fixture(), report: any = { prompts: 0, cases: [] }
+    Object.assign(h, { report, options: { timeout: 10000 }, settleMs: 10000, context: new AsyncLocalStorage(), checkWorkspaceAgents() {}, save() {}, shutdown: async () => {},
+      waitUntil: async () => {}, residue: () => ({ processes: 0 }), ended: () => false, getBaseline: Harness.prototype.getBaseline, conversation: () => baseline.conversation,
+      step: async () => { report.prompts++; if (during) h.violations.push("Late approval"); return { calls: [] } }, turn: async () => baseline.result })
+    await runCases(h, [
+      { name: "earlier", prompts: 0, description: "", run: async () => { h.violations.push("Unrelated"); throw new Error("failed") } },
+      cases.find(c => c.name === "parallel")!
+    ])
+    expect(report.cases.map((row: any) => row.result)).toEqual(["FAIL", during ? "FAIL" : "PASS"])
   })

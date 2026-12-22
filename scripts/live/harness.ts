@@ -129,7 +129,7 @@ export class Harness {
   private owned = new Map<number, string>()
   private agentSnapshots = new Map<string, string>()
   private control?: Promise<{ provider: KiroACPProvider; session: ACPSession; init: any; launches: Launch[] }>
-  private baseline?: Promise<{ conversation: Conversation; result: Step; together: boolean; prompts: number }>
+  private baseline?: Promise<{ conversation: Conversation; result: Step; together: boolean; prompts: number; violations: number }>
 
   constructor(readonly options: Options, readonly sdk: typeof import("../../src/index")) {
     this.report = { engine: options.engine ?? "default", model: options.model, maxPrompts: options.maxPrompts, prompts: 0, cases: [], version: process.env.KIRO_LIVE_VERSION }
@@ -301,19 +301,19 @@ export class Harness {
     check(!this.ended(), "Case ended")
     return this.baseline ??= (async () => {
       const conversation = this.conversation("In ONE response call alpha and beta once each in parallel. Load schemas if deferred. Then reply with both exact results only.")
-      const prompts = this.report.prompts, first = await this.step(conversation)
+      const prompts = this.report.prompts, violations = this.violations.length, first = await this.step(conversation)
       const together = first.calls.some(call => call.toolName === "alpha") && first.calls.some(call => call.toolName === "beta")
       const result = await this.turn(conversation, first)
       check(result.text.includes(this.tokens.alpha) && result.text.includes(this.tokens.beta), "Tool results lost")
-      return { conversation, result, together, prompts: this.report.prompts - prompts }
+      return { conversation, result, together, prompts: this.report.prompts - prompts, violations }
     })()
   }
-  parallelDetail(baseline: { conversation: Conversation; result: Step; together: boolean; prompts: number }): string {
+  parallelDetail(baseline: Awaited<ReturnType<Harness["getBaseline"]>>): string {
     // Read complete session observations before the verdict; missing ownership/one-time proof refuses, irrespective of scheduling or wrappers.
     const { conversation, result, together, prompts } = baseline, client = conversation.provider.getClient(), sid = this.promptedSession(conversation)
     check(prompts === 1, "Baseline used more than one prompt")
     check(result.text.includes(this.tokens.alpha) && result.text.includes(this.tokens.beta), "Tool results lost")
-    check(!this.violations.length, "Policy violation during the baseline")
+    check(!this.violations.slice(baseline.violations).length, "Policy violation since the baseline began")
     const executed = bridgeCalls(this, client, sid)
     check(executed.some(call => call.name === "alpha") && executed.some(call => call.name === "beta"), "Missing baseline bridge calls")
     const known = executed.every(call => call.start !== undefined && call.done !== undefined)
