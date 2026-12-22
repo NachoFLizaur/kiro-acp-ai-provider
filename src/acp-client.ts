@@ -2077,8 +2077,7 @@ export class ACPClient {
   getAllMetadata(): SessionMetadata[] {
     if (engineFor(this).scopedTools)
       return [...new Set([...this.metadata.keys(), ...this.sessionUsage.keys()])].map(sessionId => ({
-        ...this.metadata.get(sessionId), sessionId,
-        ...(this.sessionUsage.has(sessionId) ? { meteringUsage: this.sessionUsage.get(sessionId) } : {}),
+        ...this.metadata.get(sessionId), sessionId, meteringUsage: this.sessionUsage.get(sessionId),
       }))
     return [...this.metadata.values()]
   }
