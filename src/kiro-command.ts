@@ -1,6 +1,6 @@
 import { accessSync, constants, readdirSync, realpathSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter, dirname, isAbsolute, join, resolve, win32 } from "node:path"
+import { delimiter, dirname, isAbsolute, join, parse, resolve, win32 } from "node:path"
 import { isInsideDirectory } from "./private-filesystem"
 
 function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -57,7 +57,13 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excluded: string |
 }
 
 /** Use neutral cwd before probes so auth/version checks cannot inherit workspace config. */
-export function neutralKiroCwd(): string { return realpathSync.native(tmpdir()) }
+export function neutralKiroCwd(): string {
+  // TMPDIR may name a directory that was deleted since the shell started.
+  for (const path of process.platform === "win32" ? [tmpdir()] : [tmpdir(), "/tmp"]) {
+    try { if (statSync(path).isDirectory()) return realpathSync.native(path) } catch { /* try the next one */ }
+  }
+  return parse(process.execPath).root
+}
 
 /** Force Windows' search guard before spawn so executable lookup cannot fall back to cwd. */
 export function kiroLaunch(executable: string, environment: NodeJS.ProcessEnv = process.env) {

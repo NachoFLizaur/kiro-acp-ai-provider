@@ -9,7 +9,7 @@ import { verifyAuth, verifyAuthAsync, verifyWorkspaceAuth, resetAuthCache } from
 import { kiroCliIdentity } from "../src/engine-selection"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { listModels } from "../src/kiro-models"
-import { excludedDirectories, kiroLaunch, resolveKiroExecutable } from "../src/kiro-command"
+import { excludedDirectories, kiroLaunch, neutralKiroCwd, resolveKiroExecutable } from "../src/kiro-command"
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); resetAuthCache() })
@@ -163,4 +163,19 @@ for (const platform of ["win32", "linux"]) test.skipIf(process.platform === "win
   for (const root of [workspace, alias])
     expect(resolved(root, own, `${own}/`, link, join(root, "node_modules/.bin"), local)).toBe(fs.realpathSync.native(join(local, name)))
   expect(resolved(workspace, linked)).toBe(fs.realpathSync.native(join(linked, name)))
+})
+
+test.skipIf(process.platform === "win32")("login probes answer when TMPDIR names a deleted directory", async () => {
+  const h = failureFixture(); cleanups.push(() => h.dispose())
+  const bin = join(h.cwd, "bin"), log = join(h.cwd, "ran"), temporary = process.env.TMPDIR
+  script(bin, "trusted", log)
+  const env = { PATH: bin }
+  cleanups.push(() => { if (temporary === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = temporary })
+  process.env.TMPDIR = join(h.cwd, "deleted")
+  expect(verifyAuth({ env })).toMatchObject({ installed: true, authenticated: true })
+  expect(await verifyAuthAsync({ env, fresh: true })).toMatchObject({ installed: true, authenticated: true })
+  expect(neutralKiroCwd()).toBe(fs.realpathSync.native("/tmp"))
+  const stat = fs.statSync, missing = spyOn(fs, "statSync").mockImplementation(((path: string) => path === "/tmp" ? stat(join(h.cwd, "deleted")) : stat(path)) as typeof fs.statSync)
+  cleanups.push(() => missing.mockRestore())
+  expect(neutralKiroCwd()).toBe("/")
 })
