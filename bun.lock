@@ -7,6 +7,7 @@
       "devDependencies": {
         "@ai-sdk/provider": "^3.0.0",
         "bun-types": "latest",
+        "esbuild": "^0.27.0",
         "tsup": "^8.0.0",
         "typescript": "^5.7.0",
       },
