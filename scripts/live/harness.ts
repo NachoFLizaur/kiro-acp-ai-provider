@@ -104,12 +104,14 @@ export class Harness {
   readonly cwd = join(this.root, "project")
   readonly wire: Array<{ client: ACPClient; method: string; params: any }> = []
   readonly updates: Array<{ client: ACPClient; sessionId: string; update: any }> = []
+  readonly sessions: Array<{ client: ACPClient; params: any; reply: any }> = []
+  canaries: string[] = []; readonly sightings: Array<{ client: ACPClient; canary: string }> = []
   readonly clients = new Set<ACPClient>(); readonly providers = new Set<KiroACPProvider>()
   readonly violations: string[] = []; readonly warnings: string[] = []
   readonly tokens = { alpha: `ALPHA-${randomUUID()}`, beta: `BETA-${randomUUID()}`, large: `END-${randomUUID()}` }
   readonly report: Report
   readonly context = new AsyncLocalStorage<{ active: boolean; abort: AbortController }>()
-  active = false; casePrompts = 0; caseLimit = 0; signal = new AbortController(); finished?: Step
+  active = false; casePrompts = 0; caseLimit = 0; signal = new AbortController(); finished?: { step: Step; engine: "v2" | "v3" }
   allowedPermissions = 0
   readonly approvals: Array<{ client: ACPClient; sessionId: string; callId: string; server: string }> = []
   readonly permissionAsks: Array<{ client: ACPClient; sessionId: string; callId: string }> = []
@@ -146,10 +148,13 @@ export class Harness {
       }
       h.wire.push({ client: this, method, params })
       if (h.wire.length > 10000) return Promise.reject(new CheckFailure("Wire bound exceeded"))
-      return original.call(this, method, params, ...rest)
+      const sent = original.call(this, method, params, ...rest)
+      if (["session/new", "session/load"].includes(method)) sent.then((reply: any) => { h.sessions.push({ client: this, params, reply }) }, () => {})
+      return sent
     })
     wrap("handleLine", original => function(this: ACPClient, line: string) {
       let message: any
+      for (const canary of h.canaries) if (line.includes(canary)) h.sightings.push({ client: this, canary })
       try { message = JSON.parse(line) } catch { return original.call(this, line) }
       if (message.method === "session/request_permission") {
         let pending = h.pending.get(this); if (!pending) { pending = new Map(); h.pending.set(this, pending) }
@@ -260,7 +265,7 @@ export class Harness {
     let step = first ?? await this.step(c)
     for (let i = 0; step.calls.length; i++) { check(i < 4 && !step.errors.length, "Tool loop exceeded limit or failed"); this.results(c, step); step = await this.step(c) }
     check(!step.errors.length && step.finish?.finishReason.unified === "stop", "Turn did not finish successfully")
-    c.prompt.push({ role: "assistant", content: [{ type: "text", text: step.text }] }); this.finished = step; return step
+    c.prompt.push({ role: "assistant", content: [{ type: "text", text: step.text }] }); this.finished = { step, engine: this.engine(c.provider.getClient()) }; return step
   }
   getBaseline() {
     return this.baseline ??= (async () => {
@@ -362,7 +367,7 @@ export async function runChecks(options: Options, selected: Case[]): Promise<voi
           prompts: h.report.prompts - used
         })
         h.active = false; h.signal.abort(); await h.shutdown().catch(() => {})
-      } finally { context.active = false; h.active = false; h.save() }
+      } finally { context.active = false; h.active = false; h.canaries = []; h.save() }
     }
   } finally {
     await h.close().catch(() => { h.report.cases.push({ name: "cleanup", result: "FAIL", detail: "Shutdown left processes/files or timed out", prompts: 0 }) })
