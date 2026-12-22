@@ -767,10 +767,10 @@ export class ACPClient {
     // must therefore change generation on every spawn, not just on stop().
     this.instructionDelivery.advanceGeneration()
     const env = { ...process.env, ...this.options.env }
-    if (this.privateAgent) {
-      env.KIRO_AGENT_CONFIG_DIR = this.privateAgent.agentsDirectory
+    if (this.privateAgent) env.KIRO_AGENT_CONFIG_DIR = this.privateAgent.agentsDirectory
+    if (this.privateAgent || engineFor(this).scopedTools) {
       // These CLI test overrides bypass normal agent/settings discovery. Strip
-      // both inherited and option values before spawn; agentless use is unchanged.
+      // both inherited and option values before spawn; agentless v2 is unchanged.
       delete env.KIRO_TEST_AGENTS_DIR
       delete env.KIRO_TEST_SETTINGS_PATH
     }
