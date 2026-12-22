@@ -5,6 +5,7 @@ import * as os from "node:os"
 import { basename, dirname, join } from "node:path"
 import { extractBridge } from "../src/bridge-extraction"
 import { createPrivateProcessDirectory } from "../src/private-process-directory"
+import { createSessionDirectory } from "../src/session-directory"
 
 const DEAD = "987654321"
 const cleanups: (() => void)[] = []
@@ -74,4 +75,21 @@ for (const kind of ["dead", "alive", "extra-file", "linked-file", "other-name"])
   expect(fs.readFileSync(second.path, "utf8")).toBe("export {}")
   second.cleanup!()
   expect(fs.existsSync(dirname(second.path))).toBe(false)
+})
+
+for (const kind of ["dead", "alive", "non-empty"]) test.skipIf(process.platform === "win32")(`a new temporary session directory sweeps only provably abandoned ones: ${kind}`, () => {
+  const h = fixture(), temporary = join(h.root, "temporary")
+  fs.mkdirSync(temporary, { mode: 0o700 })
+  fs.writeFileSync(join(h.root, "data"), "not a directory")
+  const tmp = spyOn(os, "tmpdir").mockReturnValue(temporary)
+  cleanups.push(() => tmp.mockRestore())
+  const first = createSessionDirectory(h.workspace)
+  expect(first.temporary).toBe(true)
+  const path = kind === "alive" ? first.directory : abandon(first.directory)
+  if (kind === "non-empty") fs.writeFileSync(join(path, "keep"), "keep")
+  const second = createSessionDirectory(h.workspace)
+  expect(fs.existsSync(path)).toBe(kind !== "dead")
+  expect(second.directory).not.toBe(path)
+  second.cleanup()
+  expect(fs.existsSync(second.directory)).toBe(false)
 })

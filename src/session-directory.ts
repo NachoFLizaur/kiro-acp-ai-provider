@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { checkAncestors, checkDirectory, checkedLocation, lastResortDirectory, prepareDirectory } from "./private-directory"
 import { getXdgDataHome } from "./session-storage"
 import { isInsideDirectory, sameIdentity } from "./private-filesystem"
+import { ownerTag, sweepAbandoned } from "./private-owner"
 
 class UnsafeSessionDirectory extends Error {}
 
@@ -30,7 +31,8 @@ export function createSessionDirectory(workspace: string): SessionDirectory {
       const parent = prepareDirectory(checkedPath)
       if (isInsideDirectory(canonicalWorkspace, parent) && parent !== lastResort)
         throw new Error("Session directory parent is inside the workspace")
-      const directory = temporary ? mkdtempSync(join(parent, "workspace-")) : join(parent, key)
+      if (temporary) sweepAbandoned(parent, "workspace-", rmdirSync)
+      const directory = temporary ? mkdtempSync(join(parent, `workspace-${ownerTag()}-`)) : join(parent, key)
       if (temporary) chmodSync(directory, 0o700)
       else {
         try { lstatSync(directory) } catch (error) {
