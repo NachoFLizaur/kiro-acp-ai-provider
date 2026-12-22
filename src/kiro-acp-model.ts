@@ -923,6 +923,7 @@ function imageFollowUpText(toolResults: HostToolResult[]): string {
 }
 
 const lateResults = new WeakSet<LanguageModelV3Message>()
+const cancelledResultParts = new WeakSet<object>()
 
 function lateResultsMessage(toolResults: HostToolResult[]): Extract<LanguageModelV3Message, { role: "user" }> {
   if (!toolResults.length)
@@ -2307,11 +2308,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (message.role !== "tool" || options.prompt[index - 1]?.role !== "tool") removedTool = false
       if (message.role !== "tool") { prompt.push(message); continue }
       const content = message.content.map(part => {
-        if (part.type !== "tool-result" || !this.cancelledToolResult(part.toolCallId)) return part
+        // The media of a part replaced earlier is already gone; what follows belongs to later results.
+        if (part.type !== "tool-result" || cancelledResultParts.has(part)) return part
+        if (!this.cancelledToolResult(part.toolCallId)) return part
         changed = true; removedTool = true
-        return { type: "tool-result" as const, toolCallId: part.toolCallId, toolName: part.toolName,
+        const replaced = { type: "tool-result" as const, toolCallId: part.toolCallId, toolName: part.toolName,
           output: { type: "error-text" as const, value: "Tool execution was cancelled" },
         }
+        cancelledResultParts.add(replaced)
+        return replaced
       })
       prompt.push({ ...message, content })
     }
@@ -4142,10 +4147,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (waitSignal.aborted) abortTurn()
     const written = await this.deliverToolResults(toolResults, turn.promptAbort.signal)
     waitSignal.removeEventListener("abort", abortTurn)
-    // A cancelled call must not reach Kiro through the follow-up either.
+    // A cancelled call must not reach Kiro through the follow-up or a replay either.
+    if (engineFor(this.client).scopedTools) {
+      const marked = { ...options, prompt: [...options.prompt, lateResultsMessage([])] }
+      options = { ...options, prompt: (this.withoutCancelledResults(marked) ?? marked).prompt.slice(0, -1) }
+    }
+    const kept = new Map(this.extractToolResults(options.prompt, turn.pendingToolCalls).map(r => [r.toolCallId, r.content]))
     const finished = toolResults.map(result => written.get(result.toolCallId) === false
       ? { ...result, result: "Tool execution was cancelled", isError: true, content: undefined }
-      : result)
+      : { ...result, content: kept.get(result.toolCallId) })
 
     // 2. Collect image ContentBlocks from all tool results
     const imagesOf = (results: typeof toolResults): ContentBlock[] => results.flatMap(result =>
@@ -4153,6 +4163,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         ? [{ type: "image", data: block.data, mimeType: block.mimeType }]
         : []))
     const imageBlocks = imagesOf(finished)
+    const replayImages = engineFor(this.client).scopedTools ? imagesOf(this.unseenResults(options.prompt, turn)) : []
 
     // 3. Abort the first response — we don't need the text-only hallucination.
     // This cancels any ongoing generation and frees the session for the follow-up.
@@ -4207,7 +4218,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       await retireSession(this.client, sessionId, { affinityId: turn.affinityId })
       this.steeringLedger.reset(steeringKey)
       const signal = anyAbortSignal(options.abortSignal, promptAbort.signal)
-      try { return await this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, 1, imagesOf(toolResults)) }
+      try { return await this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, 1, replayImages) }
       catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
       finally { this.config.turns?.release(promptAbort) }
     }
@@ -4232,7 +4243,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       streamSegment: 0,
       options,
       recoverPrompt: engineFor(this.client).scopedTools
-        ? (error, partial) => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, imageBlocks, partial)
+        ? (error, partial) => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, replayImages, partial)
         : undefined,
       handedOver: toolResults.map(result => result.toolCallId),
       recoverAfterOutput: engineFor(this.client).scopedTools,
