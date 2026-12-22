@@ -102,6 +102,7 @@
     "test/adjacent-bridge-bytes.test.ts": "Bridge selection checks run in the full suite.",
     "test/abandoned-directory-sweep.test.ts": "Filesystem sweep checks run in the full suite.",
     "test/private-owner.test.ts": "Owner checks for private directories run in the full suite.",
+    "test/workspace-contains-private-profile.test.ts": "Private profile placement and v2 startup run in the full suite.",
     "test/workspace-contains-private-roots.test.ts": "Private directory placement and explicit v3 startup run in the full suite.",
     "test/kiro-command-shim.test.ts": "Executable lookup checks run in the full suite.",
     "test/bridge-version-retention.test.ts": "Bridge extraction checks run in the full suite.",

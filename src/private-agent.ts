@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomBytes } from "node:crypto"
-import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
+import { checkAncestors, checkDirectory, checkedLocation, lastResortDirectory, prepareDirectory } from "./private-directory"
 import { isDeadOwner, ownerTag } from "./private-owner"
 import { getXdgDataHome } from "./session-storage"
 import { isInsideDirectory, openRegularFile, sameIdentity } from "./private-filesystem"
@@ -94,12 +94,14 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
   if (typeof name !== "string" || !/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error("Invalid private agent name")
   const bytes = Buffer.from(JSON.stringify(config, null, 2) + "\n")
   const excluded = workspace ? realpathSync.native(workspace) : undefined
+  const lastResort = excluded ? lastResortDirectory(excluded, "agents") : undefined
   const failures: string[] = []
   const attempt = (parent: string, retry = 0): PrivateAgent | undefined => {
     let directory: string | undefined
     try {
       const location = checkedLocation(parent)
-      if (excluded && isInsideDirectory(excluded, join(location.ancestor, ...location.missing)))
+      const checkedPath = join(location.ancestor, ...location.missing)
+      if (excluded && isInsideDirectory(excluded, checkedPath) && checkedPath !== lastResort)
         throw new Error("Private agent parent is inside the workspace")
       const canonical = prepareDirectory(parent)
       sweepPrivateAgents(canonical)
