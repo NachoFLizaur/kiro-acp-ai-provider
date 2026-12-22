@@ -292,7 +292,12 @@ export class V3SessionRegistry {
   }
 
   clear(): void {
-    for (const sessionId of this.sessions.keys()) this.forget(sessionId)
+    // Healthy sessions stay loadable by the next process; unsafe ones stay refused.
+    for (const [sessionId, entry] of this.sessions) {
+      if (entry.status.kind === "failed" || entry.status.kind === "closing") { this.forget(sessionId); continue }
+      this.sessions.delete(sessionId)
+      this.changed(entry)
+    }
     this.creations.clear()
     this.clearBuffer()
     this.overflowed = false
