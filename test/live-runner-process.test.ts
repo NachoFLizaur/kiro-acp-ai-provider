@@ -10,6 +10,12 @@ import { cleanupScratch, stopGroup } from "../scripts/live/safety"
 const sdk = `
 import { execFile } from "node:child_process"
 import { writeFileSync } from "node:fs"
+if (process.env.KIRO_LIVE_WORKER !== "1") {
+  const mode = process.env.LIVE_TEST_MODE, timer = setTimeout
+  if (mode === "no-worker") process.execPath = "/missing/bun"
+  if (mode === "watchdog") globalThis.setTimeout = (run, ms, ...rest) => timer(run, ms > 100000 ? 1500 : ms, ...rest)
+  if (mode === "stuck-login") globalThis.setTimeout = (run, ms, ...rest) => timer(run, ms === 25000 ? 100 : ms, ...rest)
+}
 process.once("SIGINT", () => writeFileSync(process.env.LIVE_TEST_ROOT + "/interrupted", ""))
 if (process.env.KIRO_LIVE_WORKER === "1") {
   writeFileSync(process.env.KIRO_LIVE_REPORT, '{"cases":[')
@@ -19,7 +25,7 @@ export const verifyAuthAsync = ({ env }) => new Promise(done => execFile("kiro-c
   done({ installed: true, authenticated: true, version: "kiro-cli 3.13.0" })))
 `
 
-async function interrupted(cli: string, ready: (scratch: string) => boolean, signal: NodeJS.Signals, after?: (temp: string) => Promise<void>) {
+async function interrupted(cli: string, ready: (scratch: string) => boolean, signal?: NodeJS.Signals, after?: (temp: string) => Promise<void>, mode = "") {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "live-process-"))), temp = join(root, "tmp"), report = join(root, "report.json")
   try {
     for (const name of ["tmp", "bin", "dist"]) mkdirSync(join(root, name))
@@ -27,14 +33,14 @@ async function interrupted(cli: string, ready: (scratch: string) => boolean, sig
     writeFileSync(join(root, "dist/index.js"), sdk); writeFileSync(join(root, "dist/mcp-bridge.mjs"), "")
     writeFileSync(join(root, "bin/kiro-cli"), `#!/bin/sh\n${cli}\n`, { mode: 0o700 })
     const child = spawn(process.execPath, [join(root, "scripts/live/run.ts"), "--only", "startup", "--max-prompts", "0", "--report", report], {
-      cwd: temp, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HOME: root, TMPDIR: temp, PATH: `${join(root, "bin")}:${process.env.PATH}`, LIVE_TEST_ROOT: root },
+      cwd: temp, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HOME: root, TMPDIR: temp, PATH: `${join(root, "bin")}:${process.env.PATH}`, LIVE_TEST_ROOT: root, LIVE_TEST_MODE: mode },
     })
     let stderr = ""; child.stderr.on("data", chunk => { stderr += chunk })
     const exited = new Promise<number | null>(done => child.once("exit", done)), limit = setTimeout(() => child.kill("SIGKILL"), 15000)
     const scratch = () => readdirSync(temp).filter(name => name.startsWith("kiro-live-")).map(name => join(temp, name))
     try {
       while (child.exitCode === null && child.signalCode === null && !scratch().some(ready)) await Bun.sleep(10)
-      child.kill(signal)
+      if (signal) child.kill(signal)
       const exit = await exited
       await after?.(temp)
       return { exit, stderr, scratch: scratch(), report: existsSync(report) ? JSON.parse(readFileSync(report, "utf8")) : undefined,
@@ -46,7 +52,10 @@ async function interrupted(cli: string, ready: (scratch: string) => boolean, sig
 test("an interrupted run keeps its exit code and still writes a report when the worker's is unreadable", async () => {
   const result = await interrupted("exit 0", scratch => existsSync(join(scratch, "report.json")), "SIGTERM")
   expect(result.exit).toBe(143)
-  expect(result.report?.cases).toEqual([{ name: "worker", result: "FAIL", prompts: 0, detail: "Worker report unreadable; results and prompt count lost" }])
+  expect(result.report?.cases).toEqual([
+    { name: "worker", result: "FAIL", prompts: 0, detail: "Worker report unreadable; results and prompt count lost" },
+    { name: "worker", result: "FAIL", prompts: 0, detail: "Stopped by an interrupt (SIGTERM)" }
+  ])
   expect(result.report?.version).toBe("kiro-cli 3.13.0")
   expect(result.scratch).toEqual([])
 }, 20000)
@@ -65,4 +74,27 @@ test("a killed runner's scratch directory stays until its worker group is gone",
     cleanupScratch(temp)
   })
   expect(result.scratch).toEqual([])
+}, 20000)
+
+test("a worker that cannot be started still gives a report and leaves no scratch directory", async () => {
+  const result = await interrupted("exit 0", () => false, undefined, undefined, "no-worker")
+  expect(result).toMatchObject({ exit: 1, stderr: "", scratch: [], report: { cases: [{ name: "worker", result: "FAIL", detail: "Worker could not be started" }] } })
+}, 20000)
+
+test("a watchdog stop is named next to the worker's own failure", async () => {
+  const result = await interrupted("exit 0", () => false, undefined, undefined, "watchdog")
+  expect(result.exit).toBe(1); expect(result.scratch).toEqual([])
+  expect(result.report?.cases.map((row: any) => row.detail)).toContain("Stopped by the watchdog")
+}, 20000)
+
+test("a runner that keeps its scratch directory for a stuck login check exits without waiting for it", async () => {
+  let running = false
+  const check = 'trap "" TERM INT; echo $$ > "$LIVE_TEST_ROOT/cli"; while :; do sleep 1; done'
+  const result = await interrupted(check, scratch => existsSync(join(scratch, "../../cli")), "SIGINT", async temp => {
+    const pid = Number(readFileSync(join(temp, "../cli"), "utf8"))
+    try { process.kill(pid, 0); running = true; process.kill(pid, "SIGKILL") } catch { /* already gone */ }
+  }, "stuck-login")
+  expect(running).toBe(true)
+  expect(result.exit).toBe(130); expect(result.scratch).toHaveLength(1)
+  expect(result.stderr).toContain(`Scratch kept at ${result.scratch[0]}`)
 }, 20000)

@@ -109,3 +109,9 @@ test("a worker report is replaced as a whole, never rewritten in place", () => {
     expect(JSON.parse(readFileSync(path, "utf8")).cases).toEqual(["case"])
   } finally { if (before === undefined) delete process.env.KIRO_LIVE_REPORT; else process.env.KIRO_LIVE_REPORT = before; rmSync(root, { recursive: true, force: true }) }
 })
+
+for (const state of ["PASS", "FAIL"] as const) test(`an interrupt or watchdog adds its own row next to an earlier ${state}`, () => {
+  const report: any = { cases: [{ name: "case", result: state, detail: "known", prompts: 0 }] }
+  runner.finalizeWorkerReport(report, null, "Stopped by the watchdog")
+  expect(report.cases.slice(1)).toEqual([{ name: "worker", result: "FAIL", prompts: 0, detail: "Stopped by the watchdog" }])
+})

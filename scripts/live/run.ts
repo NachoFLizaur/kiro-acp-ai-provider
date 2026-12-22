@@ -29,7 +29,8 @@ export function parse(args: string[]): Options {
   for (const name of options.only) if (!cases.some(item => item.name === name)) throw new Error(`Unknown case: ${name}`)
   return options
 }
-export function finalizeWorkerReport(report: Report, exit: number | null): void {
+export function finalizeWorkerReport(report: Report, exit: number | null, ...causes: string[]): void {
+  for (const detail of causes) report.cases.push({ name: "worker", result: "FAIL", prompts: 0, detail })
   if ((exit !== 0 || !report.cases.length) && !report.cases.some(row => row.result === "FAIL"))
     report.cases.push({ name: "worker", result: "FAIL", prompts: 0, detail: "Worker did not complete cleanly" })
 }
@@ -72,7 +73,7 @@ async function main(): Promise<void> {
   let child: ReturnType<typeof spawn> | undefined
   const stopWorker = async (): Promise<boolean> => {
     if (!child) return true
-    if (!child.pid || !await stopGroup(child.pid)) return false
+    if (child.pid && !await stopGroup(child.pid)) return false
     child = undefined; clearActive(scratch); return true
   }
   const abort = new AbortController()
@@ -90,19 +91,21 @@ async function main(): Promise<void> {
     env.KIRO_LIVE_AUTHENTICATED = "1"; env.KIRO_LIVE_VERSION = reportedVersion(auth.version)
     abort.signal.throwIfAborted()
     markActive(scratch, "launching")
-    child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { cwd: repository, env, detached: true, stdio: ["ignore", "ignore", "pipe"] })
-    if (child.pid) markActive(scratch, String(child.pid))
-    child.stderr?.resume()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const exit = await new Promise<number | null>((done, reject) => {
-      child!.once("error", reject); child!.once("exit", done)
+    try { child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { cwd: repository, env, detached: true, stdio: ["ignore", "ignore", "pipe"] }) }
+    catch { clearActive(scratch) }
+    const group = child?.pid; if (group) markActive(scratch, String(group))
+    child?.stderr?.resume()
+    let timer: ReturnType<typeof setTimeout> | undefined, expired = false
+    const exit = !child ? null : await new Promise<number | null>(done => {
+      child!.once("error", () => done(null)); child!.once("exit", done)
       abort.signal.addEventListener("abort", () => done(null), { once: true })
-      timer = setTimeout(() => done(null), watchdogMs(selected.length, options.timeout))
+      timer = setTimeout(() => { expired = true; done(null) }, watchdogMs(selected.length, options.timeout))
     }).finally(() => clearTimeout(timer))
     const stopped = await stopWorker()
     const report = readWorkerReport(env.KIRO_LIVE_REPORT!,
       { engine: options.engine ?? "default", model: options.model, prompts: 0, maxPrompts: options.maxPrompts, cases: [], version: env.KIRO_LIVE_VERSION })
-    finalizeWorkerReport(report, exit)
+    finalizeWorkerReport(report, exit, ...(group ? [] : ["Worker could not be started"]), ...(expired ? ["Stopped by the watchdog"] : []),
+      ...(abort.signal.aborted ? [`Stopped by an interrupt (${process.exitCode === 143 ? "SIGTERM" : "SIGINT"})`] : []))
     if (!stopped) report.cases.push({ name: "configuration-integrity", result: "FAIL", prompts: 0, detail: "Not verified: worker processes may still run" })
     else if (snapshotConfiguration(home) !== before) report.cases.push({ name: "configuration-integrity", result: "FAIL", prompts: 0, detail: "Real settings/agents changed; inspect before another run" })
     writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n", { mode: 0o600, flag: "wx" })
@@ -118,4 +121,8 @@ async function main(): Promise<void> {
     } else if (snapshotConfiguration(home) !== before) { console.error("Real Kiro settings or agents changed; no automatic restore attempted"); process.exitCode = failureExit(process.exitCode) }
   }
 }
-if (import.meta.main) await main().catch(error => { console.error(error instanceof Error ? error.message : "Live runner failed"); process.exitCode = failureExit(process.exitCode) })
+if (import.meta.main) {
+  await main().catch(error => { console.error(error instanceof Error ? error.message : "Live runner failed"); process.exitCode = failureExit(process.exitCode) })
+  // A login check that outlives its wait would keep the runner open.
+  if (process.exitCode && process.env.KIRO_LIVE_WORKER !== "1") process.exit(process.exitCode)
+}
