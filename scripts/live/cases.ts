@@ -119,8 +119,16 @@ export const cases: Case[] = [
     } },
   { name: "steering", prompts: 2, description: "Steer with pending tool result; retain instruction", async run(h) {
       const c = h.conversation(callAlpha), first = await h.step(c); check(first.calls.length === 1, "No pending call")
-      h.results(c, first); c.prompt.push(user("After the result append STEERED-CHECK."))
-      check((await h.turn(c)).text.includes("STEERED-CHECK"), "Steering lost"); return "Steering reached answer"
+      const message = "After the result append STEERED-CHECK.", client = c.provider.getClient(), sid = h.promptedSession(c)
+      h.results(c, first); c.prompt.push(user(message))
+      const { text } = await h.turn(c)
+      check(text.includes(h.tokens.alpha), "Tool result lost"); check(text.includes("STEERED-CHECK"), "Steering lost")
+      const injected = h.updates.some(({ client: from, sessionId, update }) => {
+        const kiro = update._meta?.kiro ?? {}
+        return from === client && sessionId === sid && (update.sessionUpdate === "AgentExecutionSteeringInjected" ? update.content : kiro.kind === "steering_injected" && kiro.content) === message
+      })
+      const prompted = h.wire.some(f => f.client === client && f.method === "session/prompt" && JSON.stringify(f.params.prompt).includes("STEERED-CHECK"))
+      check(injected && !prompted, "Message was not steered into the running turn"); return "Steering injected into the running turn and reached the answer"
     } },
   { name: "cancel-next", prompts: 2, description: "Cancel held call then complete fresh tool turn", async run(h) {
       const c = h.conversation(callAlpha), first = await h.step(c); check(first.calls.length === 1, "No held call")

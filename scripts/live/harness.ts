@@ -204,7 +204,7 @@ export class Harness {
       const kiro = message.params?.update?._meta?.kiro
       if (message.method === "_kiro.dev/compaction/status" ? message.params?.status?.type === "completed" : kiro?.kind === "summarization_completed" && kiro.summarization?.status === "success")
         h.compacted.push({ client: this, sessionId: message.params.sessionId })
-      if (message.method === "session/update" && message.params?.update) {
+      if (["session/update", "_kiro.dev/session/update"].includes(message.method) && message.params?.update) {
         h.updates.push({ client: this, sessionId: message.params.sessionId, update: message.params.update })
         if (h.updates.length > 10000) h.updates.shift()
       }

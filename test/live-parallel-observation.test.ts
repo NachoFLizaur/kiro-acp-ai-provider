@@ -141,3 +141,34 @@ test("host-tool requires the completed alpha and beta calls, not only their appr
     await expect(host(change)).rejects.toThrow("did not complete")
 })
 
+for (const engine of ["v2", "v3"])
+  test(`steering needs the tool result and an injection into the running ${engine} turn`, async () => {
+    const steer = async (answer: string, injected: string | undefined, sessionId = "s", prompt = "Call alpha") => {
+      const client: any = {}, text = injected
+      const update = engine === "v2" ? { sessionUpdate: "AgentExecutionSteeringInjected", content: text }
+        : { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "steering_injected", content: text } } }
+      const h: any = {
+        tokens: { alpha: "ALPHA" }, promptedSession: () => "s", updates: injected ? [{ client, sessionId, update }] : [],
+        wire: [{ client, method: "session/prompt", params: { sessionId: "s", prompt: [{ type: "text", text: prompt }] } }],
+        conversation: () => ({ provider: { getClient: () => client }, prompt: [] }), step: async () => ({ calls: [{}] }), results() {}, turn: async () => ({ text: answer })
+      }
+      return cases.find(c => c.name === "steering")!.run(h)
+    }
+    const message = "After the result append STEERED-CHECK."
+    expect(await steer("ALPHA STEERED-CHECK", message)).toContain("Steering")
+    await expect(steer("STEERED-CHECK", message)).rejects.toThrow("Tool result lost")
+    await expect(steer("ALPHA STEERED-CHECK", undefined)).rejects.toThrow("not steered")
+    await expect(steer("ALPHA STEERED-CHECK", "Another message")).rejects.toThrow("not steered")
+    await expect(steer("ALPHA STEERED-CHECK", message, "other")).rejects.toThrow("not steered")
+    await expect(steer("ALPHA STEERED-CHECK", message, "s", message)).rejects.toThrow("not steered")
+  })
+
+test("the harness records updates that v2 sends on its own channel", async () => {
+  const { v3Harness } = await import("./v3-fixtures"), f = v3Harness(), h: any = { undo: [], canaries: [], clients: new Set(), updates: [], compacted: [] }
+  ;(Harness.prototype as any).observe.call(Object.assign(h, { sdk: await import("../src/index") }))
+  try {
+    const params = { sessionId: "s", update: { sessionUpdate: "AgentExecutionSteeringInjected", content: "text" } }
+    ;(f.client as any).handleLine(JSON.stringify({ jsonrpc: "2.0", method: "_kiro.dev/session/update", params }))
+    expect(h.updates).toEqual([{ client: f.client, ...params }])
+  } finally { for (const undo of h.undo.reverse()) undo(); await f.dispose() }
+})
