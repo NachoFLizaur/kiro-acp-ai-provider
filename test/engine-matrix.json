@@ -104,6 +104,7 @@
   ],
   "exclusions": {
     "test/bridge-tools-file-removal.test.ts": "Bridge file checks do not depend on the engine; full-suite coverage.",
+    "test/bridge-closed-pipes.test.ts": "Runs both bridge kinds itself without an engine; full-suite coverage.",
     "test/bridge-shipped-build.test.ts": "The packaged bridge build runs in the full suite.",
     "test/tools-directory.test.ts": "Tools directory checks run in the full suite.",
     "test/kiro-test-overrides.test.ts": "Explicit v3 launch environment checks run in the full suite.",

@@ -668,6 +668,8 @@ function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent =
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
+  // Nobody may read the log any more; that is no reason to stop.
+  process.stderr.on("error", () => {})
   const { toolsPath, cwd, timeoutMs } = parseBridgeOptions(process.argv.slice(2))
   if (!toolsPath) {
     log("error", "Missing required --tools argument")
@@ -717,23 +719,15 @@ async function main(): Promise<void> {
     }
   })
 
-  rl.on("close", () => {
-    log("info", "stdin closed, shutting down")
+  const shutdown = (reason: string) => {
+    log("info", `${reason}, shutting down`)
     if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
     else process.exit(0)
-  })
-
-  process.on("SIGTERM", () => {
-    log("info", "Received SIGTERM, shutting down")
-    if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
-    else process.exit(0)
-  })
-
-  process.on("SIGINT", () => {
-    log("info", "Received SIGINT, shutting down")
-    if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
-    else process.exit(0)
-  })
+  }
+  rl.on("close", () => shutdown("stdin closed"))
+  process.stdout.on("error", () => shutdown("stdout closed"))
+  process.on("SIGTERM", () => shutdown("Received SIGTERM"))
+  process.on("SIGINT", () => shutdown("Received SIGINT"))
 
   log("info", "MCP bridge server ready")
 }
