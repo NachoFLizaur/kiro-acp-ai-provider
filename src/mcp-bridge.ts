@@ -618,28 +618,39 @@ function sendNotification(method: string, params: unknown): void {
 // File watcher for tool definitions
 // ---------------------------------------------------------------------------
 
-function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false, retireOnRemoval = false): void {
-  try {
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null
+const REMOVAL_CHECK_MS = 500
 
+function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false, retireOnRemoval = false): void {
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null, retired = false
+  const reload = () => {
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      try {
+        const raw = fs.readFileSync(toolsPath, "utf-8")
+        const parsed = JSON.parse(raw) as MCPToolsFile
+        if (Array.isArray(parsed.tools)) {
+          server.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
+        }
+      } catch (err) {
+        if (retireOnRemoval && (err as NodeJS.ErrnoException).code === "ENOENT") {
+          if (retired) return
+          retired = true
+          void server.close().finally(() => process.exit(0))
+          return
+        }
+        log("warn", `Failed to reload tools file: ${err}`)
+      }
+    }, 100)
+  }
+
+  // fs.watch can miss a removal under Bun.
+  if (retireOnRemoval)
+    setInterval(() => fs.stat(toolsPath, err => { if (err?.code === "ENOENT") reload() }), REMOVAL_CHECK_MS).unref()
+
+  try {
     fs.watch(persistent ? dirname(toolsPath) : toolsPath, (_event, filename) => {
       if (persistent && filename !== null && String(filename) !== basename(toolsPath)) return
-      if (debounceTimer) clearTimeout(debounceTimer)
-      debounceTimer = setTimeout(() => {
-        try {
-          const raw = fs.readFileSync(toolsPath, "utf-8")
-          const parsed = JSON.parse(raw) as MCPToolsFile
-          if (Array.isArray(parsed.tools)) {
-            server.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
-          }
-        } catch (err) {
-          if (retireOnRemoval && (err as NodeJS.ErrnoException).code === "ENOENT") {
-            void server.close().finally(() => process.exit(0))
-            return
-          }
-          log("warn", `Failed to reload tools file: ${err}`)
-        }
-      }, 100)
+      reload()
     })
 
     log("info", `Watching tools file for changes: ${toolsPath}`)
