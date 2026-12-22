@@ -3576,6 +3576,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // A replay already shows these results after their calls.
     if (created || reset) options = { ...options, prompt: options.prompt.filter(message => !lateResults.has(message)) }
     const resultImages = recoveryImages.length ? recoveryImages : this.unansweredResultImages(options.prompt)
+    const cancelled = async (): Promise<LanguageModelV3StreamResult> => {
+      if (created || engineFor(this.client).scopedTools)
+        await this.discardUnsentSession(session.sessionId, sessionAffinity)
+      else this.cleanupAfterStream(session.sessionId, sessionAffinity)
+      return this.cancelledStreamResult()
+    }
     try {
       if (
         engineFor(this.client).scopedTools &&
@@ -3588,10 +3594,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const recoveringCrash = hasLostPrompt(this.client, session.sessionId) ||
         (!!replacedSessionId && hasLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
       if (beside || detached) this.sideSessions.add(session.sessionId)
-      if (engineFor(this.client).scopedTools && options.abortSignal?.aborted) {
-        await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
-        return this.cancelledStreamResult()
-      }
+      if (options.abortSignal?.aborted) return await cancelled()
       this.rememberReplayWindow({
         sessionId: session.sessionId,
         contextWindow: this.client.getContextWindow?.(session.sessionId)
@@ -3605,12 +3608,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       let deliveries = this.steeringLedger.entries(steeringKey)
       if (deliveries.length > 0) {
         await this.steeringLedger.reconcile(steeringKey)
-        if (options.abortSignal?.aborted) {
-          if (created && sessionAffinity) clearPersistedSession(this.client.getCwd(), sessionAffinity)
-          await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
-          if (!engineFor(this.client).scopedTools) this.cleanupAfterStream(session.sessionId, sessionAffinity)
-          return this.cancelledStreamResult()
-        }
+        if (options.abortSignal?.aborted) return await cancelled()
         deliveries = this.steeringLedger.matching(steeringKey, userMessages(options.prompt))
       }
       const carried = deliveries.filter(entry => entry.state === "carried")

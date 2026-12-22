@@ -25,6 +25,13 @@ async function attempt(model: KiroACPLanguageModel, options: any): Promise<strin
   } catch (error: any) { return error.data?.reason ?? String(error) }
 }
 
+function loads(h: any, m: any, p: any): boolean {
+  if (m.method !== "session/load") return false
+  p.reply(m.id, { sessionId: m.params.sessionId, modes: { currentModeId: h.client.getAgentName(), availableModes: [p.mode] },
+    models: { currentModelId: "model", availableModels: [] } })
+  return true
+}
+
 async function held(engine: string) {
   if (engine === "v2") {
     const h = await heldTurnV2(LARGE_TASK)
@@ -127,11 +134,14 @@ test("a replay into a session with another id clears the crashed session's marke
   } finally { await h.dispose() }
 })
 
-test("v3: cancelling while the replay is being set up stops it before the prompt", async () => {
-  const h = await held("v3")
+for (const engine of ["v2", "v3"]) test(`${engine}: cancelling while the replay is being set up stops it before the prompt`, async () => {
+  const h = await held(engine)
   try {
     let cancelled = false
-    h.handle((m: any) => { if (m.method === "session/new") cancelled = h.turns.cancel({ sessionId: "host" }) })
+    h.handle((m: any, p: any) => {
+      if (m.method === (engine === "v2" ? "session/load" : "session/new")) cancelled = h.turns.cancel({ sessionId: "host" })
+      return engine === "v2" && loads(h, m, p)
+    })
     const prompt = [user("short task"), ...h.history.slice(1)]
     const parts: any[] = []
     for await (const part of (await h.createModel().doStream({ tools: h.tools, headers: h.headers, prompt })).stream) parts.push(part)
