@@ -38,23 +38,20 @@ function pagingDetail(h: Harness, client: import("../../src/index").ACPClient, s
     return "v2 has no paging reader and none was used"
   }
   const footer = (text: string) => {
-    const match = text.match(/\n\n\[Tool result page (\d+)\/\d+; id="([a-f0-9]{32})"\. [^\n]*\]$/)
-    return match ? { id: match[2], page: Number(match[1]) } : undefined
+    const match = text.match(/\n\n\[Tool result page (\d+)\/(\d+); id="([a-f0-9]{32})"\. (?:Call (read_tool_result_[a-f0-9]{16}) with )?[^\n]*\]$/)
+    return match ? { page: Number(match[1]), pages: Number(match[2]), id: match[3], reader: match[4] } : undefined
   }
   const calls = bridgeCalls(h, client, sid), result = calls.find(call => call.name === "large"), first = footer(result?.text ?? "")
-  check(result?.completed && first?.page === 1, "Large result was not delivered as page 1 with a result id")
+  check(result?.completed && first?.page === 1 && first.pages > 1 && first.reader, "Large result was not delivered as page 1 with a result id and reader")
   check(!result.text.includes(h.tokens.large), "First page already held the marker")
-  const later = calls.flatMap(call => {
-    if (!reader.test(call.name) || !call.completed || !(call.start! > result.done!)) return []
-    const read = call.text ? footer(call.text) : call.input
-    return read?.id === first.id && read.page > 1 ? [{ page: Number(read.page), text: call.text }] : []
+  const later = calls.filter(call => {
+    const { id, page } = call.input, shown = footer(call.text)
+    return call.name === first.reader && call.completed && call.start! > result.done! && id === first.id && Number.isInteger(page) && page >= 2 && page <= first.pages &&
+      shown?.id === id && shown?.page === page && shown?.pages === first.pages
   })
-  check(later.length > 0, "No successful own-bridge reader call for a later page of this result")
-  const marked = later.find(call => call.text.includes(h.tokens.large)), unseen = later.find(call => !call.text)
-  check(marked || unseen, "Marker not in any later page")
-  return marked
-    ? `Page 1 delivered with a result id; marker read from page ${marked.page} through the own-bridge reader`
-    : `Page 1 delivered with a result id; own-bridge reader called for page ${unseen!.page}; its text is not visible in the updates`
+  check(later.length > 0, "No later page of this result shown by the reader it names")
+  const marked = later.find(call => call.text.includes(h.tokens.large)); check(marked, "Marker not in any later page")
+  return `Page 1 of ${first.pages} delivered with a result id; marker read from page ${marked.input.page} through the own-bridge reader it names`
 }
 
 export const cases: Case[] = [
