@@ -1088,9 +1088,9 @@ export class ACPClient {
       if (sessionId) {
         try { await retireSession(this, sessionId, { probe: true }) }
         catch (error) {
-          if (primaryFailure && !(primaryFailure instanceof KiroV3CompatibilityError)) throw primaryFailure
+          if (primaryFailure) throw primaryFailure
           if (this.isStartupRPCFailure(error, "session/close") && (error.code === -32601 || error.code === -32602)) {
-            throw primaryFailure ?? new KiroV3CompatibilityError("probe cleanup failed: session close rejected")
+            throw new KiroV3CompatibilityError("probe cleanup failed: session close rejected")
           }
           throw error
         }
