@@ -21,6 +21,7 @@ import {
   KIRO_NOT_LOGGED_IN_REASON,
   KIRO_TOOLS_REQUIRE_AGENT_REASON,
   NOT_LOGGED_IN_MESSAGE,
+  endedForGood,
   type ACPClient,
   type ACPSession,
   type SessionUpdate,
@@ -1500,6 +1501,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   /** A request that no session was given stays unsent, as before, and must not look like someone else's exchange. */
   private noteUnsent(options: LanguageModelV3CallOptions): void {
+    if (endedForGood(this.client)) return
     const affinityId = affinityFromOptions(options)
     const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
     const sessionId = this.explicitFor(options, affinityId) ??
@@ -2218,6 +2220,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private async doStreamInner(
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
+    if (endedForGood(this.client)) throw new KiroACPConnectionError("The provider was shut down")
     if ((options as InternalCallOptions)[requestTrace]) return this.doStreamLocked(options)
     const traced = { ...options, [requestTrace]: { served: false } }
     try { return await this.doStreamLocked(traced) }

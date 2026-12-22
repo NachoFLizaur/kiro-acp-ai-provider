@@ -415,6 +415,10 @@ export interface AcpStdioMcpServer {
 /** Never wait for this client's process to end; the returned function ends it in the background. */
 export let useOnce: (client: ACPClient) => () => void
 
+/** Refuse every later start of this client and its clones. */
+export let endForGood: (client: ACPClient) => void
+export let endedForGood: (client: ACPClient) => boolean
+
 // One listener for all of them. Only for sessions nobody resumes: a signal can leave a session locked.
 const endingProcesses = new Set<ChildProcess>()
 const signalEnding = () => { for (const proc of endingProcesses) proc.kill("SIGTERM") }
@@ -443,6 +447,8 @@ export class ACPClient {
   private draining = false
   private closingSessions = false
   private usedOnce = false
+  // Shared with every clone.
+  private family = { ended: false }
   private endedToolsFiles?: string[]
   startedToolless = false
   private stderrBuffer = ""
@@ -534,6 +540,8 @@ export class ACPClient {
       client.usedOnce = true
       return () => client.endUnattended()
     }
+    endForGood = client => { client.family.ended = true }
+    endedForGood = client => client.family?.ended === true
   }
 
   constructor(options: ACPClientOptions) {
@@ -544,7 +552,9 @@ export class ACPClient {
     observeEnvironment(this, () => this.options.env)
     this.limits = deriveToolTimeLimits(options.mcpTimeout)
     registerRetirementOwner(this, {
-      cwd: options.cwd, enabled: () => engineFor(this).scopedTools, registry: this.v3Sessions,
+      cwd: options.cwd, registry: this.v3Sessions,
+      // The next provider goes on with the saved sessions of one that was shut down.
+      enabled: () => engineFor(this).scopedTools && !this.family.ended,
       ipc: () => this.ipcServer,
       bridgePath: id => this.sessionBridgePaths.get(id),
       hasPrompt: id => this.promptTokens.has(id),
@@ -571,6 +581,7 @@ export class ACPClient {
   // -------------------------------------------------------------------------
 
   async start(toolsFilePath?: string): Promise<InitializeResult> {
+    this.assertNotEnded()
     const signal = this.lifetime.signal, current = this.starting
     if (current?.signal === signal) return current.result
     if (this.running) throw new KiroACPConnectionError("Client is already running")
@@ -580,6 +591,10 @@ export class ACPClient {
     })() }
     try { return await attempt.result }
     finally { if (this.starting === attempt) this.starting = undefined }
+  }
+
+  private assertNotEnded(): void {
+    if (this.family.ended) throw new KiroACPConnectionError("The provider was shut down")
   }
 
   private assertNotStopped(signal: AbortSignal): void {
@@ -2294,7 +2309,9 @@ export class ACPClient {
    * `start()` separately.
    */
   clone(): ACPClient {
+    this.assertNotEnded()
     const clone = new ACPClient(this.getOptions())
+    clone.family = this.family
     if (this.engineCommitted) {
       bindEngine(clone, engineFor(this))
       clone.engineCommitted = true

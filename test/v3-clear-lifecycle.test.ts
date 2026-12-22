@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
+import { ACPClient } from "../src/acp-client"
 import { createKiroAcp } from "../src/kiro-acp-provider"
 import { hashPromptMessages } from "../src/session-affinity"
 import { getSessionFilePath, loadPersistedSession, loadPromptHashes, persistPromptHashes, persistSession } from "../src/session-storage"
@@ -78,7 +79,7 @@ test("provider state follows client-level clear and a fresh client loads the emp
     const previous = loadPersistedSession(h.cwd, "conversation")!.kiroSessionId
     const cleared = (await provider.getClient().executeCommand(previous, "clear")).data!.sessionId as string
     await provider.shutdown()
-    clone = provider.getClient().clone()
+    clone = new ACPClient(provider.getClient().getOptions())
     const next = new KiroACPLanguageModel("model", { client: clone, sessionId: previous, stall: { afterMs: 0 } })
     const result = await next.doStream({ tools, headers, prompt: [...old, { role: "user", content: [{ type: "text", text: "NEW QUESTION" }] }] })
     for await (const part of result.stream) expect(part.type).not.toBe("error")

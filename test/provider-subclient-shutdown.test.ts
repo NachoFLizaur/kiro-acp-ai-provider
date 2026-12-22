@@ -83,11 +83,13 @@ test("provider shutdown also awaits a child whose idle stop is in flight", async
     Reflect.get(model, "subClients").set("child", entry); subClientsChanged(model, true)
     Reflect.get(model, "scheduleSubClientCleanup").call(model, "child", entry)
     jest.advanceTimersByTime(180000)
-    const shutdown = provider.shutdown()
-    await Promise.resolve()
-    expect(shared).not.toHaveBeenCalled()
-    release(); await shutdown
+    let done = false
+    const shutdown = provider.shutdown().then(() => { done = true })
+    // The shared client does not wait for the child, but the call does.
     expect(shared).toHaveBeenCalledTimes(1)
+    for (let turn = 0; turn < 20; turn++) await Promise.resolve()
+    expect(done).toBe(false)
+    release(); await shutdown
   } finally { release(); jest.useRealTimers(); shared.mockRestore() }
 })
 

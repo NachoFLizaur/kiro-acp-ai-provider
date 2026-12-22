@@ -1,5 +1,5 @@
 import type { LanguageModelV3 } from "@ai-sdk/provider"
-import { ACPClient, type ACPClientOptions, type PermissionRequest, type PermissionDecision } from "./acp-client"
+import { ACPClient, endForGood, type ACPClientOptions, type PermissionRequest, type PermissionDecision } from "./acp-client"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-model"
 import type { KiroEffort } from "./kiro-effort"
 import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
@@ -65,6 +65,7 @@ export interface KiroACPModelOverrides {
 export interface KiroACPProvider {
   (modelId: string, overrides?: KiroACPModelOverrides): LanguageModelV3
   languageModel(modelId: string, overrides?: KiroACPModelOverrides): LanguageModelV3
+  /** Stop every kiro-cli of this provider for good; later requests are refused. */
   shutdown(): Promise<void>
   getClient(): ACPClient
   getSessionId(): string | null
@@ -121,9 +122,11 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   // first toolless doStream so projects that never use toolless flows pay no
   // extra process cost. Stopped from provider.shutdown() if it was created.
   let ephemeralClient: ACPClient | null = null
+  let ended = false
   const getEphemeralClient = (): ACPClient => {
     if (!ephemeralClient) {
       ephemeralClient = new ACPClient(clientOptions)
+      if (ended) endForGood(ephemeralClient)
     }
     return ephemeralClient
   }
@@ -193,8 +196,14 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   provider.shutdown = async (): Promise<void> => {
     const owned = [...models]
     models.clear()
-    await Promise.allSettled(owned.map(model => model.shutdownSubClients()))
-    await Promise.all([client.stop(), ...(ephemeralClient ? [ephemeralClient.stop()] : [])])
+    ended = true
+    const clients = [client, ...(ephemeralClient ? [ephemeralClient] : [])]
+    clients.forEach(endForGood)
+    // A host may exit soon after this call, so every process is told at once.
+    await Promise.all([
+      ...clients.map(client => client.stop()),
+      Promise.allSettled(owned.map(model => model.shutdownSubClients())),
+    ])
     cancellationListeners.clear()
   }
 

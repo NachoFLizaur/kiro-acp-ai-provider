@@ -129,6 +129,8 @@
     "test/process-lifecycle.test.ts": "Process lifecycle cases use v2 reply fixtures in the full suite.",
     "test/kiro-pipe-errors.test.ts": "Real host processes choose their engine themselves; full-suite coverage.",
     "test/session-cwd.test.ts": "Configured v2 session-directory protocol fixtures run in the pinned full suite.",
+    "test/provider-shutdown-final.test.ts": "Pins both engines itself; full-suite coverage.",
+    "test/engine-shutdown-history.test.ts": "Pins both engines itself; full-suite coverage.",
     "test/session-directory.test.ts": "Session-directory filesystem checks run in the full suite.",
     "test/acp-client.test.ts": "Legacy protocol/agent inventory and startup-count fixture; explicit v2 behavior, not a neutral default fixture.",
     "test/acp-prompt-lifecycle.test.ts": "Manually marks an unregistered real client running; v3 must require registration.",
