@@ -36,7 +36,6 @@ import { embeddedBridge, hasBytes } from "./bridge-launch"
 import {
   consumeLostPrompt,
   forgetLostPrompts,
-  hasLostProcess,
   processFailed,
   preserveLostPrompts
 } from "./client-failure"
@@ -577,7 +576,7 @@ export class ACPClient {
     }
     this.assertNotStopped(signal)
     this.agentFailure = undefined
-    if (hasLostProcess(this)) await this.ipcServer?.stop()
+    await this.ipcServer?.stop()
     this.assertNotStopped(signal)
     if (engineFor(this).scopedTools) {
       const identity = kiroCliIdentity(this.options)
