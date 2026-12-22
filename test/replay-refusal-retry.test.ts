@@ -113,6 +113,34 @@ for (const engine of ["v2", "v3"]) {
   })
 }
 
+for (const engine of ["v2", "v3"]) test(`${engine}: a retry cancelled after it was sent keeps the result it carried`, async () => {
+  const h = await held(engine)
+  try {
+    const request = { tools: h.tools, headers: h.headers, prompt: h.history }
+    expect(await attempt(h.model, request)).toBe(REFUSED)
+    const short = { ...request, prompt: [user("short task"), ...h.history.slice(1)] }
+    let promptId = 0
+    h.handle((m: any, p: any) => {
+      if (m.method === "session/cancel") p.reply(promptId, { stopReason: "cancelled" })
+      else if (m.method === "session/prompt") promptId = m.id
+      else return engine === "v2" && loads(h, m, p)
+      return true
+    })
+    const sent = attempt(h.model, short)
+    while (!promptId) await Bun.sleep(1)
+    expect(h.turns.cancel({ sessionId: "host" })).toBe(true)
+    await sent
+    expect(await attempt(h.model, short)).toBe("[late tool result]")
+    expect(prompts(h)).toHaveLength(h.sent + 1)
+    h.handle((m: any, p: any) => engine === "v2" && loads(h, m, p))
+    const next = await attempt(h.model, {
+      ...short, prompt: [...short.prompt, user("next question")], headers: { ...h.headers, "x-session-reset": "true" }
+    })
+    expect(next).toContain("HOST_RESULT")
+    expect(next).not.toContain("Tool execution was cancelled")
+  } finally { await h.dispose() }
+})
+
 test("v3: a turn cleared after a refusal is not replayed", async () => {
   const h = await held("v3")
   try {

@@ -64,14 +64,9 @@ export function replayLostTurns(
     turn.state = "replayed"
     releases.get(turn)?.()
   }
-  const settle = (failed: boolean): void => {
-    for (const turn of replayed) {
-      if (turn.state !== "replayed") continue
-      if (signal.aborted) turn.state = "cancelled"
-      else if (failed) wait(turn, registry)
-    }
-  }
-  if (replayed.length) void prompt.then(() => settle(false), () => settle(true))
+  if (replayed.length) void prompt.catch(() => {
+    if (!signal.aborted) for (const turn of replayed) if (turn.state === "replayed") wait(turn, registry)
+  })
   return replayed
 }
 
