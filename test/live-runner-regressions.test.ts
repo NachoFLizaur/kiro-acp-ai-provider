@@ -116,13 +116,19 @@ for (const state of ["PASS", "FAIL"] as const) test(`an interrupt or watchdog ad
   expect(report.cases.slice(1)).toEqual([{ name: "worker", result: "FAIL", prompts: 0, detail: "Stopped by the watchdog" }])
 })
 
-test("cancel-next gives Kiro as long as the SDK does to end a cancelled prompt", async () => {
-  let clock = 0, steps = 0
-  const now = spyOn(Date, "now").mockImplementation(() => clock), sleep = spyOn(Bun, "sleep").mockImplementation(async ms => { clock += Number(ms) })
-  const provider = { cancelTurn: () => true, getClient: () => ({ promptTokens: { has: () => clock < 5000 } }) }
-  const h: any = { tokens: { alpha: "ALPHA" }, conversation: () => ({ provider, headers: {}, prompt: [] }), promptedSession: () => "s", results() {},
-    step: async () => ({ calls: [{}], step: ++steps }), turn: async () => ({ text: "ALPHA" }), waitUntil: Harness.prototype.waitUntil }
-  try { expect(await cases.find(c => c.name === "cancel-next")!.run(h)).toBe("Cancelled and resumed") }
-  finally { now.mockRestore(); sleep.mockRestore() }
-  expect(steps).toBe(2)
+test("cancel-next leaves the wait to the SDK and requires a new prompt with a new call", async () => {
+  const attempt = async (prompts: string[], id: string) => {
+    let steps = 0, waits = 0
+    const client = {}, provider = { cancelTurn: () => true, getClient: () => client }, wire: any[] = [{ client, method: "session/prompt" }]
+    const h: any = { wire, tokens: { alpha: "ALPHA" }, conversation: () => ({ provider, headers: {}, prompt: [] }), promptedSession: () => "s", results() {},
+      step: async () => {
+        if (++steps === 1) return { calls: [{ toolCallId: "cancelled" }] }
+        wire.push(...prompts.map(method => ({ client, method }))); return { calls: [{ toolCallId: id }] }
+      }, turn: async () => ({ text: "ALPHA" }), waitUntil: async () => { waits++ } }
+    const detail = await cases.find(c => c.name === "cancel-next")!.run(h)
+    expect(waits).toBe(0); return detail
+  }
+  await expect(attempt([], "new")).rejects.toThrow("No new prompt")
+  await expect(attempt(["session/prompt"], "cancelled")).rejects.toThrow("cancelled call")
+  expect(await attempt(["session/prompt"], "new")).toBe("Cancelled and resumed")
 })
