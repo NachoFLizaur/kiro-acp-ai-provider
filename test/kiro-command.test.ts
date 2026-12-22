@@ -150,6 +150,22 @@ test.skipIf(process.platform === "win32")("neither the workspace nor the host's 
   expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(Array(6).fill("trusted"))
 })
 
+test.skipIf(process.platform === "win32")("starting a client and its login probe after a timeout use neither directory", async () => {
+  const root = fs.mkdtempSync(join(tmpdir(), "lookup-")), log = join(root, "ran"), cwd = process.cwd()
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }), () => process.chdir(cwd))
+  const workspace = join(root, "workspace"), host = join(root, "host"), bin = join(root, "bin")
+  script(workspace, "workspace", log); script(host, "host", log)
+  const trusted = fs.realpathSync.native(script(bin, "trusted", log))
+  process.chdir(host)
+  const h = failureFixture({ cwd: workspace, engine: "v2", env: { PATH: [host, workspace, bin].join(delimiter) } })
+  cleanups.push(() => h.dispose())
+  await h.client.start()
+  expect(h.spawn.mock.calls[0]![0]).toBe(trusted)
+  h.handle(message => message.method === "session/new")
+  await expect(Reflect.get(h.client, "sendRequest").call(h.client, "session/new", {}, 1)).rejects.toThrow("timed out")
+  expect(new Set(fs.readFileSync(log, "utf8").trim().split("\n"))).toEqual(new Set(["trusted"]))
+})
+
 for (const platform of ["win32", "linux"]) test.skipIf(process.platform === "win32")(`${platform} lookup skips the workspace's node_modules/.bin, also through a link`, () => {
   const h = failureFixture(); cleanups.push(() => h.dispose())
   const original = process.platform, separator = platform === "win32" ? ";" : ":", name = platform === "win32" ? "kiro-cli.cmd" : "kiro-cli"

@@ -25,13 +25,13 @@ import { replacePersistedSessions, type ClearBoundary } from "./session-storage"
 import { prepareToolsDirectory } from "./tools-directory"
 import type { MCPToolDefinition } from "./mcp-bridge-tools"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
-import { kiroLaunch, resolveKiroExecutable } from "./kiro-command"
+import { excludedDirectories, kiroLaunch, resolveKiroExecutable } from "./kiro-command"
 import { externalAgentNames } from "./agent-inventory"
 import { createIPCServer, type IPCServer, type PendingToolCall } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
-import { verifyAuth } from "./kiro-auth"
+import { verifyWorkspaceAuth } from "./kiro-auth"
 import { embeddedBridge, hasBytes } from "./bridge-launch"
 import {
   consumeLostPrompt,
@@ -903,7 +903,7 @@ export class ACPClient {
     }
     let launch: ReturnType<typeof kiroLaunch>
     try {
-      launch = kiroLaunch(resolveKiroExecutable(env, this.options.cwd), env as Record<string, string>)
+      launch = kiroLaunch(resolveKiroExecutable(env, excludedDirectories(this.options.cwd)), env as Record<string, string>)
     } catch (error) {
       await this.shutdown()
       throw new KiroACPConnectionError((error as Error).message)
@@ -2726,7 +2726,7 @@ export class ACPClient {
              * definitive installed, logged-out result permits the marker;
              * all other results fall through to the generic timeout with stderr.
              */
-            const auth = verifyAuth({ env: this.options.env })
+            const auth = verifyWorkspaceAuth(this.options.cwd, this.options.env)
             if (auth.installed && !auth.authenticated && !auth.inconclusive) {
               reject(new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON }))
               return
