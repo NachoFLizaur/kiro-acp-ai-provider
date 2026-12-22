@@ -24,6 +24,10 @@ export function hasLostProcess(client: ACPClient): boolean {
   return failed.has(client)
 }
 
+export function hasLostPrompt(client: ACPClient, sessionId: string): boolean {
+  return interrupted.get(client)?.has(sessionId) === true
+}
+
 export function consumeLostPrompt(client: ACPClient, sessionId: string): boolean {
   const lost = interrupted.get(client)
   const consumed = lost?.delete(sessionId) ?? false

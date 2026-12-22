@@ -54,7 +54,8 @@ import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
 import { subClientsChanged } from "./subclient-lifecycle"
 import { writeTrackedToolsFile } from "./client-tools"
-import { consumeLostPrompt, hasLostProcess } from "./client-failure"
+import { consumeLostPrompt, hasLostProcess, hasLostPrompt } from "./client-failure"
+import { cancelLostTurns, lostTurn, rememberLostTurn, replayLostTurns } from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
@@ -1000,6 +1001,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.sessionToolsFiles.delete(sessionId)
     this.sideSessions.delete(sessionId)
     this.promptAborts.delete(sessionId)
+    if (!keepTurn) cancelLostTurns(this.client, sessionId)
     const turn = this.pendingTurns.get(sessionId)
     if (keepTurn) {
       if (turn) turn.failure ??= new KiroModeError("closed-session")
@@ -1224,6 +1226,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
         } catch (err: unknown) {
           if (err instanceof KiroACPConnectionError && err.reason === "agent-isolation") throw err
+          replacedSessionId = persisted.kiroSessionId
           if (scoped && toolsFilePath) {
             toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
             toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation)
@@ -1968,7 +1971,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           turn.sessionGeneration === this.client.getSessionGeneration(pending.sessionId)
         if (turn.failure || !usable) {
           this.pendingTurns.delete(pending.sessionId)
-          await retireSession(this.client, pending.sessionId, { affinityId: turn.affinityId, keepTurn: false })
+          await retireSession(this.client, pending.sessionId, { affinityId: turn.affinityId })
           const signal = anyAbortSignal(options.abortSignal, turn.promptAbort.signal)
           try {
             return await this.startFreshPrompt(
@@ -1981,8 +1984,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             )
           } catch (error) {
             if (signal.aborted) return this.cancelledStreamResult()
+            // Nothing was sent, so a retry must find the same turn instead of a late result.
+            turn.failure ??= error
+            turn.settled ??= { stopReason: "error" }
+            this.pendingTurns.set(pending.sessionId, turn)
             throw error
-          } finally { this.config.turns?.release(turn.promptAbort) }
+          } finally {
+            if (this.pendingTurns.get(pending.sessionId) !== turn) this.config.turns?.release(turn.promptAbort)
+          }
         }
         if (turn.settled) {
           this.pendingTurns.delete(pending.sessionId)
@@ -2064,10 +2073,29 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         trailingStart = index
       }
       const trailingResults = this.extractToolResults(options.prompt.slice(trailingStart))
+      const lost = trailingResults
+        .map(result => lostTurn(this.client, result.toolCallId))
+        .find(turn =>
+          turn?.state === "waiting" &&
+          turn.hostSessionId === hostSessionFromOptions(options) &&
+          ((turn.conversationAffinity ?? turn.affinityId) || undefined) === (affinityId || undefined))
+      if (lost && options.headers?.["x-session-reset"] !== "true") {
+        const replay: InternalCallOptions = {
+          ...options,
+          abortSignal: anyAbortSignal(options.abortSignal, lost.signal),
+          [forkedContinuation]: lost.detached,
+          headers: { ...options.headers, "x-session-affinity": lost.affinityId }
+        }
+        try { return await this.startFreshPrompt(replay, engineFor(this.client).scopedTools) }
+        catch (error) { if (lost.signal?.aborted) return this.cancelledStreamResult(); throw error }
+      }
       if (
+        !lost &&
         trailingResults.length > 0 &&
         trailingResults.every(({ toolCallId }) =>
-          this.client.getIPCServer()?.hasRetiredCall(toolCallId) || interruptedResults.get(this.client)?.has(toolCallId))
+          this.client.getIPCServer()?.hasRetiredCall(toolCallId) ||
+          interruptedResults.get(this.client)?.has(toolCallId) ||
+          lostTurn(this.client, toolCallId) !== undefined)
       ) {
         return this.finishLateToolResult()
       }
@@ -2100,7 +2128,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   private cancelledToolResult(id: string): boolean {
-    return this.client.hasRetiredToolCall(id)
+    const lost = lostTurn(this.client, id)
+    return this.client.hasRetiredToolCall(id) && (!lost || lost.state === "cancelled")
   }
 
   // Check retirement before resuming so late host output cannot replace cancellation data.
@@ -3302,6 +3331,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
         .catch(async (err: unknown) => {
           const waiting = this.pendingTurns.get(sessionId)
+          if (waiting?.promptAbort === promptAbort) this.rememberLostTurn(waiting, err)
           if (engineFor(this.client).scopedTools && streamClosed && waiting?.promptAbort === promptAbort &&
             !promptAbort.signal.aborted &&
             !this.discardedTurns.has(promptAbort) &&
@@ -3520,8 +3550,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         !preferredSessionId
       )
         this.oneShotSessions.add(session.sessionId)
-      const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) ||
-        (!!replacedSessionId && consumeLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
+      const recoveringCrash = hasLostPrompt(this.client, session.sessionId) ||
+        (!!replacedSessionId && hasLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
       if (beside || detached) this.sideSessions.add(session.sessionId)
       if (engineFor(this.client).scopedTools && options.abortSignal?.aborted) {
         await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
@@ -3682,6 +3712,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         onUpdate,
         signal: promptAbort.signal,
       })
+      const resultIds = options.prompt.flatMap(message => message.role === "tool"
+        ? message.content.flatMap(part => part.type === "tool-result" ? [part.toolCallId] : []) : [])
+      const replayed = replayLostTurns(this.client, resultIds, promptPromise, promptAbort.signal, this.config.turns)
+      // The client clears the marker of the session it prompts; one that was replaced is cleared here.
+      if (this.client.isRunning())
+        for (const id of [replacedSessionId, ...replayed.map(turn => turn.sessionId)])
+          if (id && id !== sessionId) consumeLostPrompt(this.client, id)
 
       if (carried.length) {
         void promptPromise.then(result => {
@@ -3720,6 +3757,23 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
   // Resumption flow — doStream() called with tool results
   // -------------------------------------------------------------------------
+
+  private rememberLostTurn(turn: PendingTurnState, error: unknown): void {
+    if (turn.promptAbort.signal.aborted || this.discardedTurns.has(turn.promptAbort)) return
+    if (
+      engineFor(this.client).scopedTools
+        ? !sessionNeedsRecovery(this.client, turn.sessionId, error)
+        : !hasLostPrompt(this.client, turn.sessionId)
+    )
+      return
+    const { sessionId, affinityId, conversationAffinity, hostSessionId, detached } = turn
+    rememberLostTurn(
+      this.client,
+      turn.pendingToolCalls.keys(),
+      { sessionId, affinityId, conversationAffinity, hostSessionId, detached },
+      this.config.turns
+    )
+  }
 
   private assertHistoryCurrent(sessionId: string): void {
     if (!engineFor(this.client).scopedTools) return
