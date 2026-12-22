@@ -2907,6 +2907,16 @@ export class ACPClient {
 
     if (!update) return
     if (engineFor(this).scopedTools && (!sessionId || !this.sessionUsable(sessionId, "prompt"))) return
+    if (
+      !engineFor(this).scopedTools && this.options.agent && sessionId && this.sessionMcpEntries.has(sessionId) &&
+      update.sessionUpdate === "current_mode_update" &&
+      typeof update.currentModeId === "string" && update.currentModeId !== this.agentName
+    ) {
+      this.failAgent(
+        `kiro-cli ${this.kiroVersion} switched away from the private agent "${this.agentName}". Refusing to continue.`
+      )
+      return
+    }
     // Check scoped telemetry before callbacks so inactive or replayed turns cannot add credits.
     if (sessionId) {
       const event = engineFor(this).usageEvent?.(update)
