@@ -142,13 +142,20 @@ export function boundReplay(
     size += markers * (HISTORY_MARKER.length + 2) - (group.text.length + 2)
   }
 
-  text = renderGroups()
-  if (text.length <= limit) return text
-  for (const group of groups) {
-    if (group.dropped) continue
-    group.text = shortenGroup(group.entries, group.text.length, group.text.length - (text.length - limit))
+  // A result the current turn still has to act on is refused rather than dropped.
+  const last = removable.at(-1)
+  const optional = last && !entries.some(entry => entry.protected && entry.index < last.entries[0].index)
+  for (const dropLast of optional ? [false, true] : [false]) {
+    if (dropLast) last!.dropped = true
+    for (const group of groups) group.text = renderEntries(group.entries)
     text = renderGroups()
     if (text.length <= limit) return text
+    for (const group of groups) {
+      if (group.dropped) continue
+      group.text = shortenGroup(group.entries, group.text.length, group.text.length - (text.length - limit))
+      text = renderGroups()
+      if (text.length <= limit) return text
+    }
   }
   throw new KiroACPError("Replay context window cannot retain tool call names and truncation markers", -1, {
     reason: "replay-window-too-small"

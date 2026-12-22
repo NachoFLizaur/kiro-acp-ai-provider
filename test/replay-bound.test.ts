@@ -198,12 +198,16 @@ test("provider model overrides retain known-window precedence in isolated replay
   expect(text).toContain("[Replay message truncated.]")
 })
 
-test("an impossibly small window refuses rather than splitting a call name", () => {
+test("a call whose name cannot fit is dropped before a query, and refused while its turn is open", () => {
   const name = "n".repeat(2000)
   const prompt: LanguageModelV3Prompt = [user("old"),
   { role: "assistant", content: [{ type: "tool-call", toolCallId: "id", toolName: name, input: {} }] },
   { role: "tool", content: [{ type: "tool-result", toolCallId: "id", toolName: name, output: { type: "text", value: "r".repeat(4000) } }] }, user("query")]
-  expect(() => render(prompt, 100)).toThrow("Replay context window cannot retain tool call names and truncation markers")
+  const text = render(prompt, 100)
+  expect(text).not.toContain("nnn")
+  expect(text).toContain("[Earlier conversation truncated.]")
+  expect(text).toEndWith("query")
+  expect(() => render(prompt.slice(0, -1), 100)).toThrow("Replay context window cannot retain tool call names and truncation markers")
 })
 
 test("a recovery history boundary cannot separate a call from its result", () => {
