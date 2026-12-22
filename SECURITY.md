@@ -18,7 +18,7 @@ On v3 and configured-agent v2, Kiro does not load workspace Kiro configuration. 
 
 Configured-agent v2 uses verified private profile, process and session directories, excludes workspace Kiro configuration and global agent definitions, and refuses unproven origins with no blanket tool trust. Agentless v2 retains Kiro-native behavior. Windows ownership and DACLs are not audited.
 
-Tool-result admission reads cached ownership. Cancelled or unusable owners cannot receive late output through their old bridge; refusal carries fixed text. Host cancellation notifications are optional integration hooks, not proof that a host executor stopped. Recovery uses a new confirmed session and bounded, escaped replay with paired calls/results. Clear creates an empty replacement; saved engine/agent mappings prevent cross-engine loads. Persistence is best-effort, not a cross-process transaction guarantee.
+Tool-result admission reads cached ownership. Cancelled or unusable owners cannot receive late output through their old bridge; refusal carries fixed text. Host cancellation notifications are optional integration hooks, not proof that a host executor stopped. Recovery uses a new confirmed session and bounded, escaped replay with paired calls/results. On v3, clear creates an empty replacement; v2 forwards Kiro's own command. Saved engine/agent mappings prevent cross-engine loads. Persistence is best-effort, not a cross-process transaction guarantee.
 
 Out of scope:
 
