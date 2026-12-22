@@ -221,6 +221,7 @@ export const cases: Case[] = [
         check(error?.message?.includes(status.fallbackReason), "Forced v3 did not refuse with named cause")
         await provider.shutdown(); await forced.shutdown()
       }
+      fallbackWarning(h)
       return "Both incompatibilities fall back once; forced v3 refuses"
     } },
   { name: "wrapper-no-v2", prompts: 0, description: "Reject v2 value: v3 works and explicit v2 fails without flagless retry", async run(h) {

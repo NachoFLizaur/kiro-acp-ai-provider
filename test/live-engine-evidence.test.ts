@@ -157,7 +157,7 @@ test("startup accepts a default fallback whose warning names its cause", async (
   expect(await run(fixture([], rejectV3).h, "startup")).toBe("default v2; startup confirmed; classified fallback")
 })
 
-async function fallbacks(rewrite?: (text: string) => string) {
+async function fallbacks(rewrite?: (text: string) => string, arrange?: (h: Harness) => void) {
   const { h, f } = fixture([], (message, proc) => {
     if (message.method !== "initialize" || !proc.argv.includes("v3")) return
     const path = (f.spawn.mock.calls.at(-1)![2]!.env as any).PATH as string
@@ -169,8 +169,19 @@ async function fallbacks(rewrite?: (text: string) => string) {
   if (rewrite) { const observed = console.warn; console.warn = text => observed(rewrite(String(text))) }
   const earlier = h.provider(); await earlier.getClient().start()
   expect(earlier.getClient().getEngineStatus().fallbackReason).toContain("loadSession missing")
+  arrange?.(h)
   return run(h, "wrapper-fallback")
 }
+test("wrapper-fallback refuses a second warning printed by the last forced start", async () => {
+  await expect(fallbacks(undefined, h => {
+    const provider = h.provider.bind(h); let forced = 0
+    h.provider = extra => {
+      const created = provider(extra), client = created.getClient(), start = client.start.bind(client)
+      if (extra?.engine === "v3" && ++forced === 2) client.start = async () => { console.warn("Kiro v3 unavailable: again; using v2 instead."); return start() }
+      return created
+    }
+  })).rejects.toThrow("Fallback warning")
+})
 test("wrapper-fallback accepts the one warning an earlier fallback with another cause printed", async () => {
   expect(await fallbacks()).toContain("fall back once")
 })
