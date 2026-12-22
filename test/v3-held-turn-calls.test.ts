@@ -45,3 +45,16 @@ for (const failureReason of ["cancelled", "error"]) test(`a call announced while
     expect(parts.filter(part => part.type === "text-delta").map(part => part.delta)).toEqual(["done"])
   } finally { await h.dispose() }
 })
+
+for (const before of ["", "x".repeat(300_000)]) test(`a large call made while its turn is held reaches the host${before ? " after truncated text" : ""}`, async () => {
+  const h = await heldTurn(), args = { value: "y".repeat(300_000) }
+  try {
+    if (before) h.say(before)
+    h.post(h.sessionId, "large", args)
+    await h.carried("large")
+    const { parts } = await h.resume()
+    expect(parts.filter(part => part.type === "tool-call").map(part => part.toolCallId)).toEqual(["large"])
+    expect(parts.find(part => part.type === "tool-call").input).toBe(JSON.stringify(args))
+    expect(parts.some(part => part.type === "text-delta" && part.delta.includes("was truncated"))).toBe(!!before)
+  } finally { await h.dispose() }
+})

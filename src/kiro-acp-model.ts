@@ -2413,29 +2413,22 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let streamClosed = false
     const carry: TurnCarry = { events: [], chars: 0 }
     const carryEvent = (event: CarriedEvent): void => {
-      if (promptAbort.signal.aborted || carry.truncated) return
+      if (promptAbort.signal.aborted) return
+      // The lane router already bounds the arguments of pending calls.
+      if (event.type === "tool") { carry.events.push(event); return }
+      if (carry.truncated) return
       try {
-        if (event.type === "update") {
-          const text = (event.update.content as { text: string }).text
-          const kept = text.slice(0, MAX_CARRIED_CHARS - carry.chars)
-          carry.truncated = kept.length < text.length
-          if (!kept) return
-          const previous = carry.events.at(-1)
-          if (previous?.type === "update" && previous.update.sessionUpdate === event.update.sessionUpdate) {
-            (previous.update.content as { text: string }).text += kept
-          } else {
-            carry.events.push({ type: "update", update: { ...event.update, content: { text: kept } } })
-          }
-          carry.chars += kept.length
-          return
+        const text = (event.update.content as { text: string }).text
+        const kept = text.slice(0, MAX_CARRIED_CHARS - carry.chars)
+        carry.truncated = kept.length < text.length
+        if (!kept) return
+        const previous = carry.events.at(-1)
+        if (previous?.type === "update" && previous.update.sessionUpdate === event.update.sessionUpdate) {
+          (previous.update.content as { text: string }).text += kept
+        } else {
+          carry.events.push({ type: "update", update: { ...event.update, content: { text: kept } } })
         }
-        const chars = JSON.stringify(event).length
-        if (carry.chars + chars > MAX_CARRIED_CHARS) {
-          carry.truncated = true
-          return
-        }
-        carry.events.push(event)
-        carry.chars += chars
+        carry.chars += kept.length
       } catch {
         carry.truncated = true
       }
