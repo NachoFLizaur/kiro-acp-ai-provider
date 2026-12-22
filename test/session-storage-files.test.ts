@@ -1,9 +1,12 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
-import { getSessionFilePath, loadPersistedSession, loadPromptHashes, persistSession, replacePersistedSessions } from "../src/session-storage"
+import {
+  getSessionFilePath, loadClearBoundary, loadPersistedSession, loadPromptHashes, persistClearPrefix, persistPromptHashes, persistSession,
+  replacePersistedSessions
+} from "../src/session-storage"
 import { isolateSessionStorage } from "./session-test-storage"
 
 const module = join(import.meta.dir, "../src/session-storage.ts")
@@ -38,4 +41,21 @@ test.skipIf(process.platform === "win32")("a linked session record is neither tr
     expect(readFileSync(target, "utf8")).toBe(body)
     expect(existsSync(linked) && lstatSync(linked).isSymbolicLink()).toBe(true)
   } finally { restore(); rmSync(cwd, { recursive: true, force: true }) }
+})
+
+test.skipIf(process.platform === "win32")("records that belong to another local user are not trusted", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "kiro-storage-")), restore = isolateSessionStorage(cwd), uid = process.getuid!()
+  const read = () => [loadPersistedSession(cwd, "chat")?.kiroSessionId, loadPromptHashes(cwd, "chat"), loadClearBoundary(cwd, "chat")]
+  let owner: ReturnType<typeof spyOn> | undefined
+  try {
+    persistSession(cwd, "saved", "chat", "agent", "v3")
+    persistPromptHashes(cwd, "chat", ["hash"])
+    persistClearPrefix(cwd, "chat", "saved", { prefix: [] })
+    expect(read()).toEqual(["saved", ["hash"], { prefix: [], start: undefined }])
+    owner = spyOn(process as any, "getuid").mockReturnValue(uid + 1)
+    expect(read()).toEqual([undefined, null, undefined])
+    expect(replacePersistedSessions(cwd, "saved", "next", "agent")).toEqual([])
+    owner.mockRestore()
+    expect(read()[0]).toBe("saved")
+  } finally { owner?.mockRestore(); restore(); rmSync(cwd, { recursive: true, force: true }) }
 })

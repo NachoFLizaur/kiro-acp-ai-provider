@@ -93,7 +93,7 @@ function ownsRecord(data: { affinityId?: unknown } | null, affinityId?: string):
 }
 
 function readStored(path: string): string {
-  const { fd } = openRegularFile(path, { owned: false })
+  const { fd } = openRegularFile(path)
   try { return readFileSync(fd, "utf8") } finally { closeSync(fd) }
 }
 
