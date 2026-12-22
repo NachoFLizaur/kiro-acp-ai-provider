@@ -13,6 +13,7 @@ import type {
 } from "./acp-client"
 import { createHash } from "node:crypto"
 import { isAbsolute, join } from "node:path"
+import { generateToollessAgentConfig } from "./agent-config"
 import { kiroChatLogPath } from "./kiro-log-hint"
 import { KiroACPError, KiroModeError } from "./acp-errors"
 import type { V3SessionEvent } from "./v3-session-registry"
@@ -97,7 +98,7 @@ export function inlineAgent(options: ACPClientOptions, mcpServers: AcpStdioMcpSe
     description: "Client-provided SDK agent",
     prompt: options.agentPrompt?.trim()
       ? options.agentPrompt
-      : "Follow the user's instructions using only the tools supplied by the client.",
+      : `${generateToollessAgentConfig({}).prompt} Use only the tools supplied by the client.`,
     tools: mcpServers.map(server => `@${server.name}`),
     includeMcpJson: false,
     mcpServers: {},
