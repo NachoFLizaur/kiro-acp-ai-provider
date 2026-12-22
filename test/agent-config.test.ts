@@ -23,6 +23,8 @@ import { tmpdir } from "node:os"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
+const clearedEnvironment = { NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: "" }
+
 describe("getMcpServerName", () => {
   const cases = [
     [
@@ -73,6 +75,7 @@ describe("getMcpServerName", () => {
           command: "node",
           args: ["/path/to/bridge.js", "--tools", toolsFilePath, "--timeout-ms", "2730000"],
           cwd: "/project",
+          env: clearedEnvironment,
         },
       })
       expect(config.tools).toEqual([expectedRef])
@@ -92,7 +95,7 @@ describe("agent config meta-prompt", () => {
     const config = generateAgentConfig({ ...baseOptions, mcpTimeout: 2 })
     expect(config.mcpServers).toEqual({
       "kiro-acp-tools": {
-        command: "node", cwd: "/project",
+        command: "node", cwd: "/project", env: clearedEnvironment,
         args: ["/path/to/bridge.js", "--tools", "/path/to/tools.json", "--timeout-ms", "150000"],
       },
     })

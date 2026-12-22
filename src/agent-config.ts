@@ -63,6 +63,12 @@ export interface McpServerConfigEntry {
   command: string
   args: string[]
   cwd: string
+  env?: Record<string, string>
+}
+
+/** Inherited variables that would load code into the bridge or change its runtime. */
+export const CLEARED_BRIDGE_ENVIRONMENT = {
+  NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: ""
 }
 
 /** Share bridge command arguments between agent configs and session requests. */
@@ -98,12 +104,15 @@ export function generateAgentConfig(options: AgentConfigOptions): Record<string,
     allowedTools: [mcpServerRef],
     includeMcpJson: false,
     mcpServers: {
-      [mcpServerName]: mcpServerEntry({
-        mcpBridgePath: options.mcpBridgePath,
-        toolsFilePath: options.toolsFilePath,
-        cwd: options.cwd,
-        timeoutMs: deriveToolTimeLimits(options.mcpTimeout).bridgeMs,
-      }),
+      [mcpServerName]: {
+        ...mcpServerEntry({
+          mcpBridgePath: options.mcpBridgePath,
+          toolsFilePath: options.toolsFilePath,
+          cwd: options.cwd,
+          timeoutMs: deriveToolTimeLimits(options.mcpTimeout).bridgeMs,
+        }),
+        env: { ...CLEARED_BRIDGE_ENVIRONMENT },
+      },
     },
     prompt:
       options.prompt ??

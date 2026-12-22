@@ -9,7 +9,9 @@ import { dirname, join, isAbsolute } from "node:path"
 import { existsSync, mkdirSync, chmodSync, readFileSync, statSync, lstatSync, appendFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { extractBridge } from "./bridge-extraction"
-import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from "./agent-config"
+import {
+  CLEARED_BRIDGE_ENVIRONMENT, generateToollessAgentConfig, getMcpServerName, mcpServerEntry
+} from "./agent-config"
 import { createPrivateAgent, type PrivateAgent } from "./private-agent"
 import { createSessionDirectory, type SessionDirectory } from "./session-directory"
 import { createPrivateProcessDirectory, type PrivateProcessDirectory } from "./private-process-directory"
@@ -493,10 +495,7 @@ export class ACPClient {
     entry.args.splice(3, 0, "--cwd", this.options.cwd)
     if (this.bridgeVerificationStub)
       entry.args.unshift("--input-type=module", "-e", this.bridgeVerificationStub, "--", "-")
-    const env = ["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS"].map(name => ({
-      name,
-      value: ""
-    }))
+    const env = Object.entries(CLEARED_BRIDGE_ENVIRONMENT).map(([name, value]) => ({ name, value }))
     return [{ name: getMcpServerName(this.agentName, toolsFilePath), command: entry.command, args: entry.args, env }]
   }
 

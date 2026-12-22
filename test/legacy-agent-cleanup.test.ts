@@ -5,11 +5,17 @@ import { delimiter, dirname, isAbsolute, join } from "node:path"
 import * as os from "node:os"
 import { tmpdir } from "node:os"
 import { cleanupLegacyAgentConfigs, removalRuntime } from "../src/legacy-agent-cleanup"
-import { generateAgentConfig, generateToollessAgentConfig, getMcpServerName } from "../src/agent-config"
+import { generateAgentConfig as currentAgentConfig, generateToollessAgentConfig, getMcpServerName } from "../src/agent-config"
 
 const cleanups: Array<() => void> = []
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() })
 const NAME = "opencode-deadbeef"
+/** Profiles of earlier versions had no bridge environment. */
+function generateAgentConfig(options: Parameters<typeof currentAgentConfig>[0]) {
+  const config = currentAgentConfig(options)
+  for (const entry of Object.values(config.mcpServers as Record<string, { env?: unknown }>)) delete entry.env
+  return config
+}
 function fixture() {
   const cwd = fs.mkdtempSync(join(tmpdir(), "legacy-agent-test-")), agents = join(cwd, ".kiro", "agents")
   fs.mkdirSync(agents, { recursive: true })
