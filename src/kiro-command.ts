@@ -1,6 +1,7 @@
 import { accessSync, constants, readdirSync, realpathSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter, dirname, isAbsolute, join, win32 } from "node:path"
+import { delimiter, dirname, isAbsolute, join, resolve, win32 } from "node:path"
+import { isInsideDirectory } from "./private-filesystem"
 
 function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
   if (process.platform !== "win32") return env[name]
@@ -20,6 +21,10 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excluded: string |
     try { return [folded(realpathSync.native(path))] } catch (error) { if (index === 0) throw error; return [] }
   })
   const same = (path: string) => directories.includes(folded(path))
+  // Package managers add these to PATH by themselves; other folders below a workspace are the user's own choice.
+  const packageBin = (path: string) => /[\\/]node_modules[\\/]\.bin$/.test(folded(resolve(path))) &&
+    [...directories, ...[excluded].flat().map(root => folded(resolve(root)))].some(root =>
+      isInsideDirectory(root, folded(resolve(path))))
   const extensions = windows
     ? (variable(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(ext => /^\.(?:com|exe|bat|cmd)$/i.test(ext))
     : [""]
@@ -27,7 +32,7 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excluded: string |
     if (!isAbsolute(entry)) continue
     try {
       const directory = realpathSync.native(entry)
-      if (same(directory)) continue
+      if (same(directory) || packageBin(entry) || packageBin(directory)) continue
       const files = windows ? readdirSync(directory) : undefined
       for (const extension of extensions) {
         const name = windows

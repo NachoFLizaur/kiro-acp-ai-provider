@@ -149,3 +149,18 @@ test.skipIf(process.platform === "win32")("neither the workspace nor the host's 
   for await (const _ of stream) { /* the failed prompt probes the login */ }
   expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(Array(6).fill("trusted"))
 })
+
+for (const platform of ["win32", "linux"]) test.skipIf(process.platform === "win32")(`${platform} lookup skips the workspace's node_modules/.bin, also through a link`, () => {
+  const h = failureFixture(); cleanups.push(() => h.dispose())
+  const original = process.platform, separator = platform === "win32" ? ";" : ":", name = platform === "win32" ? "kiro-cli.cmd" : "kiro-cli"
+  Object.defineProperty(process, "platform", { value: platform, configurable: true })
+  cleanups.push(() => Object.defineProperty(process, "platform", { value: original, configurable: true }))
+  const workspace = join(h.cwd, "workspace"), store = join(h.cwd, "store/node_modules"), link = join(h.cwd, "link"), alias = join(h.cwd, "alias")
+  const add = (directory: string) => { fs.mkdirSync(directory, { recursive: true }); fs.writeFileSync(join(directory, name), "#!/bin/sh\n"); fs.chmodSync(join(directory, name), 0o700); return directory }
+  const own = add(join(workspace, "packages/a/node_modules/.bin")), linked = add(join(store, ".bin")), local = add(join(workspace, ".local/bin"))
+  fs.symlinkSync(store, join(workspace, "node_modules")); fs.symlinkSync(own, link); fs.symlinkSync(workspace, alias)
+  const resolved = (root: string, ...entries: string[]) => resolveKiroExecutable({ PATH: entries.join(separator), PATHEXT: ".CMD" }, root)
+  for (const root of [workspace, alias])
+    expect(resolved(root, own, `${own}/`, link, join(root, "node_modules/.bin"), local)).toBe(fs.realpathSync.native(join(local, name)))
+  expect(resolved(workspace, linked)).toBe(fs.realpathSync.native(join(linked, name)))
+})
