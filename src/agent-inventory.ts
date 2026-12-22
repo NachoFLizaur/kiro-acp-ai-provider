@@ -3,6 +3,8 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { openRegularFile } from "./private-filesystem"
 
+const BUILT_IN_MODES = ["kiro_default", "kiro_planner", "kiro_guide"]
+
 /** Snapshot external names before new/load so collisions cannot prove private-agent origin. */
 export function externalAgentNames(workspace: string): Set<string> {
   const names = new Set<string>()
@@ -26,5 +28,7 @@ export function externalAgentNames(workspace: string): Set<string> {
       } finally { closeSync(fd) }
     }
   }
+  // Kiro lists its own modes under these ids even with a private agent directory.
+  for (const mode of BUILT_IN_MODES) names.delete(mode)
   return names
 }

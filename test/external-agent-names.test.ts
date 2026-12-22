@@ -1,0 +1,36 @@
+import { afterEach, expect, spyOn, test } from "bun:test"
+import { mkdirSync, writeFileSync } from "node:fs"
+import * as os from "node:os"
+import { join } from "node:path"
+import { failureFixture } from "./failure-fixtures"
+
+const cleanups: (() => void | Promise<void>)[] = []
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
+async function fixture(where: string, modes: { id: string; name: string }[]) {
+  const h = failureFixture(), home = join(h.cwd, "home"), homedir = spyOn(os, "homedir").mockReturnValue(home)
+  cleanups.push(() => h.dispose(), () => homedir.mockRestore())
+  const agents = join(where === "workspace" ? h.cwd : home, ".kiro", "agents")
+  mkdirSync(agents, { recursive: true })
+  h.handle((m, p) => {
+    if (m.method !== "session/new") return false
+    p.reply(m.id, { sessionId: "session", modes: { currentModeId: "code", availableModes: [p.mode, ...modes] } })
+    return true
+  })
+  await h.client.start()
+  return { ...h, agents }
+}
+
+for (const where of ["workspace", "global"]) for (const id of ["kiro_default", "kiro_planner", "kiro_guide"]) {
+  test(`a ${where} profile named like the built-in ${id} does not block a session`, async () => {
+    const h = await fixture(where, [{ id, name: id }])
+    writeFileSync(join(h.agents, `${id}.json`), "{}")
+    writeFileSync(join(h.agents, "other.json"), JSON.stringify({ name: id }))
+    expect((await h.client.createSession()).sessionId).toBe("session")
+  })
+}
+
+test("a built-in id does not hide a listed external agent name", async () => {
+  const h = await fixture("workspace", [{ id: "kiro_default", name: "foreign" }])
+  writeFileSync(join(h.agents, "foreign.json"), "{}")
+  await expect(h.client.createSession()).rejects.toThrow("unexpected mode ids: kiro_default")
+})

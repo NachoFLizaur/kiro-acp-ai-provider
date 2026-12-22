@@ -92,6 +92,7 @@
     "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
+    "test/external-agent-names.test.ts": "The mode inventory check is v2 behavior; full-suite coverage.",
     "test/agent-config-bridge-environment.test.ts": "Agent config generation does not depend on the engine; full-suite coverage.",
     "test/adjacent-bridge-bytes.test.ts": "Bridge selection checks run in the full suite.",
     "test/abandoned-directory-sweep.test.ts": "Filesystem sweep checks run in the full suite.",
