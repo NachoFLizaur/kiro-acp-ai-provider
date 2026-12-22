@@ -3626,10 +3626,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
                   (message, index) => message.role === "user" && !isToolMediaMessage(options.prompt, index)
                 )
               )
-        const compositeText = formatConversationReplay(options.prompt, query, historyStart, replayWindow)
         // Replay placeholders do not carry the current query's image bytes.
         const imageBlocks = userParts.filter((p) => p.type === "image")
         if (resultImages.length === 0) resultImages = this.unansweredResultImages(options.prompt)
+        const compositeText = formatConversationReplay(options.prompt, query, historyStart,
+          { ...replayWindow, images: imageBlocks.length + resultImages.length })
         promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks, ...resultImages]
         deliversInstructions = !!systemPrompt
       } else {

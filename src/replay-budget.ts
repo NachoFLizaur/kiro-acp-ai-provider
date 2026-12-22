@@ -3,6 +3,8 @@ import { KiroACPError } from "./acp-client"
 export interface ReplayWindow {
   contextWindow?: number
   reportedContextWindow?: number
+  /** Images attached to the prompt; they take room from the history only. */
+  images?: number
 }
 
 /** One escaped field: the head is always kept, the body can be shortened. */
@@ -23,6 +25,8 @@ export interface ReplayEntry {
 }
 
 const DEFAULT_REPLAY_CHARS = 262_144
+// Four characters per token, for the 2,500 tokens measured for a 1600x1200 image.
+const IMAGE_REPLAY_CHARS = 10_000
 const HISTORY_MARKER = "[Earlier conversation truncated.]"
 
 /** Return the first usable window, so an invalid setting cannot hide a valid one behind it. */
@@ -138,7 +142,10 @@ export function boundReplay(
   // The fixed cap for unknown windows is low enough to count plain characters.
   const weighted = knownWindow(window) !== undefined
   const protectedCost = textCost(protectedText, weighted)
-  const historyLimit = Math.max(0, Math.min(fullLimit - protectedCost, weighted ? Math.floor(fullLimit / 2) : fullLimit))
+  const historyLimit = Math.max(0, Math.min(
+    fullLimit - protectedCost - (window.images ?? 0) * IMAGE_REPLAY_CHARS,
+    weighted ? Math.floor(fullLimit / 2) : fullLimit
+  ))
   const limit = protectedCost + historyLimit
   const groups: Array<{ entries: ReplayEntry[]; end: number; text: string; cost: number; dropped?: boolean }> = []
   for (const entry of entries) {
