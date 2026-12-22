@@ -28,7 +28,7 @@ export const verifyAuthAsync = ({ env }) => new Promise(done => execFile("kiro-c
   done({ installed: true, authenticated: true, version: "kiro-cli 3.13.0" })))
 `
 
-async function interrupted(cli: string, ready: (scratch: string) => boolean, signal?: NodeJS.Signals, after?: (temp: string) => Promise<void>, mode = "") {
+async function interrupted(cli: string, ready: (scratch: string) => boolean, signal?: NodeJS.Signals, after?: (temp: string) => Promise<void>, mode = "", tmp?: string) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "live-process-"))), temp = join(root, "tmp"), report = join(root, "report.json")
   try {
     for (const name of ["tmp", "bin", "dist"]) mkdirSync(join(root, name))
@@ -36,7 +36,7 @@ async function interrupted(cli: string, ready: (scratch: string) => boolean, sig
     writeFileSync(join(root, "dist/index.js"), sdk); writeFileSync(join(root, "dist/mcp-bridge.mjs"), "")
     writeFileSync(join(root, "bin/kiro-cli"), `#!/bin/sh\n${cli}\n`, { mode: 0o700 })
     const child = spawn(process.execPath, [join(root, "scripts/live/run.ts"), "--only", "startup", "--max-prompts", "0", "--report", report], {
-      cwd: temp, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HOME: root, TMPDIR: temp, PATH: `${join(root, "bin")}:${process.env.PATH}`, LIVE_TEST_ROOT: root, LIVE_TEST_MODE: mode },
+      cwd: temp, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env, HOME: root, TMPDIR: tmp ?? temp, PATH: `${join(root, "bin")}:${process.env.PATH}`, LIVE_TEST_ROOT: root, LIVE_TEST_MODE: mode },
     })
     let stderr = ""; child.stderr.on("data", chunk => { stderr += chunk })
     const exited = new Promise<number | null>(done => child.once("exit", done)), limit = setTimeout(() => child.kill("SIGKILL"), 15000)
@@ -67,6 +67,12 @@ for (const mode of ["once", "twice"]) test(`a login check interrupted ${mode} en
   const check = 'until [ -e "$LIVE_TEST_ROOT/interrupted" ]; do sleep 0.05; done; sleep 0.3; if [ -d "$TMPDIR" ]; then echo kept; else echo removed; fi > "$LIVE_TEST_ROOT/note"'
   const result = await interrupted(check, scratch => existsSync(join(scratch, "argv.jsonl")), "SIGINT", undefined, mode)
   expect(result).toMatchObject({ exit: 130, note: "kept", scratch: [], report: undefined })
+}, 20000)
+
+test("a relative temporary directory still puts the guard on an absolute PATH entry", async () => {
+  const result = await interrupted('echo "${PATH%%:*}" > "$LIVE_TEST_ROOT/note"', () => false, undefined, undefined, "no-worker", ".")
+  expect(result.note).toMatch(/^\/.*\/kiro-live-[^/]+\/bin$/)
+  expect(result.scratch).toEqual([])
 }, 20000)
 
 test("a killed runner's scratch directory stays until its worker group is gone", async () => {

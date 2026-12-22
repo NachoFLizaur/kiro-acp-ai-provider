@@ -70,7 +70,7 @@ async function main(): Promise<void> {
   const real = await findKiro(process.env, process.cwd())
   const reportPath = resolve(options.report); if (existsSync(reportPath)) throw new Error("Report exists; choose a new path")
   const home = homedir(), before = snapshotConfiguration(home)
-  cleanupScratch(tmpdir()); const scratch = createScratch(tmpdir())
+  const temporary = resolve(tmpdir()); cleanupScratch(temporary); const scratch = createScratch(temporary)
   let child: ReturnType<typeof spawn> | undefined
   const stopWorker = async (): Promise<boolean> => {
     if (!child) return true
