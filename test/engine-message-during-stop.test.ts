@@ -50,7 +50,7 @@ async function open(engine: Engine, kind: "text" | "tool", exitMs = 100) {
   }
 }
 
-for (const engine of engines) for (const kind of ["text", "tool"] as const) if (engine === "v2" || kind === "tool") for (const delay of [undefined, 1, 50])
+for (const engine of engines) for (const kind of ["text", "tool"] as const) for (const delay of [undefined, 1, 50])
   test(`${engine} a message sent after an interrupt while the client stops continues the session: ${kind}, delay ${delay}`, async () => {
     const h = await open(engine, kind)
     try {

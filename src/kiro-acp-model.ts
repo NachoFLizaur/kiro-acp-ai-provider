@@ -3606,9 +3606,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             clearStallTimer()
             return
           }
+          // A stopped client closes its sessions, so an interrupted one loads again in the next process.
+          const stopped = promptAbort.signal.aborted && !this.client.isRunning() && !hasLostProcess(this.client)
           if (
             engineFor(this.client).scopedTools &&
             (textStarted || reasoningStarted) &&
+            !stopped &&
             sessionNeedsRecovery(this.client, sessionId, err)
           ) {
             await retireSession(this.client, sessionId, { affinityId })
