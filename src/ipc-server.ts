@@ -83,6 +83,8 @@ export interface IPCServer {
   getRetiredCallIds(): readonly string[]
   getLaneRouter(): LaneRouter
   resolveToolResult(request: ToolResultRequest): void
+  /** Ask before resolving a held call; true only once its original host result was written to the bridge. */
+  resultWritten?(callId: string): Promise<boolean>
   cancelToolCall(callId: string): boolean
 }
 
@@ -176,6 +178,9 @@ interface PendingCallEntry {
   reject: (error: Error) => void
   toolName: string
   timer: ReturnType<typeof setTimeout>
+  hostResult?: ToolExecuteResponse
+  written?: Promise<boolean>
+  settleWritten?: (written: boolean) => void
 }
 
 const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
@@ -347,7 +352,14 @@ class IPCServerImpl implements IPCServer {
       ...(isError ? { error: result } : { result }),
       ...(content ? { content } : {}),
     }
+    pending.hostResult = response
     pending.resolve(this.admitResult(callId, pending, response))
+  }
+
+  resultWritten(callId: string): Promise<boolean> {
+    const pending = this.pendingCalls.get(callId)
+    if (!pending) return Promise.resolve(false)
+    return pending.written ??= new Promise(resolve => { pending.settleWritten = resolve })
   }
 
   // Recheck ownership and retirement at each boundary so refusal always strips host content.
@@ -532,7 +544,13 @@ class IPCServerImpl implements IPCServer {
 
     const result = await resultPromise
     res.off("close", release)
-    if (!res.destroyed && !req.socket.destroyed) respond(res, 200, this.admitResult(callId, entry, result))
+    if (res.destroyed || req.socket.destroyed) { entry.settleWritten?.(false); return }
+    const response = this.admitResult(callId, entry, result)
+    // A write that fails on a closed connection also emits "finish".
+    const intact = () => !req.socket.destroyed && !req.socket.errored
+    res.once("finish", () => entry.settleWritten?.(response === entry.hostResult && intact()))
+    res.once("close", () => entry.settleWritten?.(false))
+    respond(res, 200, response)
   }
 
   // -------------------------------------------------------------------------

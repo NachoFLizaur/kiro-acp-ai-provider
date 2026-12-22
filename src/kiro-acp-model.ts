@@ -151,6 +151,7 @@ type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; 
 
 const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
+const RESULT_WRITE_TIMEOUT_MS = 2_000
 const MAX_RETIRED_CALL_IDS = 1_000
 interface ModelDelivery {
   /** False when only this call settled; throws when the turn lost its owner. */
@@ -3829,43 +3830,37 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // FUP path: images present — send text-only results, then follow up with images
 
-    // 1. Collect image ContentBlocks from all tool results
-    const imageBlocks: ContentBlock[] = []
-    for (const result of toolResults) {
-      if (result.content) {
-        for (const block of result.content) {
-          if (block.type === "image" && block.data && block.mimeType) {
-            imageBlocks.push({ type: "image", data: block.data, mimeType: block.mimeType })
-          }
-        }
-      }
-    }
-
-    // 2. Send text-only tool results so MCP flow completes
+    // 1. Send text-only tool results so MCP flow completes
     const promptAbort = new AbortController()
     const host = hostSessionFromOptions(options)
     if (engineFor(this.client).scopedTools && host)
       this.config.turns?.track(promptAbort, host, () => {
         this.discardedTurns.add(promptAbort)
       })
-    // Only strip content from results that actually have images
-    for (const result of toolResults) {
-      const hasImageContent = result.content?.some(b => b.type === "image")
-      this.sendToolResult(
-        result.toolCallId,
-        hasImageContent ? toolResultText(result) : result.result,
-        result.isError === true,
-        hasImageContent ? undefined : result.content
-      )
-    }
+    const waitSignal = options.abortSignal
+      ? AbortSignal.any([options.abortSignal, promptAbort.signal])
+      : promptAbort.signal
+    const abortTurn = () => turn.promptAbort.abort()
+    waitSignal.addEventListener("abort", abortTurn, { once: true })
+    if (waitSignal.aborted) abortTurn()
+    const written = await this.deliverToolResults(toolResults, turn.promptAbort.signal)
+    waitSignal.removeEventListener("abort", abortTurn)
+    // A cancelled call must not reach Kiro through the follow-up either.
+    const finished = toolResults.map(result => written.get(result.toolCallId) === false
+      ? { ...result, result: "Tool execution was cancelled", isError: true, content: undefined }
+      : result)
+
+    // 2. Collect image ContentBlocks from all tool results
+    const imagesOf = (results: typeof toolResults): ContentBlock[] => results.flatMap(result =>
+      (result.content ?? []).flatMap(block => block.type === "image" && block.data && block.mimeType
+        ? [{ type: "image", data: block.data, mimeType: block.mimeType }]
+        : []))
+    const imageBlocks = imagesOf(finished)
 
     // 3. Abort the first response — we don't need the text-only hallucination.
     // This cancels any ongoing generation and frees the session for the follow-up.
     turn.promptAbort.abort()
 
-    const waitSignal = options.abortSignal
-      ? AbortSignal.any([options.abortSignal, promptAbort.signal])
-      : promptAbort.signal
     let waitTimer: ReturnType<typeof setTimeout> | undefined, abortWait: (() => void) | undefined
     const interrupted = new Promise<never>((_, reject) => {
       if (engineFor(this.client).scopedTools)
@@ -3900,6 +3895,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.discardedTurns.has(promptAbort) ||
       options.abortSignal?.aborted
     ) {
+      if (this.pendingTurns.get(sessionId) === turn) this.pendingTurns.delete(sessionId)
       this.config.turns?.release(turn.promptAbort)
       this.config.turns?.release(promptAbort)
       return this.cancelledStreamResult()
@@ -3916,7 +3912,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const signal = options.abortSignal
         ? AbortSignal.any([options.abortSignal, promptAbort.signal])
         : promptAbort.signal
-      try { return await this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, 1, imageBlocks) }
+      try { return await this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, 1, imagesOf(toolResults)) }
       catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
       finally { this.config.turns?.release(promptAbort) }
     }
@@ -3985,7 +3981,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // kiro-cli records our image-transfer abort as a user cancellation.
     const followUpBlocks: ContentBlock[] = [
-      { type: "text", text: imageFollowUpText(toolResults) },
+      { type: "text", text: imageFollowUpText(finished) },
       ...imageBlocks,
       ...midRun.flatMap(message => message.parts),
     ]
@@ -4016,6 +4012,41 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
   // Tool result delivery via IPC
   // -------------------------------------------------------------------------
+
+  /** Send text-only results and wait, bounded, for the bridge; false marks a refused or closed result. */
+  private async deliverToolResults(
+    results: Array<{ toolCallId: string; result: string; isError?: boolean; content?: IPCContentBlock[] }>,
+    signal: AbortSignal
+  ): Promise<ReadonlyMap<string, boolean>> {
+    const ipcServer = this.client.getIPCServer(), written = new Map<string, boolean>()
+    let stop!: () => void
+    const stopped = new Promise<void>(resolve => { stop = resolve })
+    signal.addEventListener("abort", stop, { once: true })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      if (signal.aborted) stop()
+      const writes = results.map(result => {
+        const write = ipcServer?.hasPendingCall(result.toolCallId)
+          ? ipcServer.resultWritten?.(result.toolCallId).then(ok => { written.set(result.toolCallId, ok) })
+          : undefined
+        // Only strip content from results that actually have images
+        const hasImageContent = result.content?.some(b => b.type === "image")
+        this.sendToolResult(
+          result.toolCallId,
+          hasImageContent ? toolResultText(result) : result.result,
+          result.isError === true,
+          hasImageContent ? undefined : result.content
+        )
+        return write
+      })
+      const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, RESULT_WRITE_TIMEOUT_MS) })
+      await Promise.race([Promise.all(writes), stopped, timeout])
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", stop)
+    }
+    return written
+  }
 
   private sendToolResult(
     callId: string,
