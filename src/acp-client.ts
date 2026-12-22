@@ -1620,9 +1620,18 @@ export class ACPClient {
       if (this.v3Sessions.get(sessionId)?.session?.models.currentModelId !== modelId) {
         throw new KiroACPError("Model selection was not confirmed", -1, { reason: "model-not-confirmed" })
       }
+      this.forgetContextWindow(sessionId)
       return
     }
     await this.executeCommand(sessionId, "model", { value: modelId })
+    this.forgetContextWindow(sessionId)
+  }
+
+  // The last report describes the previous model.
+  private forgetContextWindow(sessionId: string): void {
+    const metadata = this.metadata.get(sessionId)
+    if (metadata?.contextWindow !== undefined)
+      this.metadata.set(sessionId, { ...metadata, contextWindow: undefined })
   }
 
   /** Wait for settled catalogue evidence so an unresolved model id cannot authorize a send. */
