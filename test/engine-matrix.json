@@ -92,6 +92,7 @@
     "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
+    "test/workspace-contains-private-roots.test.ts": "Private directory placement and explicit v3 startup run in the full suite.",
     "test/kiro-command-shim.test.ts": "Executable lookup checks run in the full suite.",
     "test/bridge-version-retention.test.ts": "Bridge extraction checks run in the full suite.",
     "test/bridge-workspace-config.test.ts": "Bridge runtime configuration checks run in the full suite.",

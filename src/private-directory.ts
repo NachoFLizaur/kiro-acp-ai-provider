@@ -1,5 +1,8 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs"
-import { basename, dirname, join, resolve } from "node:path"
+import { tmpdir } from "node:os"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
+import { isInsideDirectory } from "./private-filesystem"
+import { getXdgDataHome } from "./session-storage"
 
 export function checkDirectory(path: string, privateDirectory = false): void {
   const info = lstatSync(path)
@@ -22,7 +25,7 @@ export function checkAncestors(path: string): void {
   }
 }
 
-export function checkedLocation(path: string): { ancestor: string; missing: string[] } {
+function locate(path: string): { ancestor: string; missing: string[] } {
   let existing = resolve(path)
   const missing: string[] = []
   for (;;) {
@@ -35,9 +38,37 @@ export function checkedLocation(path: string): { ancestor: string; missing: stri
       existing = parent
       continue
     }
-    checkAncestors(canonical)
     return { ancestor: canonical, missing }
   }
+}
+
+export function checkedLocation(path: string): { ancestor: string; missing: string[] } {
+  const location = locate(path)
+  checkAncestors(location.ancestor)
+  return location
+}
+
+function canonicalPath(path: string): string {
+  const { ancestor, missing } = locate(path)
+  return join(ancestor, ...missing)
+}
+
+/** Require canonical arguments; aliases of the workspace's `.kiro` are resolved here. */
+export function isWorkspaceConfiguration(workspace: string, path: string): boolean {
+  return relative(workspace, path).split(sep)[0]!.toLowerCase() === ".kiro" ||
+    isInsideDirectory(canonicalPath(join(workspace, ".kiro")), path)
+}
+
+/** Permit the data location inside the workspace only when no candidate lies outside it. */
+export function lastResortDirectory(workspace: string, name: string): string | undefined {
+  const temporary = `kiro-acp-ai-provider-${process.getuid?.() ?? "user"}`
+  const roots = process.platform === "win32" ? [tmpdir()] : [tmpdir(), "/tmp"]
+  try {
+    const preferred = canonicalPath(join(getXdgDataHome(), "kiro-acp-ai-provider", name))
+    const paths = [preferred, ...roots.map(root => canonicalPath(join(root, temporary, name)))]
+    if (!paths.every(path => isInsideDirectory(workspace, path))) return undefined
+    return preferred === workspace || isWorkspaceConfiguration(workspace, preferred) ? undefined : preferred
+  } catch { return undefined }
 }
 
 /** Recheck shared parents after races so sibling cleanup cannot authorize unsafe replacements. */

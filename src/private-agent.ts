@@ -181,5 +181,7 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
       if (result) return result
     } catch (error) { failures.push((error as Error).message) }
   }
-  throw new Error(`Could not create a private agent profile. ${failures.join("; ")}`)
+  throw new Error(
+    `Could not create a private agent profile. ${failures.join("; ")}. Set XDG_DATA_HOME to a private directory outside the workspace.`
+  )
 }
