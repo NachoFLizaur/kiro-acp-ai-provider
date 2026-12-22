@@ -80,3 +80,16 @@ test("an approved own Tool Call wrapper need not have a separate announcement", 
   expect(detail).toContain("wrappedCalls=1")
   expect(detail).toContain("overlapped=unknown")
 })
+
+for (const refused of [true, false])
+  test(`an unapproved failed Tool Call passes only as Kiro's unloaded-schema refusal: ${refused}`, async () => {
+    const f = fixture(false, false, true), text = refused ? 'Tool "tool::ours::beta" has not been loaded yet. Load the schema first.' : "Tool failed"
+    const update = { toolCallId: "early", title: "Tool Call", rawInput: { tool_id: "tool::ours::beta", arguments: {} } }
+    f.h.updates.unshift(
+      { client: f.client, sessionId: "s", update: { ...update, sessionUpdate: "tool_call", status: "in_progress" } },
+      { client: f.client, sessionId: "s", update: { ...update, sessionUpdate: "tool_call_update", status: "failed", content: [{ type: "content", content: { type: "text", text } }] } }
+    )
+    const result = cases.find(c => c.name === "parallel")!.run(f.h)
+    if (refused) expect(await result).toContain("wrappedCalls=1")
+    else await expect(result).rejects.toThrow("one-time approval")
+  })

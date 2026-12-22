@@ -61,6 +61,44 @@ export async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   finally { clearTimeout(timer) }
 }
 
+export interface BridgeCall { name: string; input: any; text: string; completed: boolean; start?: number; done?: number; wrapped: boolean }
+type Observations = Pick<Harness, "updates" | "approvals" | "permissionAsks">
+/** Executed calls of one session; any call without own-bridge ownership and one one-time approval fails the check. */
+export function bridgeCalls(h: Observations, client: ACPClient, sid: string): BridgeCall[] {
+  check(h.updates.length < 10000, "Tool observation incomplete")
+  const own = new Set<string>(((client as any).sessionMcpEntries.get(sid) ?? []).map((entry: any) => entry.name))
+  const frames = h.updates.filter(f => f.client === client && f.sessionId === sid && f.update._meta?.kiro?.replay !== true)
+  type ObservedTool = Omit<BridgeCall, "name"> & { id: string; title: string; failed: boolean }
+  const calls = new Map<string, ObservedTool>()
+  for (const [index, { update }] of frames.entries()) {
+    if (!["tool_call", "tool_call_update"].includes(update.sessionUpdate)) continue
+    check(typeof update.toolCallId === "string" && !!update.toolCallId, "Missing native tool identity")
+    const row: ObservedTool = calls.get(update.toolCallId) ?? { id: update.toolCallId, title: "", input: {}, text: "", completed: false, failed: false, wrapped: false }
+    if (typeof update.title === "string") { row.title ||= update.title; row.wrapped ||= update.title === "Tool Call" }
+    if (update.rawInput && typeof update.rawInput === "object") row.input = { ...row.input, ...update.rawInput }
+    if (update.sessionUpdate === "tool_call" || ["pending", "in_progress"].includes(update.status)) row.start ??= index
+    if (["completed", "failed", "cancelled"].includes(update.status)) { row.done = index; row.completed = update.status === "completed"; row.failed = update.status === "failed" }
+    if (Array.isArray(update.content)) row.text = update.content.map((item: any) => item?.content?.text ?? "").join("\n")
+    calls.set(row.id, row)
+  }
+  const executed: BridgeCall[] = []
+  for (const row of calls.values()) {
+    const loader = row.title === "Tool Load", uri = String(loader ? row.input.id : row.wrapped ? row.input.tool_id ?? "" : "").match(/^tool::(.+)::([^:]+)$/)
+    const direct = row.title.match(/@([^/\s]+)\/([^/\s]+)$/), server = uri?.[1] ?? direct?.[1], name = uri?.[2] ?? direct?.[2]
+    if (uri && direct) check(uri[1] === direct[1] && uri[2] === direct[2], "Conflicting tool ownership")
+    check(server && name && own.has(server), "Built-in or non-own tool observed")
+    if (loader) continue
+    const approvals = h.approvals.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
+    const asks = h.permissionAsks.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
+    // Kiro refuses a wrapped call whose schema is not loaded without asking or reaching the bridge.
+    if (row.wrapped && row.failed && !asks.length && !approvals.length && row.text.includes("has not been loaded yet")) continue
+    check(approvals.length === 1 && approvals[0]!.server === server, "Tool lacks exactly one own-bridge one-time approval")
+    check(asks.length === 1, "Tool permission was not asked exactly once")
+    executed.push({ name, input: row.wrapped ? row.input.arguments ?? {} : row.input, text: row.text, completed: row.completed, start: row.start, done: row.done, wrapped: row.wrapped })
+  }
+  return executed
+}
+
 export class Harness {
   readonly root = process.env.KIRO_LIVE_ROOT!
   readonly cwd = join(this.root, "project")
@@ -239,33 +277,8 @@ export class Harness {
     const { conversation, result, together, prompts } = baseline, client = conversation.provider.getClient(), sid = this.promptedSession(conversation)
     check(prompts === 1, "Baseline used more than one prompt")
     check(result.text.includes(this.tokens.alpha) && result.text.includes(this.tokens.beta), "Tool results lost")
-    check(this.updates.length < 10000 && !this.violations.length, "Tool observation incomplete or policy violation")
-    const own = new Set<string>(((client as any).sessionMcpEntries.get(sid) ?? []).map((entry: any) => entry.name))
-    const frames = this.updates.filter(f => f.client === client && f.sessionId === sid && f.update._meta?.kiro?.replay !== true)
-    type ObservedTool = { id: string; title: string; input: any; start?: number; done?: number; wrapped: boolean }
-    const calls = new Map<string, ObservedTool>()
-    for (const [index, { update }] of frames.entries()) {
-      if (!["tool_call", "tool_call_update"].includes(update.sessionUpdate)) continue
-      check(typeof update.toolCallId === "string" && !!update.toolCallId, "Missing native tool identity")
-      const row: ObservedTool = calls.get(update.toolCallId) ?? { id: update.toolCallId, title: "", input: {}, wrapped: false }
-      if (typeof update.title === "string") { row.title ||= update.title; row.wrapped ||= update.title === "Tool Call" }
-      if (update.rawInput && typeof update.rawInput === "object") row.input = { ...row.input, ...update.rawInput }
-      if (update.sessionUpdate === "tool_call" || ["pending", "in_progress"].includes(update.status)) row.start ??= index
-      if (["completed", "failed", "cancelled"].includes(update.status)) row.done = index
-      calls.set(row.id, row)
-    }
-    const executed: Array<{ name: string; start?: number; done?: number; wrapped: boolean }> = []
-    for (const row of calls.values()) {
-      const loader = row.title === "Tool Load", uri = String(loader ? row.input.id : row.wrapped ? row.input.tool_id ?? "" : "").match(/^tool::(.+)::([^:]+)$/)
-      const direct = row.title.match(/@([^/\s]+)\/([^/\s]+)$/), server = uri?.[1] ?? direct?.[1], name = uri?.[2] ?? direct?.[2]
-      if (uri && direct) check(uri[1] === direct[1] && uri[2] === direct[2], "Conflicting tool ownership")
-      check(server && name && own.has(server), "Built-in or non-own tool observed")
-      if (loader) continue
-      const approvals = this.approvals.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
-      check(approvals.length === 1 && approvals[0]!.server === server, "Tool lacks exactly one own-bridge one-time approval")
-      check(this.permissionAsks.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id).length === 1, "Tool permission was not asked exactly once")
-      executed.push({ name, start: row.start, done: row.done, wrapped: row.wrapped })
-    }
+    check(!this.violations.length, "Policy violation during the baseline")
+    const executed = bridgeCalls(this, client, sid)
     check(executed.some(call => call.name === "alpha") && executed.some(call => call.name === "beta"), "Missing baseline bridge calls")
     const known = executed.every(call => call.start !== undefined && call.done !== undefined)
     const overlapped = known ? executed.some(a => executed.some(b => a !== b && a.start! < b.start! && b.start! < a.done!)) : "unknown"

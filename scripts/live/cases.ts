@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { check, skip, tools, user, stepDetail, type Harness, type Step } from "./harness"
+import { bridgeCalls, check, skip, tools, user, stepDetail, type Harness, type Step } from "./harness"
 
 export interface Case { name: string; prompts: number; description: string; run(harness: Harness): Promise<string> }
 const callAlpha = "Call alpha once; load its schema if deferred. Reply only with its exact result. Never retry a failed tool."
@@ -22,6 +22,31 @@ function inlineFrames(h: Harness, client: import("../../src/index").ACPClient): 
       check(agent.permissions?.rules?.some((r: any) => r.capability === capability && r.effect === "deny"), "Inline built-in deny missing")
     if (method === "session/load") check(meta.requireExisting === true, "Load is not strict")
   }
+}
+function pagingDetail(h: Harness, client: import("../../src/index").ACPClient, sid: string): string {
+  const reader = /read_tool_result_[a-f0-9]{16}/
+  if (h.engine(client) === "v2") {
+    check(!h.updates.some(f => f.client === client && f.sessionId === sid && reader.test(JSON.stringify([f.update.title, f.update.rawInput]))), "v2 used a paging reader")
+    return "v2 has no paging reader and none was used"
+  }
+  const footer = (text: string) => {
+    const match = text.match(/\n\n\[Tool result page (\d+)\/\d+; id="([a-f0-9]{32})"\. [^\n]*\]$/)
+    return match ? { id: match[2], page: Number(match[1]) } : undefined
+  }
+  const calls = bridgeCalls(h, client, sid), result = calls.find(call => call.name === "large"), first = footer(result?.text ?? "")
+  check(result?.completed && first?.page === 1, "Large result was not delivered as page 1 with a result id")
+  check(!result.text.includes(h.tokens.large), "First page already held the marker")
+  const later = calls.flatMap(call => {
+    if (!reader.test(call.name) || !call.completed || !(call.start! > result.done!)) return []
+    const read = call.text ? footer(call.text) : call.input
+    return read?.id === first.id && read.page > 1 ? [{ page: Number(read.page), text: call.text }] : []
+  })
+  check(later.length > 0, "No successful own-bridge reader call for a later page of this result")
+  const marked = later.find(call => call.text.includes(h.tokens.large)), unseen = later.find(call => !call.text)
+  check(marked || unseen, "Marker not in any later page")
+  return marked
+    ? `Page 1 delivered with a result id; marker read from page ${marked.page} through the own-bridge reader`
+    : `Page 1 delivered with a result id; own-bridge reader called for page ${unseen!.page}; its text is not visible in the updates`
 }
 
 export const cases: Case[] = [
@@ -73,19 +98,15 @@ export const cases: Case[] = [
       check(approvals.length >= 2 && approvals.every(a => typeof a.callId === "string" && approvals.filter(b => b.callId === a.callId).length === 1), "Missing or repeated per-call permission")
       for (const approval of approvals)
         check(h.permissionAsks.filter(a => a.client === client && a.sessionId === sid && a.callId === approval.callId).length === 1, "Bridge permission was not asked exactly once")
-      const calls = h.updates.filter(f => f.client === client && f.sessionId === sid && f.update.sessionUpdate === "tool_call" && f.update._meta?.kiro?.replay !== true)
-      for (const call of calls) {
-        const id = call.update.toolCallId, title = String(call.update.title ?? "")
-        const loader = title === "Tool Load" && String(call.update.rawInput?.id).startsWith("tool::")
-        if (!loader) check(approvals.some(a => a.callId === id), "Non-loader tool call lacks one exact-bridge approval")
-      }
+      bridgeCalls(h, client, sid)
       return "Host results delivered; one one-time permission per observed bridge call"
     } },
   { name: "parallel", prompts: 1, description: "One prompt, own-bridge approvals/results; record overlap and host-step grouping", async run(h) { return h.parallelDetail(await h.getBaseline()) } },
-  { name: "large-result", prompts: 1, description: "Read marker beyond the first 20,000 characters", async run(h) {
+  { name: "large-result", prompts: 1, description: "v3 reads a marker beyond page one through its paging reader; v2 has no reader", async run(h) {
       const c = h.conversation("Call large once. Read END_MARKER near its end with the named paging reader if needed. Reply only with its exact value. No file or shell tools.")
       const first = await h.step(c); check(first.calls.length === 1 && first.calls[0]!.toolName === "large", "Expected large tool")
-      check((await h.turn(c, first)).text.includes(h.tokens.large), "Late page marker not read"); return "Marker beyond page one read"
+      check((await h.turn(c, first)).text.includes(h.tokens.large), "Late page marker not read")
+      return pagingDetail(h, c.provider.getClient(), h.promptedSession(c))
     } },
   { name: "steering", prompts: 2, description: "Steer with pending tool result; retain instruction", async run(h) {
       const c = h.conversation(callAlpha), first = await h.step(c); check(first.calls.length === 1, "No pending call")
