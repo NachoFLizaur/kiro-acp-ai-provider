@@ -1564,7 +1564,8 @@ export class ACPClient {
     if (!tools || !this.v3Sessions.isReady(sessionId)) return
     this.sessionTools.set(sessionId, tools)
     this.availableTools = [...this.sessionTools.values()].flat()
-    for (const listener of this.toolsReadyListeners) listener(tools, sessionId)
+    for (const listener of this.toolsReadyListeners)
+      this.callHost("tools listener", () => listener(tools, sessionId))
   }
 
   private sendSessionRequest(
@@ -2580,6 +2581,7 @@ export class ACPClient {
   // -------------------------------------------------------------------------
 
   private invalidFrameCount = 0
+  private readonly reportedCallbacks = new Set<string>()
 
   private handleLine(line: string): void {
     const trimmed = line.trim()
@@ -2621,6 +2623,16 @@ export class ACPClient {
       const security = engineFor(this).sessionEvent?.(notification.method, params)
       if (security || notification.method === "_kiro/mcp/status")
         this.invalidateSession(params.sessionId, "malformed-notification")
+    }
+  }
+
+  // Name only the error type because its message can repeat model output.
+  private callHost(name: string, run: () => void): void {
+    try { run() } catch (error) {
+      if (this.reportedCallbacks.has(name)) return
+      this.reportedCallbacks.add(name)
+      const type = error instanceof Error ? error.name : typeof error
+      console.warn(`Kiro ${name} callback failed with ${type}; later failures are not reported.`)
     }
   }
 
@@ -2702,7 +2714,8 @@ export class ACPClient {
     }
 
     if (this.options.onPermission) {
-      const decision = this.options.onPermission(request)
+      let decision: PermissionDecision = { outcome: { outcome: "cancelled" } }
+      this.callHost("onPermission", () => { decision = this.options.onPermission!(request) })
       this.sendResponse(id, decision)
     } else {
       const desiredKind = this.options.agent ? "reject_once" : "allow_once"
@@ -2807,7 +2820,7 @@ export class ACPClient {
     if (engineFor(this).scopedTools) {
       const sessionId = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined
       if (!sessionId) {
-        this.options.onExtension?.(msg.method, params)
+        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
         return
       }
       const event = engineFor(this).sessionEvent?.(msg.method, params)
@@ -2821,7 +2834,7 @@ export class ACPClient {
       const meta = update && isRecord(update._meta) && isRecord(update._meta.kiro) ? update._meta.kiro : undefined
       if (["_kiro/policy/changed", "_kiro/sessions/changed", "_kiro/display_error"].includes(msg.method) ||
         (update?.sessionUpdate === "session_info_update" && meta?.kind === "display_error")) {
-        this.options.onExtension?.(msg.method, params)
+        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
         return
       }
       if (msg.method === "_kiro/mcp/status") {
@@ -2839,7 +2852,7 @@ export class ACPClient {
           this.invalidateSession(sessionId, "bridge-status-failed")
         else if (own.some(server => !["connected", "connecting"].includes(server.status)))
           this.invalidateSession(sessionId, "malformed-bridge-status")
-        else this.options.onExtension?.(msg.method, { ...params, servers: own })
+        else this.callHost("onExtension", () => this.options.onExtension?.(msg.method, { ...params, servers: own }))
         return
       }
       if (event) {
@@ -2871,7 +2884,7 @@ export class ACPClient {
       case "_kiro.dev/compaction/status":
       case "_kiro.dev/clear/status":
         this.handleHistoryStatus(msg.method, params)
-        this.options.onExtension?.(msg.method, params)
+        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
         break
 
       case "_kiro.dev/commands/available": {
@@ -2881,13 +2894,13 @@ export class ACPClient {
         this.availableTools = tools
         if (sessionId) this.sessionTools.set(sessionId, tools)
         for (const listener of this.toolsReadyListeners) {
-          listener(tools, sessionId)
+          this.callHost("tools listener", () => listener(tools, sessionId))
         }
         break
       }
 
       default:
-        this.options.onExtension?.(msg.method, params)
+        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
         break
     }
   }
@@ -2971,7 +2984,8 @@ export class ACPClient {
 
     const injected = steeringInjectedContent(update)
     if (sessionId && injected !== undefined) {
-      for (const listener of this.steeringListeners) listener(sessionId, injected)
+      for (const listener of this.steeringListeners)
+        this.callHost("onSteeringInjected", () => listener(sessionId, injected))
     }
 
     /**
@@ -2987,11 +3001,11 @@ export class ACPClient {
 
     if (sessionId) {
       const callback = this.promptCallbacks.get(sessionId)
-      callback?.(update)
+      if (callback) this.callHost("prompt onUpdate", () => callback(update))
     }
 
     if (sessionId) {
-      this.options.onUpdate?.(sessionId, update)
+      this.callHost("onUpdate", () => this.options.onUpdate?.(sessionId, update))
     }
   }
 
