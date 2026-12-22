@@ -48,7 +48,7 @@ export function checkedLocation(path: string): { ancestor: string; missing: stri
   return location
 }
 
-function canonicalPath(path: string): string {
+export function canonicalPath(path: string): string {
   const { ancestor, missing } = locate(path)
   return join(ancestor, ...missing)
 }

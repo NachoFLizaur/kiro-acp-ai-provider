@@ -6,8 +6,7 @@ import { withConversationLocks } from "./conversation-lock"
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
-import { existsSync, mkdirSync, chmodSync, readFileSync, statSync, lstatSync, appendFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { existsSync, readFileSync, statSync, lstatSync, appendFileSync } from "node:fs"
 import { extractBridge } from "./bridge-extraction"
 import {
   CLEARED_BRIDGE_ENVIRONMENT, generateToollessAgentConfig, getMcpServerName, mcpServerEntry
@@ -23,6 +22,7 @@ import {
   unloadSession
 } from "./v3-turn-recovery"
 import { replacePersistedSessions, type ClearBoundary } from "./session-storage"
+import { prepareToolsDirectory } from "./tools-directory"
 import type { MCPToolDefinition } from "./mcp-bridge-tools"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
 import { kiroLaunch, resolveKiroExecutable } from "./kiro-command"
@@ -2036,16 +2036,20 @@ export class ACPClient {
     return this.toolsFilePath
   }
 
+  private toolsDirectory(): string {
+    try { return prepareToolsDirectory(this.options.cwd) } catch (error) {
+      throw new KiroACPConnectionError((error as Error).message)
+    }
+  }
+
   /**
    * Get or create the tools file path for this client instance.
-   * Path: `{tmpdir}/kiro-acp/tools-{cwdHash}-{instanceId}.json`
+   * Path: `{private tools directory}/tools-{cwdHash}-{instanceId}.json`
    */
   getOrCreateToolsFilePath(): string {
     if (this.toolsFilePath) { this.sessionToolsFiles.add(this.toolsFilePath); return this.toolsFilePath }
 
-    const toolsDir = join(tmpdir(), "kiro-acp")
-    mkdirSync(toolsDir, { recursive: true, mode: 0o700 })
-    chmodSync(toolsDir, 0o700) // Ensure correct perms even if dir pre-existed
+    const toolsDir = this.toolsDirectory()
     const cwdHash = createHash("md5").update(this.options.cwd).digest("hex").slice(0, 8)
     this.toolsFilePath = join(toolsDir, `tools-${cwdHash}-${this.instanceId}.json`)
     this.sessionToolsFiles.add(this.toolsFilePath)
@@ -2054,12 +2058,10 @@ export class ACPClient {
 
   /**
    * Create a unique tools file path for a specific ACP session.
-   * Path: `{tmpdir}/kiro-acp/tools-{cwdHash}-{sessionUniqueId}.json`
+   * Path: `{private tools directory}/tools-{cwdHash}-{sessionUniqueId}.json`
    */
   createSessionToolsFilePath(sessionUniqueId: string): string {
-    const toolsDir = join(tmpdir(), "kiro-acp")
-    mkdirSync(toolsDir, { recursive: true, mode: 0o700 })
-    chmodSync(toolsDir, 0o700) // Ensure correct perms even if dir pre-existed
+    const toolsDir = this.toolsDirectory()
     const cwdHash = createHash("md5").update(this.options.cwd).digest("hex").slice(0, 8)
     const filePath = join(toolsDir, `tools-${cwdHash}-${sessionUniqueId}.json`)
     this.sessionToolsFiles.add(filePath)

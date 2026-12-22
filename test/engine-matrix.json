@@ -92,6 +92,7 @@
     "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
+    "test/tools-directory.test.ts": "Tools directory checks run in the full suite.",
     "test/kiro-test-overrides.test.ts": "Explicit v3 launch environment checks run in the full suite.",
     "test/windows-single-path.test.ts": "Windows launch checks run in the full suite.",
     "test/legacy-cleanup-background.test.ts": "The workspace profile cleanup runs only on v2; full-suite coverage.",
