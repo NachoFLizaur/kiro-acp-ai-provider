@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { formatConversationReplay } from "../src/kiro-acp-model"
 
-test("a query just under the limit is sent without the old history", () => {
+test("a query just under the limit is sent with what is left of its turn", () => {
   const query = "q".repeat(261_927)
   const text = formatConversationReplay([
     { role: "user", content: [{ type: "text", text: "old" }] },
@@ -10,6 +10,6 @@ test("a query just under the limit is sent without the old history", () => {
     { role: "user", content: [{ type: "text", text: query }] },
   ] as any)
   expect(text.length).toBeLessThanOrEqual(262_144)
-  expect(text).toContain("[Earlier conversation truncated.]")
+  expect(text).toContain("User: old\n\nAssistant: Earlier tool call: read {}\n\nTool output:\n[Replay group truncated.]")
   expect(text).toEndWith(query)
 })

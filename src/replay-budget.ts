@@ -11,7 +11,7 @@ export interface ReplayWindow {
 export interface ReplayPart {
   head: string
   body: string
-  /** Call arguments keep their start when shortened; other bodies keep their end. */
+  /** Call arguments and tasks keep their start when shortened; other bodies keep their end. */
   args?: boolean
 }
 
@@ -19,7 +19,7 @@ export interface ReplayEntry {
   index: number
   parts: ReplayPart[]
   protected: boolean
-  /** Dropped after other history because the current turn started or continued with it. */
+  /** The current turn started or continued with it, so it is shortened rather than dropped. */
   task?: boolean
   end: number
 }
@@ -103,6 +103,7 @@ interface ReplayItem {
   entry: ReplayEntry
   text: string
   cost: number
+  fullCost: number
   dropped?: boolean
 }
 
@@ -116,7 +117,8 @@ function shortenItems(items: ReplayItem[], saving: number, weighted: boolean): n
   const marker = parts.some(part => part.args) ? GROUP_MARKER : MESSAGE_MARKER
   const minimum = marker.length + 2
   const excess = parts.map(part => Math.max(0, textCost(part.body, weighted) - minimum)).sort((a, b) => a - b)
-  let room = Math.max(0, excess.reduce((sum, value) => sum + value, 0) - saving)
+  const earlier = items.reduce((sum, item) => sum + item.fullCost - item.cost, 0)
+  let room = Math.max(0, excess.reduce((sum, value) => sum + value, 0) - earlier - saving)
   let share = 0
   for (const [index, value] of excess.entries()) {
     share = Math.floor(room / (excess.length - index))
@@ -128,7 +130,7 @@ function shortenItems(items: ReplayItem[], saving: number, weighted: boolean): n
     item.text = entryText(item.entry, ({ body, args }) => {
       if (textCost(body, weighted) - minimum <= share) return body
       const kept = affordableChars(body, share, weighted, !args)
-      if (args) return `${safeHead(body, kept)}\n${marker}`
+      if (args || item.entry.task) return `${safeHead(body, kept)}\n${marker}`
       return `\n${marker}${kept > 0 ? `\n${safeTail(body, kept)}` : ""}`
     })
     const cost = textCost(item.text, weighted)
@@ -165,8 +167,8 @@ export function boundReplay(
   ))
   const limit = protectedCost + historyLimit
   const items = entries.map((entry): ReplayItem => {
-    const text = entryText(entry)
-    return { entry, text, cost: textCost(text, weighted) }
+    const text = entryText(entry), cost = textCost(text, weighted)
+    return { entry, text, cost, fullCost: cost }
   })
   const renderItems = (): string => render(items.flatMap((item, index) =>
     !item.dropped ? [item.text] : items[index - 1]?.dropped ? [] : [HISTORY_MARKER]))
@@ -194,36 +196,46 @@ export function boundReplay(
     }
   }
 
+  const totalCost = (counted: ReplayItem[]): number => counted.reduce((sum, item) => sum + item.cost, 0)
+  const tasks = items.filter(item => item.entry.task && !item.entry.protected)
   const removable = groups.filter(group => !group.items.some(item => item.entry.protected))
-  const isTask = (group: { items: ReplayItem[] }): boolean =>
-    group.items.some(item => item.entry.task) && group.items.reduce((sum, item) => sum + item.cost, 0) <= historyLimit / 2
-  const oldestFirst = removable.slice(0, -1)
-  for (const group of [...oldestFirst.filter(group => !isTask(group)), ...oldestFirst.filter(isTask)]) {
+    .map(group => group.items.filter(item => !item.entry.task)).filter(group => group.length > 0)
+  const last = removable.at(-1)
+  // A task stays whole when it fits beside the newest messages; otherwise it takes half of the room.
+  const half = Math.floor(historyLimit / 2)
+  const taskRoom = historyLimit - Math.min(half, totalCost(last ?? [])) - 2 * (HISTORY_MARKER.length + 2)
+  if (totalCost(tasks) > taskRoom) size -= shortenItems(tasks, totalCost(tasks) - half, weighted)
+  for (const group of removable.slice(0, -1)) {
     if (size <= limit) break
-    drop(group.items)
+    drop(group)
   }
 
   // A result the current turn still has to act on is refused rather than dropped.
-  const last = removable.at(-1)
-  const optional = last && !entries.some(entry => entry.protected && entry.index < last.items[0].entry.index)
+  const optional = last && !entries.some(entry => entry.protected && entry.index < last[0].entry.index)
   for (const dropLast of optional ? [false, true] : [false]) {
     if (dropLast) {
-      drop(last!.items)
+      drop(last!)
       for (const item of items) {
-        if (item.dropped || item.entry.protected) continue
-        const text = entryText(item.entry), cost = textCost(text, weighted)
-        size += cost - item.cost
-        Object.assign(item, { text, cost })
+        if (item.dropped || item.cost === item.fullCost) continue
+        size += item.fullCost - item.cost
+        item.text = entryText(item.entry)
+        item.cost = item.fullCost
       }
     }
     for (const group of groups) {
       if (size <= limit) break
-      const open = group.items.filter(item => !item.entry.protected && !item.dropped)
+      const open = group.items.filter(item => !item.entry.protected && !item.entry.task && !item.dropped)
       if (open.length) size -= shortenItems(open, size - limit, weighted)
     }
+    if (size > limit && tasks.length) size -= shortenItems(tasks, size - limit, weighted)
     if (size <= limit) return renderItems()
   }
-  const text = renderItems()
+  let text = renderItems()
+  if (text.length > fullLimit && tasks.length) {
+    // Not even the shortened messages fit; the message that opened the turn is given up last.
+    for (const task of [...tasks.slice(1), tasks[0]]) if (size > fullLimit) drop([task])
+    text = renderItems()
+  }
   // Only the character count refuses a replay; the higher estimate just leaves less history.
   if (text.length <= fullLimit) return text
   throw new KiroACPError("Replay context window cannot retain tool call names and truncation markers", -1, {

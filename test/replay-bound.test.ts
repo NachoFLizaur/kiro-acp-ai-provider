@@ -55,7 +55,7 @@ test("an oversized newest call/result group keeps its escaped call name and a lo
   expect(sent).toContain("Earlier tool call: action_newest")
   expect(sent).toContain("Tool output:")
   expect(sent).toContain("[Replay group truncated.]")
-  expect(sent).toContain("[Earlier conversation truncated.]")
+  expect(sent).toContain("User: task\n\nAssistant: ")
   expect(sent).toEndWith("next")
 })
 

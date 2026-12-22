@@ -28,12 +28,55 @@ test("a cut replay keeps the task that a message sent during the turn belongs to
   expect(text.length).toBeLessThanOrEqual(8000)
 })
 
-test("an oversized task before a later message gives way instead of refusing the replay", () => {
-  const text = render([user("t".repeat(7000)), ...rounds(4), user("ALSO_THIS"), ...rounds(4, "d")])
+test("a task too large to stay beside a later message keeps its beginning and its place", () => {
+  const text = render([user("OLD"), { role: "assistant", content: [{ type: "text", text: "done" }] },
+    user(`THE_TASK ${"t".repeat(7000)}`), ...rounds(4), user("ALSO_THIS"), ...rounds(4, "d")])
+  const task = text.match(/User: THE_TASK t+\n\[Replay message truncated\.\]/)?.[0] ?? ""
+  expect(task.length).toBeGreaterThan(1500)
+  expect(text.indexOf(task)).toBeLessThan(text.indexOf("User: ALSO_THIS"))
   expect(text).toContain("User: ALSO_THIS")
   expect(text).toContain('look {"i":3}')
   expect(text).toContain('look {"i":2}')
   expect(text.length).toBeLessThanOrEqual(8000)
+})
+
+test("a task that fits beside the newest result stays whole", () => {
+  const task = `THE_TASK ${"t".repeat(3000)}`
+  const text = render([user(task), ...rounds(10), user("ALSO_THIS"), ...rounds(1, "d")])
+  expect(text).toContain(`User: ${task}\n\n[Earlier conversation truncated.]`)
+  expect(text).toContain('look {"i":0}')
+})
+
+test("several messages of one turn share the room, the short ones whole", () => {
+  const text = render([user(`FIRST ${"a".repeat(5000)}`), ...rounds(5), user("SHORT"), ...rounds(5, "d"),
+    user(`THIRD ${"b".repeat(5000)}`), ...rounds(5, "e"), user("ALSO_THIS"), ...rounds(5, "f")])
+  expect(["User: FIRST a", "User: SHORT\n", "User: THIRD b", "User: ALSO_THIS\n"].map(item => text.indexOf(item)).every(
+    (at, index, all) => at > (all[index - 1] ?? 0))).toBe(true)
+  expect(text.length).toBeLessThanOrEqual(8000)
+})
+
+test("a message sent while a tool ran survives when the call and its result are dropped", () => {
+  const [call, result] = rounds(1, "c")
+  const text = render([user("THE_TASK"), call, user("STEERED"), result, ...rounds(30, "d"), user("ALSO_THIS"), ...rounds(5, "e")])
+  expect(text).toContain("User: THE_TASK\n\n[Earlier conversation truncated.]\n\nUser: STEERED\n\n[Earlier conversation truncated.]")
+})
+
+test("a task is not the reason for a refusal while its truncation marker fits", () => {
+  const outcome = (prompt: any[]) => {
+    try { return render(prompt) } catch (error: any) { return error.data.reason as string }
+  }
+  let compared = 0
+  for (let size = 6000; size < 7950; size++) {
+    const later = [user("q".repeat(size)), ...rounds(1, "d")]
+    const alone = outcome(later)
+    if (alone.startsWith("replay-") || alone.length > 8000 - 40) continue
+    const text = outcome([user("t".repeat(7000)), ...rounds(1), ...later])
+    expect(text).not.toStartWith("replay-")
+    expect(text.length).toBeLessThanOrEqual(8000)
+    expect(text).toMatch(/(User: ?t*\n\[Replay message|\[Earlier conversation) truncated\.\]/)
+    compared++
+  }
+  expect(compared).toBeGreaterThan(1000)
 })
 
 for (const engine of ["v2", "v3"]) test(`${engine}: a message delivered to a lost session survives in its replacement`, async () => {
