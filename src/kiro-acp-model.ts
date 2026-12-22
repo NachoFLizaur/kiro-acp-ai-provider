@@ -2153,9 +2153,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             const last = options.prompt.at(-1)
             const trailing = last?.role === "tool" || isToolMediaMessage(options.prompt, options.prompt.length - 1)
             const unseen = this.unseenResults((this.withoutCancelledResults(options) ?? options).prompt, turn)
+            const continued: InternalCallOptions = {
+              ...options,
+              [forkedContinuation]: turn.detached,
+              [conversationOwner]: turn.conversationAffinity,
+              headers: { ...options.headers, "x-session-affinity": turn.affinityId }
+            }
             const next = trailing || unseen.length
-              ? { ...options, prompt: [...options.prompt, lateResultsMessage(unseen)] }
-              : options
+              ? { ...continued, prompt: [...options.prompt, lateResultsMessage(unseen)] }
+              : continued
             return this.startFreshPrompt(this.withoutCancelledResults(next) ?? next, false, pending.sessionId)
           }
         }
@@ -3673,7 +3679,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         options.abortSignal,
         preferredSessionId,
         undefined,
-        detached || (reset && !engineFor(this.client).scopedTools && "reset")
+        detached && !preferredSessionId || (reset && !engineFor(this.client).scopedTools && "reset")
       )
       this.assertHistoryCurrent(acquired.session.sessionId)
       const previous = (options as InternalCallOptions)[supersededLegacySession] ?? acquired.replacedSessionId

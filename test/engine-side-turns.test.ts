@@ -66,6 +66,30 @@ for (const engine of engines) for (const host of [false, true]) for (const image
     } finally { await h.dispose() }
   })
 
+for (const host of [false, true]) test(`a parallel turn that ended before its result keeps out of the saved conversation, host id=${host}`, async () => {
+  const h = openTurns("v3", ["main", "side"])
+  try {
+    const model = h.model(), headers = affinity("chat", host ? { "x-opencode-session-id": "host" } : {})
+    await turn(model, { headers, prompt: [user("main question")] })
+    await turn(model, { headers, prompt: [user("side question")] })
+    const [main, side] = h.sessions()
+    const resumed = turn(model, { headers, prompt: answer("main question", "main") })
+    await h.held.get("main")
+    h.end(0)
+    await resumed
+    h.end(1)
+    await settle()
+    expect((await turn(model, { headers, prompt: answer("side question", "side") })).error).toBeUndefined()
+    expect(h.sessions()).toEqual([main, side, side])
+    expect(JSON.stringify(h.sent.at(-1).params.prompt)).toContain("side result")
+    expect(h.saved()).toBe(main)
+    await settle()
+    expect(h.client.getResidentSession(side)).toBeUndefined()
+    await turn(model, { headers, prompt: [...answer("main question", "main"), user("next question")] })
+    expect(h.sessions().at(-1)).toBe(main)
+  } finally { await h.dispose() }
+})
+
 for (const host of [false, true]) test(`a lost parallel turn stays separate through a refusal and its next tool call, host id=${host}`, async () => {
   const h = openTurns("v3", ["main", "side", "again"])
   try {
