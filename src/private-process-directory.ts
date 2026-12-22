@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkAncestors, checkDirectory, checkedLocation, lastResortDirectory, prepareDirectory } from "./private-directory"
 import { isInsideDirectory } from "./private-filesystem"
+import { ownerTag, sweepAbandoned } from "./private-owner"
 import { getXdgDataHome } from "./session-storage"
 
 export interface PrivateProcessDirectory { directory: string; cleanup(): void }
@@ -25,7 +26,8 @@ export function createPrivateProcessDirectory(workspace: string): PrivateProcess
       if (isInsideDirectory(excluded, path) && path !== lastResort)
         throw new Error("Private process parent is inside the workspace")
       const canonical = prepareDirectory(parent)
-      directory = mkdtempSync(join(canonical, "process-"))
+      sweepAbandoned(canonical, "process-", rmdirSync)
+      directory = mkdtempSync(join(canonical, `process-${ownerTag()}-`))
       chmodSync(directory, 0o555)
       checkDirectory(directory, true)
       const identity = lstatSync(directory), ownDirectory = directory
