@@ -33,6 +33,18 @@ export function finalizeWorkerReport(report: Report, exit: number | null): void 
   if ((exit !== 0 || !report.cases.length) && !report.cases.some(row => row.result === "FAIL"))
     report.cases.push({ name: "worker", result: "FAIL", prompts: 0, detail: "Worker did not complete cleanly" })
 }
+/** A missing report stays empty, so finalizeWorkerReport adds the failure. */
+export function readWorkerReport(path: string, empty: Report): Report {
+  if (!existsSync(path)) return empty
+  try {
+    const report = JSON.parse(readFileSync(path, "utf8")) as Report
+    if (Array.isArray(report.cases) && report.cases.every(row => typeof row?.detail === "string")) return report
+  } catch { /* reported below */ }
+  return { ...empty, cases: [{ name: "worker", result: "FAIL", prompts: 0, detail: "Worker report unreadable; results and prompt count lost" }] }
+}
+/** Keep the exit code an interrupt has already set. */
+export function failureExit(current: typeof process.exitCode): number | string { return current || 1 }
+export function watchdogMs(count: number, timeout: number): number { return (count + 2) * (timeout + 40000) }
 export async function findKiro(env: NodeJS.ProcessEnv, cwd: string): Promise<string> {
   const { resolveKiroExecutable } = await import("../../src/kiro-command")
   try { return resolveKiroExecutable(env, cwd) } catch { throw new Error("Install kiro-cli and log in outside this runner") }
@@ -75,11 +87,10 @@ async function main(): Promise<void> {
     abort.signal.throwIfAborted()
     child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { cwd: repository, env, detached: true, stdio: ["ignore", "ignore", "pipe"] })
     child.stderr?.resume()
-    const timer = setTimeout(kill, (selected.length + 2) * (options.timeout + 10000))
+    const timer = setTimeout(kill, watchdogMs(selected.length, options.timeout))
     const exit = await new Promise<number | null>((done, reject) => { child!.once("error", reject); child!.once("exit", done) }).finally(() => clearTimeout(timer))
-    const report: Report = existsSync(env.KIRO_LIVE_REPORT!)
-      ? JSON.parse(readFileSync(env.KIRO_LIVE_REPORT!, "utf8"))
-      : { engine: options.engine ?? "default", model: options.model, prompts: 0, maxPrompts: options.maxPrompts, cases: [] }
+    const report = readWorkerReport(env.KIRO_LIVE_REPORT!,
+      { engine: options.engine ?? "default", model: options.model, prompts: 0, maxPrompts: options.maxPrompts, cases: [], version: env.KIRO_LIVE_VERSION })
     finalizeWorkerReport(report, exit)
     kill()
     if (snapshotConfiguration(home) !== before) report.cases.push({ name: "configuration-integrity", result: "FAIL", prompts: 0, detail: "Real settings/agents changed; inspect before another run" })
@@ -87,11 +98,11 @@ async function main(): Promise<void> {
     console.log("case | result | detail | prompts")
     for (const row of report.cases) console.log(`${row.name} | ${row.result} | ${row.detail.replace(/[\r\n|]/g, " ")} | ${row.prompts}`)
     console.log(`Prompts: ${report.prompts}/${report.maxPrompts}; report: ${options.report}`)
-    if (report.cases.some(row => row.result === "FAIL")) process.exitCode = 1
+    if (report.cases.some(row => row.result === "FAIL")) process.exitCode = failureExit(process.exitCode)
   } finally {
     kill(); process.removeListener("SIGINT", interrupt); process.removeListener("SIGTERM", terminate)
     rmSync(scratch, { recursive: true, force: true })
-    if (snapshotConfiguration(home) !== before) { console.error("Real Kiro settings or agents changed; no automatic restore attempted"); process.exitCode = 1 }
+    if (snapshotConfiguration(home) !== before) { console.error("Real Kiro settings or agents changed; no automatic restore attempted"); process.exitCode = failureExit(process.exitCode) }
   }
 }
-if (import.meta.main) await main().catch(error => { console.error(error instanceof Error ? error.message : "Live runner failed"); if (!process.exitCode) process.exitCode = 1 })
+if (import.meta.main) await main().catch(error => { console.error(error instanceof Error ? error.message : "Live runner failed"); process.exitCode = failureExit(process.exitCode) })
