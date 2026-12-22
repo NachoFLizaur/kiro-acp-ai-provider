@@ -646,7 +646,10 @@ export class ACPClient {
           !evidence.prerequisiteFailure()
           ? documentedEngineRefusal("v2", this.rpcFailures.get(error)?.message) : undefined
       if (refusal) { await this.shutdown(); throw new KiroV2CompatibilityError(refusal) }
-      if (!(error instanceof KiroACPConnectionError)) throw error
+      if (!(error instanceof KiroACPConnectionError)) {
+        await preserveLostPrompts(this, () => this.shutdown())
+        throw error
+      }
       await this.waitForLaunchClose(evidence)
       this.assertNotStopped(signal)
       const unavailable = evidence.unavailable("v2")

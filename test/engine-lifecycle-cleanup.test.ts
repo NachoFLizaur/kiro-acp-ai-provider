@@ -84,3 +84,17 @@ test("a rejected v2 engine value releases the tool server and private directorie
   expect(Reflect.get(h.client, "privateAgent")).toBeUndefined()
   expect(Reflect.get(h.client, "privateSessionDirectory")).toBeUndefined()
 })
+
+test("a refused v2 initialize leaves no process behind and the next start works", async () => {
+  const h = harness({ engine: "v2" })
+  let refused = false
+  h.handle((m, p) => {
+    if (m.method !== "initialize" || refused) return
+    refused = true; p.reply(m.id, {}); return true
+  })
+  await expect(h.client.start()).rejects.toThrow("missing agentInfo")
+  expect(h.client.isRunning()).toBe(false)
+  expect(h.client.getIPCServer()).toBeNull()
+  await deadline(h.client.start())
+  expect(h.processes).toHaveLength(2)
+})
