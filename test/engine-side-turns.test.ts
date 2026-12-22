@@ -5,7 +5,7 @@ import { PNG, calls, results } from "./held-calls-fixture"
 import { affinity, engines, sessionFixture, turn, user, type Engine } from "./session-choice-fixture"
 
 /** Each listed prompt stays open on a host tool call; the others end at once. */
-function openTurns(engine: Engine, ids: Array<string | undefined>) {
+function openTurns(engine: Engine, ids: Array<string | string[] | undefined>) {
   const h = sessionFixture(engine), sent: any[] = [], held = new Map<string, Promise<any>>()
   h.handle((m, p) => {
     if (m.method === "session/cancel") {
@@ -13,16 +13,16 @@ function openTurns(engine: Engine, ids: Array<string | undefined>) {
       return true
     }
     if (m.method !== "session/prompt") return
-    const callId = ids[sent.length], { sessionId } = m.params
+    const open = [ids[sent.length] ?? []].flat(), { sessionId } = m.params
     sent.push(m)
-    if (!callId) return
+    if (!open.length) return
     const binding = Reflect.get(h.client, "sessionMcpEntries").get(sessionId)[0], server = h.client.getIPCServer()!
     const path = binding.args[binding.args.indexOf("--tools") + 1], file = JSON.parse(readFileSync(path, "utf8"))
-    p.notify("session/update", { sessionId, update: {
+    for (const callId of open) p.notify("session/update", { sessionId, update: {
       sessionUpdate: "tool_call", toolCallId: `native-${callId}`, title: "echo", toolName: "echo", rawInput: {}, _meta: { kiro: { serverName: binding.name } }
     } })
     p.notify("session/update", { sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage", usagePercentage: 1 } } } })
-    held.set(callId, fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
+    for (const callId of open) held.set(callId, fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
       method: "POST",
       headers: { authorization: `Bearer ${server.getSecret()}` },
       body: JSON.stringify({ callId, toolName: "echo", args: {}, laneId: path, laneGeneration: file.laneGeneration })
@@ -65,6 +65,32 @@ for (const engine of engines) for (const host of [false, true]) for (const image
       expect(h.saved()).toBe(main)
     } finally { await h.dispose() }
   })
+
+for (const host of [false, true]) test(`a parallel turn's image hand-over leaves out a cancelled call when its session is lost, host id=${host}`, async () => {
+  const h = openTurns("v3", ["main", ["good", "refused"]])
+  try {
+    const model = h.model(), headers = affinity("chat", host ? { "x-opencode-session-id": "host" } : {})
+    await turn(model, { headers, prompt: [user("main question")] })
+    await turn(model, { headers, prompt: [user("side question")] })
+    const [main, side] = h.sessions(), picture = (text: string) => ({ type: "content", value: [{ type: "text", text }, PNG] })
+    const ipc = h.client.getIPCServer()!, written = ipc.resultWritten!.bind(ipc)
+    ipc.resultWritten = id => { if (id === "refused") ipc.cancelToolCall(id); return written(id) }
+    h.handle((m, p) => {
+      if (m.method !== "session/cancel" || m.params.sessionId !== side) return
+      p.notify("session/update", { sessionId: side, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
+      return true
+    })
+    const { error, body } = await turn(model, { headers, prompt: [
+      user("side question"), calls("good", "refused"), results({ good: picture("GOOD TEXT"), refused: picture("REFUSED TEXT") })] })
+    expect(error).toBeUndefined()
+    expect(body.split("GOOD TEXT")).toHaveLength(2)
+    expect(body).not.toContain("REFUSED TEXT")
+    const replay = h.prompts().at(-1).params
+    expect([main, side]).not.toContain(replay.sessionId)
+    expect(replay.prompt.filter((block: any) => block.type === "image")).toHaveLength(1)
+    expect(h.saved()).toBe(main)
+  } finally { await h.dispose() }
+})
 
 for (const host of [false, true]) test(`a parallel turn that ended before its result keeps out of the saved conversation, host id=${host}`, async () => {
   const h = openTurns("v3", ["main", "side"])

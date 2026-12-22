@@ -58,7 +58,7 @@ import { subClientsChanged } from "./subclient-lifecycle"
 import { writeTrackedToolsFile } from "./client-tools"
 import { consumeLostPrompt, hasLostProcess, hasLostPrompt, watchPromptSend } from "./client-failure"
 import {
-  callOwner, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
+  callOwner, cancelledAlone, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
 } from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
@@ -2151,7 +2151,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           try {
             return await this.startFreshPrompt(
               {
-                ...options,
+                ...this.markCancelledResults(options, id => cancelledAlone(this.client, id)),
                 abortSignal: signal,
                 [forkedContinuation]: turn.detached,
                 [conversationOwner]: turn.conversationAffinity,
@@ -2351,12 +2351,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   // Check retirement before resuming so late host output cannot replace cancellation data.
-  private withoutCancelledResults(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions | undefined {
+  private withoutCancelledResults(
+    options: LanguageModelV3CallOptions,
+    isCancelled = (id: string, owned: (callId: string) => boolean): boolean => this.cancelledToolResult(id, owned)
+  ): LanguageModelV3CallOptions | undefined {
     let start = options.prompt.length
     while (start > 0 && (options.prompt[start - 1].role === "tool" || isToolMediaMessage(options.prompt, start - 1)))
       start--
     const trailing = this.extractToolResults(options.prompt.slice(start)), owned = this.ownedCalls(options)
-    if (trailing.length && trailing.every(result => this.cancelledToolResult(result.toolCallId, owned))) return
+    if (trailing.length && trailing.every(result => isCancelled(result.toolCallId, owned))) return
     const prompt: LanguageModelV3Prompt = []
     let changed = false, removedTool = false
     for (const [index, message] of options.prompt.entries()) {
@@ -2367,7 +2370,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const content = message.content.map(part => {
         // The media of a part replaced earlier is already gone; what follows belongs to later results.
         if (part.type !== "tool-result" || cancelledResultParts.has(part)) return part
-        if (!this.cancelledToolResult(part.toolCallId, owned)) return part
+        if (!isCancelled(part.toolCallId, owned)) return part
         changed = true; removedTool = true
         const replaced = { type: "tool-result" as const, toolCallId: part.toolCallId, toolName: part.toolName,
           output: { type: "error-text" as const, value: "Tool execution was cancelled" },
@@ -2378,6 +2381,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       prompt.push({ ...message, content })
     }
     return changed ? { ...options, prompt } : options
+  }
+
+  /** Replace cancelled results even when no other result is left. */
+  private markCancelledResults(
+    options: LanguageModelV3CallOptions,
+    isCancelled?: (callId: string) => boolean
+  ): LanguageModelV3CallOptions {
+    const marked = { ...options, prompt: [...options.prompt, lateResultsMessage([])] }
+    return { ...options, prompt: (this.withoutCancelledResults(marked, isCancelled) ?? marked).prompt.slice(0, -1) }
   }
 
   // -------------------------------------------------------------------------
@@ -3198,7 +3210,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         carry,
       })
       const saved = this.pendingTurns.get(sessionId)
-      if (saved) rememberCallOwner(this.client, saved.pendingToolCalls.keys(), this.ownerOf(saved))
+      if (saved) rememberCallOwner(this.client, saved.pendingToolCalls.keys(), { ...this.ownerOf(saved), sessionId })
       streamClosed = true
       // Settlement clears a call's arguments while earlier calls wait for the reader.
       for (const { call, args } of calls.map(call => ({ call, args: call.args }))) {
@@ -4146,6 +4158,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const continued: InternalCallOptions = {
       ...options,
       [forkedContinuation]: turn.detached,
+      [conversationOwner]: turn.conversationAffinity,
       headers: { ...options.headers, "x-session-affinity": turn.affinityId }
     }
     options = continued
@@ -4244,8 +4257,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     waitSignal.removeEventListener("abort", abortTurn)
     // A cancelled call must not reach Kiro through the follow-up or a replay either.
     if (engineFor(this.client).scopedTools) {
-      const marked = { ...options, prompt: [...options.prompt, lateResultsMessage([])] }
-      options = { ...options, prompt: (this.withoutCancelledResults(marked) ?? marked).prompt.slice(0, -1) }
+      options = this.markCancelledResults(options)
     }
     const kept = new Map(this.extractToolResults(options.prompt, turn.pendingToolCalls).map(r => [r.toolCallId, r.content]))
     const finished = toolResults.map(result => written.get(result.toolCallId) === false

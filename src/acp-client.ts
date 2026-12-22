@@ -38,7 +38,7 @@ import {
   processFailed,
   preserveLostPrompts
 } from "./client-failure"
-import { cancelLostTurns } from "./lost-turns"
+import { cancelLostTurns, noteRetiredCall } from "./lost-turns"
 import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./client-tools"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
@@ -711,7 +711,10 @@ export class ACPClient {
     // IPC server must start BEFORE setupAgentConfig so we have the port
     if (engineFor(this).scopedTools) this.retiredToolCalls ??= new Set<string>()
     const server: IPCServer = createIPCServer({ callMs: this.limits.callMs,
-      onToolCallCancelled: (callId: string) => this.options.onToolCallCancelled?.(callId),
+      onToolCallCancelled: (callId: string) => {
+        if (engineFor(this).scopedTools) noteRetiredCall(this, callId, id => this.sessionUsable(id, "prompt"))
+        this.options.onToolCallCancelled?.(callId)
+      },
       ...(engineFor(this).scopedTools ? {
         laneOwner: (sessionId: string) => {
           const entry = this.v3Sessions.get(sessionId), laneId = this.sessionBridgePaths.get(sessionId)

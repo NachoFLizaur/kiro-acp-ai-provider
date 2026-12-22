@@ -7,6 +7,7 @@ export interface CallOwner {
   affinityId?: string
   conversationAffinity?: string
   hostSessionId?: string
+  sessionId?: string
   /** Proof for conversations without any id. */
   anonymous?: { history?: ContinuationHistory; calls: ReadonlyMap<string, PendingToolCall> }
 }
@@ -26,7 +27,7 @@ export interface LostCall {
 const MAX_LOST_CALLS = 1_000
 const lostCalls = new WeakMap<object, Map<string, LostCall>>()
 const MAX_OWNED_CALLS = 4_000
-const callOwners = new WeakMap<object, Map<string, CallOwner>>()
+const callOwners = new WeakMap<object, Map<string, { conversation: CallOwner; cancelled?: boolean }>>()
 const batches = new WeakMap<LostTurn, { calls: Set<LostCall>; release?: () => void }>()
 
 function wait(calls: LostCall[], registry: TurnRegistry | undefined): void {
@@ -62,7 +63,7 @@ export function rememberLostTurn(
 ): void {
   const calls = lostCalls.get(owner) ?? new Map<string, LostCall>()
   lostCalls.set(owner, calls)
-  const ids = [...callIds].filter(id => !calls.has(id))
+  const ids = [...callIds].filter(id => !calls.has(id) && !cancelledAlone(owner, id))
   if (!ids.length) return
   const lost: LostTurn = { ...turn }
   const added = ids.map((id): LostCall => {
@@ -79,14 +80,25 @@ export function rememberLostTurn(
 }
 
 export function rememberCallOwner(owner: object, callIds: Iterable<string>, conversation: CallOwner): void {
-  const calls = callOwners.get(owner) ?? new Map<string, CallOwner>()
+  const calls = callOwners.get(owner) ?? new Map<string, { conversation: CallOwner; cancelled?: boolean }>()
   callOwners.set(owner, calls)
-  for (const id of callIds) calls.set(id, conversation)
+  for (const id of callIds) calls.set(id, { conversation })
   while (calls.size > MAX_OWNED_CALLS) calls.delete(calls.keys().next().value!)
 }
 
 export function callOwner(owner: object, callId: string): CallOwner | undefined {
-  return lostTurn(owner, callId)?.turn ?? callOwners.get(owner)?.get(callId)
+  return lostTurn(owner, callId)?.turn ?? callOwners.get(owner)?.get(callId)?.conversation
+}
+
+/** Tell a call that was cancelled while its session lives from one that ended with its session. */
+export function noteRetiredCall(owner: object, callId: string, usable: (sessionId: string) => boolean): void {
+  const call = callOwners.get(owner)?.get(callId), sessionId = call?.conversation.sessionId
+  // A closed bridge retires its calls just before it fails the session.
+  if (sessionId) queueMicrotask(() => { call.cancelled ||= usable(sessionId) })
+}
+
+export function cancelledAlone(owner: object, callId: string): boolean {
+  return callOwners.get(owner)?.get(callId)?.cancelled === true
 }
 
 export function lostTurn(owner: object, callId: string): LostCall | undefined {
