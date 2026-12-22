@@ -897,6 +897,8 @@ function imageFollowUpText(toolResults: HostToolResult[]): string {
   ].join("\n")
 }
 
+const lateResults = new WeakSet<LanguageModelV3Message>()
+
 function lateResultsMessage(toolResults: HostToolResult[]): Extract<LanguageModelV3Message, { role: "user" }> {
   if (!toolResults.length)
     return { role: "user", content: [{ type: "text", text: "Continue after the completed tool call." }] }
@@ -907,10 +909,12 @@ function lateResultsMessage(toolResults: HostToolResult[]): Extract<LanguageMode
     (images.length ? "The images they returned follow. " : "") +
       "Continue the task you were working on from where you left off. Do not start it over.",
   ].join("\n")
-  return { role: "user", content: [
-    { type: "text", text },
+  const message = { role: "user" as const, content: [
+    { type: "text" as const, text },
     ...images.map(b => ({ type: "file" as const, data: b.data!, mediaType: b.mimeType! })),
   ] }
+  lateResults.add(message)
+  return message
 }
 
 // ---------------------------------------------------------------------------
@@ -3569,6 +3573,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       throw error
     }
     const { session, created, replacedSessionId } = acquired
+    // A replay already shows these results after their calls.
+    if (created || reset) options = { ...options, prompt: options.prompt.filter(message => !lateResults.has(message)) }
+    const resultImages = recoveryImages.length ? recoveryImages : this.unansweredResultImages(options.prompt)
     try {
       if (
         engineFor(this.client).scopedTools &&
@@ -3615,7 +3622,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes)
       let deliversInstructions = false
       let promptBlocks: ContentBlock[]
-      let resultImages = recoveryImages
 
       // Loaded sessions already retain history in kiro-cli.
       const trailing = options.prompt.at(-1)
@@ -3636,7 +3642,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               )
         // Replay placeholders do not carry the current query's image bytes.
         const imageBlocks = userParts.filter((p) => p.type === "image")
-        if (resultImages.length === 0) resultImages = this.unansweredResultImages(options.prompt)
         const compositeText = formatConversationReplay(options.prompt, query, historyStart,
           { ...replayWindow, images: imageBlocks.length + resultImages.length })
         promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks, ...resultImages]
