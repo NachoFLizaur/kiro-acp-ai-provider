@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { ACPClient, KiroACPProvider, ACPSession, KiroACPProviderSettings } from "../../src/index"
 import type { LanguageModelV3, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { guardScript, type Fault } from "./guard"
@@ -107,6 +108,7 @@ export function bridgeCalls(h: Observations, client: ACPClient, sid: string): Br
 export class Harness {
   readonly root = process.env.KIRO_LIVE_ROOT!
   readonly cwd = join(this.root, "project")
+  bridge = fileURLToPath(new URL("../../dist/mcp-bridge.mjs", import.meta.url))
   readonly wire: Array<{ client: ACPClient; method: string; params: any }> = []
   readonly updates: Array<{ client: ACPClient; sessionId: string; update: any }> = []
   readonly sessions: Array<{ client: ACPClient; params: any; reply: any }> = []

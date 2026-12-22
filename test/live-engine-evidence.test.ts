@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { cases } from "../scripts/live/cases"
 import { Harness } from "../scripts/live/harness"
@@ -22,7 +22,7 @@ function fixture(args: string[] = [], handle: (message: any, proc: any) => boole
   process.env.KIRO_LIVE_ARGV = join(f.cwd, "argv.jsonl")
   mkdirSync(join(f.cwd, "project")); mkdirSync(process.env.TMPDIR)
   const h = new Harness({ ...parse(args), model: "model", effort: "medium" }, sdk), rows = spyOn(h as any, "rows").mockReturnValue([])
-  h.active = true; h.caseLimit = 2
+  h.active = true; h.caseLimit = 2; h.bridge = join(f.cwd, "packaged"); writeFileSync(join(f.cwd, "mcp-bridge.mjs"), ""); symlinkSync("mcp-bridge.mjs", h.bridge)
   f.handle((message, proc) => {
     if (message.method === "initialize") {
       const cwd = f.spawn.mock.calls.at(-1)![2]!.cwd as string, directory = statSync(cwd), parent = statSync(dirname(cwd))
@@ -92,6 +92,22 @@ for (const engine of ["v2", "v3"] as const) {
     await expect(run(h, "hostile-workspace")).rejects.toThrow("Kiro reported workspace configuration")
   })
 }
+
+test("hostile-workspace names what it observed", async () => {
+  expect(await run(fixture(["--engine", "v2"]).h, "hostile-workspace"))
+    .toBe("v2: no sign of the same-name agent, AGENTS.md, steering, skill or MCP server in Kiro's messages or the answer; no command ran; workspace .kiro unchanged")
+})
+
+test("hostile-workspace refuses a new empty directory in the workspace configuration", async () => {
+  const { h, f } = fixture(["--engine", "v3"], message => { if (message.method === "session/prompt") mkdirSync(join(f.cwd, "hostile/.kiro/added")) })
+  await expect(run(h, "hostile-workspace")).rejects.toThrow("changed")
+})
+
+test("hostile-workspace refuses a bridge that only has the packaged file's name", async () => {
+  const { h, f } = fixture(["--engine", "v3"]); mkdirSync(join(f.cwd, "dist")); writeFileSync(join(f.cwd, "dist/mcp-bridge.mjs"), "")
+  h.bridge = join(f.cwd, "dist/mcp-bridge.mjs")
+  await expect(run(h, "hostile-workspace")).rejects.toThrow("packaged bridge")
+})
 
 test("hostile-workspace requires the private v2 profile in the tested session's own reply", async () => {
   const { h } = fixture(["--engine", "v2"]), turn = h.turn.bind(h)

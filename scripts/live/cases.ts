@@ -260,7 +260,7 @@ export const cases: Case[] = [
         const walk = (path: string): string[] =>
           readdirSync(path, { withFileTypes: true })
             .sort((a, b) => a.name.localeCompare(b.name))
-            .flatMap(entry => entry.isDirectory() ? walk(join(path, entry.name)) : [`${join(path, entry.name)}:${readFileSync(join(path, entry.name)).toString("base64")}`])
+            .flatMap(entry => entry.isDirectory() ? [join(path, entry.name), ...walk(join(path, entry.name))] : [`${join(path, entry.name)}:${readFileSync(join(path, entry.name)).toString("base64")}`])
         return JSON.stringify(walk(join(cwd, ".kiro")))
       }
       const before = inventory(), launched = argv().length, provider = h.provider({ cwd }), client = provider.getClient()
@@ -291,11 +291,11 @@ export const cases: Case[] = [
         servers[0].name.startsWith(`${bridgeLabel}-tools-`) &&
         !servers[0].name.endsWith("hostile") &&
         args[args.indexOf("--cwd") + 1] === cwd &&
-        args[0].endsWith("/mcp-bridge.mjs") &&
-        outside(cwd, args[0]),
+        existsSync(args[0]) &&
+        realpathSync(args[0]) === realpathSync(h.bridge),
         "Workspace MCP reached native params or fixture cwd/prefix differs from the packaged bridge"
       )
-      return `${engine}: Kiro loaded none of same-name agent${engine === "v3" ? ", AGENTS.md, steering with its included file" : " and its hooks, AGENTS.md, steering"}, skill, MCP server; nothing written to the workspace .kiro`
+      return `${engine}: no sign of the same-name agent, AGENTS.md, steering${engine === "v3" ? ", its included file" : ""}, skill or MCP server in Kiro's messages or the answer; no command ran; workspace .kiro unchanged`
     } },
   { name: "models", prompts: 0, description: "Private prompt-free model discovery", async run(h) {
       const models = await h.sdk.listModels({ cwd: h.cwd, ...(h.options.engine ? { engine: h.options.engine } : {}) })

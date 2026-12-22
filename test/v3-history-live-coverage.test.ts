@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { cases } from "../scripts/live/cases"
 import { Harness, tools } from "../scripts/live/harness"
@@ -34,7 +34,7 @@ for (const name of ["startup", "mode", "unknown-replay", "compact", "clear", "ho
     mkdirSync(join(fixture.cwd, "project")); mkdirSync(process.env.TMPDIR)
     const h = new Harness({ ...parse(["--engine", "v3"]), model: "model", effort: "medium" }, sdk)
     const processRows = spyOn(h as any, "rows").mockReturnValue([])
-    h.active = true; h.caseLimit = 2
+    h.active = true; h.caseLimit = 2; h.bridge = join(fixture.cwd, "mcp-bridge.mjs"); writeFileSync(h.bridge, "")
     fixture.handle((message, proc) => {
       if (message.method === "initialize") {
         const launch = fixture.spawn.mock.calls.at(-1)!, cwd = launch[2]!.cwd as string
