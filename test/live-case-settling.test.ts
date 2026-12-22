@@ -16,8 +16,8 @@ function fixture() {
   const f = v3Harness(), names = ["KIRO_LIVE_ROOT", "KIRO_LIVE_REPORT", "KIRO_LIVE_ARGV", "TMPDIR"] as const, before = names.map(name => process.env[name])
   process.env.KIRO_LIVE_ROOT = f.cwd; process.env.KIRO_LIVE_REPORT = join(f.cwd, "report.json"); process.env.TMPDIR = join(f.cwd, "tmp"); process.env.KIRO_LIVE_ARGV = join(f.cwd, "argv.jsonl")
   mkdirSync(join(f.cwd, "project")); mkdirSync(process.env.TMPDIR)
-  const h = new Harness({ ...parse(["--engine", "v3"]), model: "model", effort: "medium", timeout: 60 }, sdk), rows = spyOn(h as any, "rows").mockReturnValue([]), settleMs = h.settleMs
-  h.settleMs = 60
+  const h = new Harness({ ...parse(["--engine", "v3"]), model: "model", effort: "medium", timeout: 10000 }, sdk), rows = spyOn(h as any, "rows").mockReturnValue([]), settleMs = h.settleMs
+  h.settleMs = 10000
   cleanups.push(async () => {
     try { await h.close().catch(() => {}) } finally {
       rows.mockRestore(); await f.dispose()
@@ -49,6 +49,7 @@ test("a finished turn of a failed case is dropped and an earlier one is kept", a
 
 test("a timed-out case is retired, aborted and stopped in that order before the next one starts", async () => {
   const { h, results } = fixture(), order: string[] = []
+  h.options.timeout = 60
   h.providers.add(provider(async () => { order.push("shutdown") }))
   await runCases(h, [
     item("slow", async () => {
@@ -68,6 +69,7 @@ for (const [name, arrange] of [
 ] as const)
   test(`${name} stops the remaining cases instead of overlapping them`, async () => {
     const { h, results } = fixture(); let ran = false
+    h.options.timeout = h.settleMs = 60
     await runCases(h, [item("stuck", async () => arrange(h)), item("second", async () => { ran = true; return "ok" }), item("third", async () => "ok")])
     expect(ran).toBe(false)
     expect(results()).toEqual(["stuck FAIL", "second FAIL", "third FAIL"])
@@ -77,11 +79,12 @@ for (const [name, arrange] of [
 
 test("a retired case cannot refill shared fixtures, start clients or keep a finished turn", async () => {
   const { h, results } = fixture(), refused: string[] = []
+  h.options.timeout = 60
   h.step = async () => ({ text: "", calls: [], errors: [], finish: { finishReason: { unified: "stop" } } as any })
   await runCases(h, [
     item("late", async () => {
       const spare = h.provider(), conversation = h.conversation("late", spare)
-      await new Promise<void>(done => h.context.getStore()!.abort.signal.addEventListener("abort", () => setTimeout(done, 20)))
+      await new Promise<void>(done => h.context.getStore()!.abort.signal.addEventListener("abort", () => setTimeout(done, 20))); h.options.timeout = 10000
       for (const [name, attempt] of [
         ["control", () => h.getControl()], ["baseline", () => h.getBaseline()], ["provider", async () => h.provider()], ["start", () => spare.getClient().start()], ["turn", () => h.turn(conversation)]
       ] as const) await attempt().catch(() => refused.push(name))

@@ -6,10 +6,11 @@ import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { cleanupScratch, stopGroup } from "../scripts/live/safety"
 
-// The copied runner loads this module as its built package; the worker leaves half a report and never finishes.
+// The copied runner loads this module as its built package after installing its own signal handlers; the worker leaves half a report and never finishes.
 const sdk = `
 import { execFile } from "node:child_process"
 import { writeFileSync } from "node:fs"
+process.once("SIGINT", () => writeFileSync(process.env.LIVE_TEST_ROOT + "/interrupted", ""))
 if (process.env.KIRO_LIVE_WORKER === "1") {
   writeFileSync(process.env.KIRO_LIVE_REPORT, '{"cases":[')
   await new Promise(done => setTimeout(done, 15000)); process.exit(1)
@@ -51,7 +52,7 @@ test("an interrupted run keeps its exit code and still writes a report when the 
 }, 20000)
 
 test("an interrupted login check ends before its scratch directory is removed", async () => {
-  const check = 'sleep 1; if [ -d "$TMPDIR" ]; then echo kept; else echo removed; fi > "$LIVE_TEST_ROOT/note"'
+  const check = 'until [ -e "$LIVE_TEST_ROOT/interrupted" ]; do sleep 0.05; done; sleep 0.3; if [ -d "$TMPDIR" ]; then echo kept; else echo removed; fi > "$LIVE_TEST_ROOT/note"'
   const result = await interrupted(check, scratch => existsSync(join(scratch, "argv.jsonl")), "SIGINT")
   expect(result).toMatchObject({ exit: 130, note: "kept", scratch: [], report: undefined })
 }, 20000)
