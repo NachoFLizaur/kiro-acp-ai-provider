@@ -1381,7 +1381,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (legacy) this.client.startedToolless = !path
       if (signal?.aborted) { if (path) this.client.removeSessionToolsFile(path); signal.throwIfAborted() }
       // Reselect after startup because default fallback can change the acquisition engine.
-      if (legacy) return this.acquireSession(tools, affinityId, signal, preferredSessionId, path)
+      if (legacy) return this.acquireSession(tools, affinityId, signal, preferredSessionId, path, fresh)
       if (path) this.ensureIpcPortInToolsFile(path)
       let replacedSessionId = !compatible && persisted ? persisted.kiroSessionId : undefined
       if (candidate && !sessionSuperseded(this.client, candidate)) {
@@ -3578,13 +3578,20 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const restartingProcess = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
     let beside = false
-    if (!reset && affinityId) {
+    const explicit = reset ? undefined : this.explicitSession(affinityId)
+    if (!reset && (affinityId || explicit)) {
       for (const turn of this.pendingTurns.values()) {
-        if (turn.affinityId === affinityId && !turn.settled) beside = true
+        if (turn.settled) continue
+        if (affinityId && turn.affinityId === affinityId || turn.sessionId === explicit) beside = true
       }
     }
     if (beside) {
-      options = { ...options, headers: { ...options.headers, "x-session-affinity": undefined } }
+      const separate: InternalCallOptions = {
+        ...options,
+        [forkedContinuation]: true,
+        headers: { ...options.headers, "x-session-affinity": undefined }
+      }
+      options = separate
     }
 
     const sessionAffinity = affinityFromOptions(options)

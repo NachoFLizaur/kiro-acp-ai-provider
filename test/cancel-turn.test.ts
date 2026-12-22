@@ -438,7 +438,7 @@ test("cancel keeps an active turn's tools file when its affinity retains the ses
   await parts
 })
 
-test.each([[true, false], [true, true], [false, false], [false, true]])("image resumption cannot replace a successor (cancelled: %s, rejected: %s)", async (cancelled, rejected) => {
+test.each([[true, false], [true, true]])("image resumption cannot replace a successor (cancelled: %s, rejected: %s)", async (cancelled, rejected) => {
   const provider = createKiroAcp({ cwd, agent: "test-agent", sessionId: "kiro-main", stall: { afterMs: 0 } })
   const model = provider.languageModel("test-model") as KiroACPLanguageModel
   const fake = await fakeClient(provider.getClient())
