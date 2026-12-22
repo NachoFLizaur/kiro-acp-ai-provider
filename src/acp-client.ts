@@ -1593,6 +1593,7 @@ export class ACPClient {
     })
   }
 
+  /** @internal */
   discardCancelledPrompt(sessionId: string): void {
     this.cancelSessionCalls(sessionId)
     this.rejectSessionRequests(sessionId, new KiroACPError("Prompt was cancelled", -1))
@@ -1805,7 +1806,8 @@ export class ACPClient {
       this.metadata.set(sessionId, { ...metadata, contextWindow: undefined })
   }
 
-  /** Wait for settled catalogue evidence so an unresolved model id cannot authorize a send. */
+  /** Wait for settled catalogue evidence so an unresolved model id cannot authorize a send.
+   * @internal */
   async waitForModelOption(sessionId: string, requestedModel?: string): Promise<void> {
     const config = engineFor(this).config
     if (!config) return
@@ -2134,7 +2136,8 @@ export class ACPClient {
     return this.metadata.get(sessionId)
   }
 
-  /** Read the reported context size from cached state. */
+  /** Read the reported context size from cached state.
+   * @internal */
   getContextWindow(sessionId: string): number | undefined {
     return this.metadata.get(sessionId)?.contextWindow
   }
@@ -2147,7 +2150,8 @@ export class ACPClient {
     return [...this.metadata.values()]
   }
 
-  /** Read the initialized process's advertised log; missing v3 paths disable stall hints. */
+  /** Read the initialized process's advertised log; missing v3 paths disable stall hints.
+   * @internal */
   getStallLog(): { path: string; format: "text" | "jsonl" } | undefined {
     return engineFor(this).stallLog(this.logDirectory)
   }
