@@ -55,6 +55,7 @@
     "test/failure-fixtures.test.ts",
     "test/exports.test.ts",
     "test/session-storage.test.ts",
+    "test/session-storage-files.test.ts",
     "test/ipc-server.test.ts",
     "test/lane-router.test.ts",
     "test/lane-cancellation.test.ts",
