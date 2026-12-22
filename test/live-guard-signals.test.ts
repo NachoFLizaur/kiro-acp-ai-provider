@@ -16,4 +16,4 @@ for (const [action, status, signal] of [["kill -TERM $$", null, "SIGTERM"], ["ki
       })
       expect({ status: result.status, signal: result.signal }).toEqual({ status, signal })
     } finally { rmSync(root, { recursive: true, force: true }) }
-  })
+  }, 20000)

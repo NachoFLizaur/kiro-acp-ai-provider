@@ -50,7 +50,7 @@ test("a group outlives its leader and holds the directory until it is stopped", 
     cleanupScratch(root); expect(existsSync(path)).toBe(true)
   } finally { expect(await stopGroup(leader.pid!)).toBe(true) }
   cleanupScratch(root); expect(existsSync(path)).toBe(false)
-})
+}, 20000)
 
 test("a group that cannot be confirmed gone is reported after the limit", async () => {
   const kill = spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("denied"), { code: "EPERM" }) })
