@@ -24,11 +24,13 @@ export interface V3SessionEntry {
   bridgeGeneration?: string
   configEntries?: number
   configBytes?: number
+  configSince?: number
 }
 
 export interface V3RegistrationTicket { overflow: boolean }
 
 export const V3_FORGOTTEN_SESSION_LIMIT = 1024
+const CONFIG_WINDOW_MS = 60_000
 export const V3_NOTIFICATION_LIMITS = Object.freeze({
   entries: 256,
   bytes: 1_048_576,
@@ -139,6 +141,12 @@ export class V3SessionRegistry {
     else if (event.kind === "mode") {
       if (event.modeId !== entry.modeId) this.fail(entry.sessionId, "foreign-mode")
     } else if (event.kind === "config") {
+      const now = Date.now()
+      // Kiro resends the whole catalogue on every switch, so the input budget covers a minute, not a lifetime.
+      if (entry.configSince === undefined || Math.abs(now - entry.configSince) >= CONFIG_WINDOW_MS) {
+        entry.configSince = now
+        entry.configEntries = entry.configBytes = 0
+      }
       // Count raw updates before projection so discarded fields cannot bypass input budgets.
       const entries = (entry.configEntries ?? 0) + Math.max(1, event.configOptions.length)
       let bytes: number
