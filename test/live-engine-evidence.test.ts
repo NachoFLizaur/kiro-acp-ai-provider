@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { cases } from "../scripts/live/cases"
-import { Harness } from "../scripts/live/harness"
+import { Harness, runCases } from "../scripts/live/harness"
 import { parse } from "../scripts/live/run"
 import { ACPClient } from "../src/acp-client"
 import * as sdk from "../src/index"
@@ -173,17 +173,29 @@ test("startup accepts a default fallback whose warning names its cause", async (
   expect(await run(fixture([], rejectV3).h, "startup")).toBe("default v2; startup confirmed; classified fallback")
 })
 
-async function fallbacks(rewrite?: (text: string) => string, arrange?: (h: Harness) => void) {
+type Answer = (message: any, proc: any) => boolean | void
+function faulty(answers: Record<string, Answer> = {}, plain: Answer = () => {}) {
   const { h, f } = fixture([], (message, proc) => {
-    if (message.method !== "initialize" || !proc.argv.includes("v3")) return
+    if (!proc.argv.includes("v3")) return
     const path = (f.spawn.mock.calls.at(-1)![2]!.env as any).PATH as string
-    if (path.includes("reject-trust")) proc.reply(message.id, { protocolVersion: 1, agentCapabilities: { loadSession: true } })
-    else if (path.includes("drop-inline")) proc.error(message.id, -32601, "Method not found")
-    else proc.reply(message.id, { protocolVersion: 1, agentCapabilities: {} })
-    return true
+    const fault = ["reject-trust", "drop-inline", "other"].find(name => path.includes(join(f.cwd, name)))
+    if (!fault) return plain(message, proc)
+    if (answers[fault]) return answers[fault](message, proc)
+    if (fault === "reject-trust" && message.method === "initialize") {
+      proc.stderr.write("error: unexpected argument '--workspace-trust' found\n"); proc.exit(2); return true
+    }
+    if (fault === "drop-inline" && message.method === "session/new") {
+      proc.notify("_kiro/tools/didChange", { sessionId: "session-dropped", tags: [{ tag: "read", source: "builtin" }] })
+      proc.reply(message.id, { sessionId: "session-dropped", modes: { currentModeId: "vibe" }, configOptions: [{ id: "mode", currentValue: "vibe" }] }); return true
+    }
+    if (fault === "other") return rejectV3(message, proc)
   })
+  return h
+}
+async function fallbacks(rewrite?: (text: string) => string, arrange?: (h: Harness) => void) {
+  const h = faulty()
   if (rewrite) { const observed = console.warn; console.warn = text => observed(rewrite(String(text))) }
-  const earlier = h.provider(); await earlier.getClient().start()
+  const earlier = h.provider({ env: h.faultEnvironment("other" as any) }); await earlier.getClient().start()
   expect(earlier.getClient().getEngineStatus().fallbackReason).toContain("loadSession missing")
   arrange?.(h)
   return run(h, "wrapper-fallback")
@@ -193,7 +205,7 @@ test("wrapper-fallback refuses a second warning printed by the last forced start
     const provider = h.provider.bind(h); let forced = 0
     h.provider = extra => {
       const created = provider(extra), client = created.getClient(), start = client.start.bind(client)
-      if (extra?.engine === "v3" && ++forced === 2) client.start = async () => { console.warn("Kiro v3 unavailable: again; using v2 instead."); return start() }
+      if (extra?.engine === "v3" && extra.env && ++forced === 2) client.start = async () => { console.warn("Kiro v3 unavailable: again; using v2 instead."); return start() }
       return created
     }
   })).rejects.toThrow("Fallback warning")
@@ -208,6 +220,22 @@ for (const [name, rewrite] of [
   test(`wrapper-fallback refuses an earlier warning with ${name}`, async () => {
     await expect(fallbacks(rewrite)).rejects.toThrow("Fallback warning")
   })
+
+for (const fault of ["reject-trust", "drop-inline"])
+  test(`wrapper-fallback refuses a fallback that ${fault} did not cause`, async () => {
+    const missing: Answer = (message, proc) => { if (message.method === "initialize") { proc.error(message.id, -32601, "Method not found"); return true } }
+    await expect(run(faulty({ [fault]: missing }), "wrapper-fallback")).rejects.toThrow("another cause")
+  })
+
+const crash: Answer = (message, proc) => { if (message.method === "initialize") { proc.exit(1); return true } }
+for (const name of ["cross-engine", "wrapper-no-v2", "wrapper-fallback"])
+  for (const [result, plain] of [["SKIP", rejectV3], ["FAIL", crash]] as const)
+    test(`${name} is ${result} when the unchanged Kiro ${result === "SKIP" ? "has no supported v3" : "crashes on v3"}`, async () => {
+      const h = faulty({}, plain); await runCases(h, [cases.find(c => c.name === name)!])
+      expect(h.report.cases[0]).toMatchObject({ result, prompts: 0 })
+      if (result === "SKIP") expect(h.report.cases[0]!.detail).toContain("loadSession missing")
+    })
+
 const compacted = (engine: string, proc: any, sessionId: string, state: string) => engine === "v2"
   ? proc.notify("_kiro.dev/compaction/status", { sessionId, status: { type: state }, summary: null })
   : proc.notify("session/update", { sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "summarization_completed", summarization: { status: state } } } } })

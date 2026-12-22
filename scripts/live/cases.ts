@@ -13,6 +13,12 @@ function outside(workspace: string, path: string): boolean {
 function requireV3(h: Harness, client: import("../../src/index").ACPClient): void {
   if (h.engine(client) !== "v3") skip("v3 check inconclusive: default startup fell back to v2")
 }
+// Skip only when the SDK itself refuses this Kiro's v3, so a v3 that breaks still fails the case.
+async function needV3(h: Harness): Promise<void> {
+  const provider = h.provider({ engine: "v3" })
+  try { await provider.getClient().start() } catch (error: any) { if (error?.data?.reason === "v3-unsupported") skip(error.message); throw error }
+  await provider.shutdown()
+}
 function fallbackWarning(h: Harness): void {
   const [warning] = h.fallbacks
   check(h.fallbacks.length === 1 && warning!.reason && warning!.text.includes(warning!.reason), "Fallback warning missing, repeated or without its own cause")
@@ -202,6 +208,7 @@ export const cases: Case[] = [
       return `Pending stream failed after kill; next tool turn completed; ${detail}`
     } },
   { name: "cross-engine", prompts: 0, description: "Prompt-free acquisition replaces foreign mappings across fallback and return", async run(h) {
+      await needV3(h)
       const affinity = `cross-${randomUUID()}`, first = h.provider({ engine: "v3" }), a = first(h.options.model) as any
       check(typeof a.acquireSession === "function", "Acquisition observation seam missing")
       const original = await a.acquireSession(tools, affinity); await first.shutdown()
@@ -219,11 +226,13 @@ export const cases: Case[] = [
       check(h.casePrompts === 0, "Cross-engine check sent a prompt"); return "Both directions replaced foreign mappings without prompts"
     } },
   { name: "wrapper-fallback", prompts: 0, description: "Reject trust flag and drop customAgents: default falls back, forced v3 refuses", async run(h) {
-      for (const fault of ["reject-trust", "drop-inline"] as const) {
+      await needV3(h)
+      for (const [fault, cause] of [["reject-trust", /^launch flags rejected: workspace trust rejected$/], ["drop-inline", /^inline agent ignored: /]] as const) {
         const env = h.faultEnvironment(fault), provider = h.provider({ engine: undefined, env }), client = provider.getClient()
         await client.start()
         const status = client.getEngineStatus()
         check(status.engine === "v2" && !!status.fallbackReason, "Wrapper did not classify and fall back")
+        check(cause.test(status.fallbackReason), `Fallback after ${fault} has another cause`)
         fallbackWarning(h)
         const forced = h.provider({ engine: "v3", env }); let error: any
         try { await forced.getClient().start() } catch (caught) { error = caught }
@@ -234,6 +243,7 @@ export const cases: Case[] = [
       return "Both incompatibilities fall back once; forced v3 refuses"
     } },
   { name: "wrapper-no-v2", prompts: 0, description: "Reject v2 value: v3 works and explicit v2 fails without flagless retry", async run(h) {
+      await needV3(h)
       const env = h.faultEnvironment("reject-v2"), provider = h.provider({ engine: undefined, env })
       await provider.getClient().start(); check(h.engine(provider.getClient()) === "v3", "v3 failed with v2 removed")
       const forced = h.provider({ engine: "v2", env }); let error: any
