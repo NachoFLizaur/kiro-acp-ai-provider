@@ -37,6 +37,8 @@ for (const [kind, change, swept] of [
   ["another machine with the same host name", { machine: "machine-b" }, false],
   ["another host name", { host: "host-b" }, false],
   ["an unreadable PID namespace", { namespace: undefined }, false],
+  ["an unreadable machine id", { machine: undefined }, false],
+  ["an empty machine id", { machine: "\n" }, false],
 ] as const) test.skipIf(process.platform === "win32")(`a profile whose process looks dead is swept only within its scope: ${kind}`, () => {
   dataHome()
   const facts = linux(), agent = createPrivateAgent({ name: "code" })
@@ -46,10 +48,10 @@ for (const [kind, change, swept] of [
   expect(fs.existsSync(agent.directory)).toBe(!swept)
 })
 
-test.skipIf(process.platform === "win32")("a profile created without a readable PID namespace is always retained", () => {
+for (const fact of ["namespace", "machine"] as const) test.skipIf(process.platform === "win32")(`a profile created without a readable ${fact} is always retained`, () => {
   dataHome()
   const facts = linux()
-  facts.namespace = undefined
+  facts[fact] = undefined
   const agent = createPrivateAgent({ name: "code" })
   cleanups.push(() => agent.cleanup())
   sweepPrivateAgents(dirname(agent.directory))

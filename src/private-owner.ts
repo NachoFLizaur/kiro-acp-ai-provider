@@ -8,8 +8,11 @@ import { checkDirectory } from "./private-directory"
 function ownerScope(): string | undefined {
   const facts = [hostname()]
   if (process.platform === "linux") {
-    try { facts.push(readFileSync("/etc/machine-id", "utf8").trim()) } catch { facts.push("") }
-    try { facts.push(readlinkSync("/proc/self/ns/pid")) } catch { return undefined }
+    try {
+      const machine = readFileSync("/etc/machine-id", "utf8").trim()
+      if (!machine) return undefined
+      facts.push(machine, readlinkSync("/proc/self/ns/pid"))
+    } catch { return undefined }
   }
   return createHash("sha256").update(JSON.stringify(facts)).digest("hex").slice(0, 16)
 }
