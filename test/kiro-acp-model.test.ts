@@ -2845,7 +2845,7 @@ describe("KiroACPLanguageModel", () => {
         ["inconclusive (whoami spawn failure)", Object.assign(new Error("spawn failed"), { code: "EACCES" }), undefined],
         ["not installed", WHOAMI_LOGGED_IN_LINE, Object.assign(new Error("kiro-cli missing"), { code: "ENOENT" })],
       ] as const) {
-        test(`-32603 stays a plain Error without the marker when ${status}`, async () => {
+        test(`-32603 keeps its code and data without the marker when ${status}`, async () => {
           for (const message of ["Backend stream aborted", ""]) {
             const error = await streamError(
               new KiroACPError(message, -32603, { requestId: "req-8" }),
@@ -2853,29 +2853,28 @@ describe("KiroACPLanguageModel", () => {
               version,
             )
 
-            expect(error).toBeInstanceOf(Error)
-            expect(error).not.toBeInstanceOf(KiroACPError)
+            expect(error).toBeInstanceOf(KiroACPError)
             expect((error as Error).message).toBe(message || "Kiro internal error (-32603)")
-            expect("data" in (error as object)).toBe(false)
+            expect(error).toMatchObject({ code: -32603, data: { requestId: "req-8" } })
             expect(isKiroNotLoggedInError(error)).toBe(false)
           }
         })
       }
 
-      test("other KiroACPError codes are re-wrapped without a marker even when whoami is logged out", async () => {
+      test("other KiroACPError codes stay unchanged, without a marker, even when whoami is logged out", async () => {
         const error = await streamError(
           new KiroACPError("Session not found", -32000, { reason: "something-else" }),
           '{"account":null}',
         )
 
-        expect(error).not.toBeInstanceOf(KiroACPError)
+        expect(error).toBeInstanceOf(KiroACPError)
+        expect(error).toMatchObject({ code: -32000, data: { reason: "something-else" } })
         expect((error as Error).message).toBe("Session not found")
         expect(isKiroNotLoggedInError(error)).toBe(false)
       })
 
-      test("the client's initialize-timeout error is still recognized by its wording after re-wrapping", async () => {
-        // Arrange / Act: the client raised its marked error; the stream boundary
-        // re-wraps everything but the corroborated -32603 case as a plain Error
+      test("the client's initialize-timeout error is still recognized by its wording alone", async () => {
+        // Arrange / Act: the client raised its marked error
         const error = await streamError(
           new KiroACPError("Not logged in. Run 'kiro-cli login' to authenticate.", -1, { reason: KIRO_NOT_LOGGED_IN_REASON }),
           '{"account":null}',

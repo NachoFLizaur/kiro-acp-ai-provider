@@ -486,8 +486,6 @@ function formatReasonSuffix(reason: string | undefined): string {
 // ---------------------------------------------------------------------------
 
 function buildStreamError(err: unknown, env?: Record<string, string>): Error {
-  if (err instanceof KiroACPError && (err.data as { reason?: unknown } | undefined)?.reason === "session-closed")
-    return err
   if (
     err instanceof KiroACPError &&
     (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON
@@ -517,8 +515,9 @@ function buildStreamError(err: unknown, env?: Record<string, string>): Error {
         { ...originalData, reason: KIRO_NOT_LOGGED_IN_REASON },
       )
     }
-    return new Error(err.message || `Kiro internal error (-32603)`)
+    return err.message ? err : new KiroACPError("Kiro internal error (-32603)", err.code, err.data)
   }
+  if (err instanceof KiroACPError || err instanceof KiroACPConnectionError) return err
   if (err instanceof Error) return new Error(err.message)
   return new Error(String(err))
 }
