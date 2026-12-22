@@ -7,6 +7,7 @@ import type { AffinityHashStore } from "./session-affinity"
 import { loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation } from "./session-storage"
 import { observeSubClients } from "./subclient-lifecycle"
 import { engineFor } from "./kiro-engine"
+import { firstValidWindow } from "./replay-budget"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -156,10 +157,11 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       client,
       sessionId: settings.sessionId,
       // Keep unknown windows absent; only v2 usage retains the 1M fallback.
-      contextWindow:
-        overrides?.contextWindow ??
-        settings.contextWindows?.[modelId] ??
+      contextWindow: firstValidWindow(
+        overrides?.contextWindow,
+        settings.contextWindows?.[modelId],
         settings.contextWindow,
+      ),
       // Explicit effort precedence: model override -> per-model setting -> provider.
       effort:
         overrides?.effort ??

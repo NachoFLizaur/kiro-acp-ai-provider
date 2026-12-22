@@ -25,10 +25,14 @@ export interface ReplayEntry {
 const DEFAULT_REPLAY_CHARS = 262_144
 const HISTORY_MARKER = "[Earlier conversation truncated.]"
 
-// Validate before rendering so unknown windows use a fixed cap rather than a usage estimate.
-function knownWindow(window: ReplayWindow): number | undefined {
-  return [window.contextWindow, window.reportedContextWindow].find(value =>
+/** Return the first usable window, so an invalid setting cannot hide a valid one behind it. */
+export function firstValidWindow(...windows: Array<number | undefined>): number | undefined {
+  return windows.find(value =>
     typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= Number.MAX_SAFE_INTEGER / 4)
+}
+
+function knownWindow(window: ReplayWindow): number | undefined {
+  return firstValidWindow(window.contextWindow, window.reportedContextWindow)
 }
 
 /** Estimate four characters per token for known windows, with a fixed cap otherwise. */
