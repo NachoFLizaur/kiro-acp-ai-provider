@@ -1302,6 +1302,8 @@ export class ACPClient {
     if (toolsFilePath && !previousPath && this.sessionUsable(sessionId, "prompt") && engineFor(this).scopedTools)
       await unloadSession(this, sessionId)
     const effectivePath = previousPath ?? toolsFilePath
+    const current = this.v3Sessions.get(sessionId)
+    if (current && current.status.kind !== "ready") throw new KiroModeError("registration-conflict")
     if (previousPath && toolsFilePath && previousPath !== toolsFilePath) {
       const bytes = readFileSync(toolsFilePath, "utf8")
       writeTrackedToolsFile(this, previousPath, bytes, this.sessionToolsFiles.has(previousPath))

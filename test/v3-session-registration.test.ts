@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { v3Harness } from "./v3-fixtures"
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
@@ -26,6 +28,41 @@ for (const operation of ["new", "load"]) test(`a session retired in the batch th
     expect(h.client.sessionUsable(sessionId, "prompt")).toBe(false)
     expect(h.processes[0]!.messages.filter(m => m.method === "session/close" && m.params.sessionId === sessionId)).toHaveLength(1)
   } finally { await h.dispose() }
+})
+
+test("a refused second load leaves the tools file of the first one untouched", async () => {
+  const h = v3Harness()
+  try {
+    await h.client.start()
+    const [own, first, second] = ["own", "first", "second"].map(name => {
+      const path = h.client.createSessionToolsFilePath(name)
+      writeFileSync(path, JSON.stringify({ tools: [{ name }] }))
+      return path
+    }) as [string, string, string]
+    const { sessionId } = await h.client.createSessionWithToolsPath(own)
+    const loading = h.client.loadSession(sessionId, first)
+    await expect(h.client.loadSession(sessionId, second)).rejects.toThrow("superseded")
+    expect(JSON.parse(readFileSync(own, "utf8")).tools).toEqual([{ name: "first" }])
+    await loading
+    expect(h.client.sessionUsable(sessionId, "tool")).toBe(true)
+  } finally { await h.dispose() }
+})
+
+test("a load whose tools file cannot be written leaves the session ready", async () => {
+  const h = v3Harness()
+  let rename: ReturnType<typeof spyOn> | undefined
+  try {
+    await h.client.start()
+    const own = h.client.createSessionToolsFilePath("own"), next = h.client.createSessionToolsFilePath("next")
+    writeFileSync(own, "{}"); writeFileSync(next, "{}")
+    const { sessionId } = await h.client.createSessionWithToolsPath(own)
+    rename = spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("disk full") })
+    await expect(h.client.loadSession(sessionId, next)).rejects.toThrow("disk full")
+    rename.mockRestore()
+    expect(h.client.sessionUsable(sessionId, "tool")).toBe(true)
+    await h.client.loadSession(sessionId, next)
+    expect(h.client.sessionUsable(sessionId, "tool")).toBe(true)
+  } finally { rename?.mockRestore(); await h.dispose() }
 })
 
 for (const operation of ["new", "load"]) test(`a session that became ready in output read before the process exited is returned: ${operation}`, async () => {
