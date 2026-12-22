@@ -2677,13 +2677,12 @@ export class ACPClient {
     }
   }
 
-  // Name only the error type because its message can repeat model output.
+  // Log nothing from the error because it can repeat model output.
   private callHost(name: string, run: () => void): void {
-    try { run() } catch (error) {
+    try { run() } catch {
       if (this.reportedCallbacks.has(name)) return
       this.reportedCallbacks.add(name)
-      const type = error instanceof Error ? error.name : typeof error
-      console.warn(`Kiro ${name} callback failed with ${type}; later failures are not reported.`)
+      console.warn(`Kiro ${name} callback failed; later failures are not reported.`)
     }
   }
 

@@ -21,7 +21,7 @@ async function session(engine: "v2" | "v3", options: Parameters<typeof v3Harness
   return { h, p: h.processes[0]!, sessionId, serverName, path, warnings }
 }
 
-const fail = () => { throw new TypeError("secret text") }
+const fail = () => { throw Object.assign(new TypeError("secret text"), { name: "secret name" }) }
 
 for (const engine of ["v2", "v3"] as const) {
   test(`${engine}: a throwing update callback is reported and later updates and the reply arrive`, async () => {
@@ -39,8 +39,9 @@ for (const engine of ["v2", "v3"] as const) {
     expect((await deadline(prompt)).stopReason).toBe("end_turn")
     expect(seen).toEqual(["one", "two"])
     expect(onUpdate).toHaveBeenCalledTimes(2)
-    expect(warnings().filter(line => line.includes("TypeError"))).toHaveLength(2)
-    expect(warnings().join()).not.toContain("secret text")
+    expect(warnings()).toEqual(expect.arrayContaining(["onUpdate", "prompt onUpdate"].map(name =>
+      `Kiro ${name} callback failed; later failures are not reported.`)))
+    expect(warnings().join()).not.toMatch(/secret/)
   })
 
   test(`${engine}: a throwing extension or steering callback does not stop later messages`, async () => {
