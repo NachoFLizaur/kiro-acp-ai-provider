@@ -3945,6 +3945,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   // Kiro can load a session that never got a prompt, and a retry would then omit the history.
   private async discardUnsentSession(sessionId: string, affinityId: string | undefined): Promise<void> {
+    const requested = this.config.sessionId
+    if (requested && refusedSession(this.client, requested)?.replacement === sessionId)
+      rememberRefusal(this.client, requested)
     if (engineFor(this.client).scopedTools)
       return retireSession(this.client, sessionId, { affinityId, keepTurn: false })
     if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId)
