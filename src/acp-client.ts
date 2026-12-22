@@ -434,6 +434,7 @@ export class ACPClient {
   private running = false
   private draining = false
   private closingSessions = false
+  private endedToolsFiles?: string[]
   startedToolless = false
   private stderrBuffer = ""
   private toolsFilePath: string | null = null
@@ -897,6 +898,7 @@ export class ACPClient {
     this.running = true
     this.draining = false
     this.closingSessions = false
+    this.endedToolsFiles = undefined
 
     proc.stderr?.on("data", (chunk: Buffer) => {
       evidence.stderr(chunk)
@@ -913,6 +915,7 @@ export class ACPClient {
     proc.on("exit", (code, signal) => {
       evidence.exit(code, signal)
       if (this.process !== proc) return
+      this.endedToolsFiles ??= this.currentToolsFiles()
       const unexpected = this.running
       const cancelled = this.rejectCancelledPrompts()
       if (unexpected) processFailed(this, true, cancelled)
@@ -1149,6 +1152,7 @@ export class ACPClient {
     this.running = false
     this.draining = false
     this.rejectCancelledPrompts()
+    const toolsFiles = this.currentToolsFiles()
     const teardown = this.agentTeardown = (async () => {
       await previous
       const proc = this.process
@@ -1158,7 +1162,7 @@ export class ACPClient {
         await this.stopIPCServer()
         return
       }
-      await this.releaseResources()
+      await this.releaseResources(toolsFiles)
     })()
     await teardown
   }
@@ -1245,13 +1249,19 @@ export class ACPClient {
     return false
   }
 
+  // Taken when a process ends or is stopped: a file written later belongs to a request for the next one.
+  private currentToolsFiles(): string[] {
+    if (this.toolsFilePath) this.sessionToolsFiles.add(this.toolsFilePath)
+    return [...this.sessionToolsFiles]
+  }
+
   /**
    * Release every resource this client may hold, regardless of whether the
    * child process is (or ever was) running. Safe to call repeatedly: every
    * step checks for and clears its own state, and every step is guarded so a
    * failure in one cannot prevent the others from running.
    */
-  private async releaseResources(): Promise<void> {
+  private async releaseResources(toolsFiles = this.endedToolsFiles ?? this.currentToolsFiles()): Promise<void> {
     this.startupReady = false
     const processDirectory = this.privateProcessDirectory
     this.privateProcessDirectory = undefined
@@ -1301,9 +1311,9 @@ export class ACPClient {
 
     await this.stopIPCServer()
 
-    if (this.toolsFilePath) this.sessionToolsFiles.add(this.toolsFilePath)
     this.toolsFilePath = null
-    for (const filePath of [...this.sessionToolsFiles]) removeTrackedToolsFile(this, filePath)
+    this.endedToolsFiles = undefined
+    for (const filePath of toolsFiles) if (this.sessionToolsFiles.has(filePath)) removeTrackedToolsFile(this, filePath)
 
     privateAgent?.cleanup()
     sessionDirectory?.cleanup()
@@ -1438,11 +1448,11 @@ export class ACPClient {
     }
     this.pending.clear()
     const proc = this.process
-    const previous = this.agentTeardown
+    const previous = this.agentTeardown, toolsFiles = this.currentToolsFiles()
     this.agentTeardown = (async () => {
       await previous
       if (!proc || await this.terminateProcess(proc, false))
-        await preserveLostPrompts(this, () => this.releaseResources())
+        await preserveLostPrompts(this, () => this.releaseResources(toolsFiles))
       else await this.stopIPCServer()
     })()
     return error
@@ -2656,6 +2666,7 @@ export class ACPClient {
 
   private failInputTransport(error: KiroACPConnectionError): void {
     processFailed(this, true, this.pendingPrompts())
+    this.endedToolsFiles ??= this.currentToolsFiles()
     this.running = false
     this.v3StartupReady = false
     for (const pending of this.pending.values()) {
