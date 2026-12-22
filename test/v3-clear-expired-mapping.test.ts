@@ -1,0 +1,86 @@
+import { expect, spyOn, test } from "bun:test"
+import * as fs from "node:fs"
+import { KiroACPLanguageModel } from "../src/kiro-acp-model"
+import { getSessionFilePath, loadPersistedSession, persistSession } from "../src/session-storage"
+import { rememberSessionMapping, sessionMappingKeys } from "../src/v3-turn-recovery"
+import { v3Harness } from "./v3-fixtures"
+
+const tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
+const headers = { "x-session-affinity": "conversation" }
+const old: any[] = [{ role: "user", content: [{ type: "text", text: "OLD HISTORY" }] }, { role: "assistant", content: [{ type: "text", text: "OLD ANSWER" }] }]
+
+function failWrites(target: string) {
+  const rename = fs.renameSync
+  return spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (to === target) throw new Error("disk full")
+    rename(from, to)
+  })
+}
+
+for (const restarted of [false, true]) test(`clearing an idle conversation after its mapping expired excludes the old history, restarted=${restarted}`, async () => {
+  const h = v3Harness()
+  let clone: ReturnType<typeof h.client.clone> | undefined
+  try {
+    const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
+    for await (const _ of (await model.doStream({ tools, headers, prompt: [old[0]] })).stream) {}
+    const path = getSessionFilePath(h.cwd, "conversation"), previous = loadPersistedSession(h.cwd, "conversation")!.kiroSessionId
+    for (const file of [path, path.replace(/\.json$/, ".prompt.json")]) if (fs.existsSync(file))
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), lastUsed: Date.now() - 25 * 60 * 60 * 1000 }))
+    expect((await h.client.executeCommand(previous, "clear")).success).toBe(true)
+    if (restarted) { await h.client.stop(); clone = h.client.clone() }
+    const next = new KiroACPLanguageModel("model", { client: clone ?? h.client, stall: { afterMs: 0 } })
+    const result = await next.doStream({ tools, headers, prompt: [...old, { role: "user", content: [{ type: "text", text: "NEW QUESTION" }] }] })
+    for await (const part of result.stream) expect(part.type).not.toBe("error")
+    expect(result.request?.body).toContain("NEW QUESTION")
+    expect(result.request?.body).not.toContain("OLD HISTORY")
+    expect(result.request?.body).not.toContain("OLD ANSWER")
+  } finally { await clone?.stop(); await h.dispose() }
+})
+
+test("a clear that cannot be saved fails and keeps the old session in use", async () => {
+  const replaced: unknown[] = [], h = v3Harness({ onSessionReplaced: (...args) => { replaced.push(args) } })
+  let writes: ReturnType<typeof failWrites> | undefined
+  try {
+    const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
+    for await (const _ of (await model.doStream({ tools, headers, prompt: [old[0]] })).stream) {}
+    const previous = loadPersistedSession(h.cwd, "conversation")!.kiroSessionId
+    writes = failWrites(getSessionFilePath(h.cwd, "conversation"))
+    const result = await h.client.executeCommand(previous, "clear")
+    writes.mockRestore()
+    expect(result.success).toBe(false)
+    expect(result.message).toContain("conversation")
+    expect(replaced).toEqual([])
+    expect(h.client.getSessionReplacement(previous)).toBe(previous)
+    expect(sessionMappingKeys(h.client, previous)).toEqual(["conversation"])
+    expect(h.processes[0]!.messages.some(m => m.method === "session/close" && m.params.sessionId === previous)).toBe(false)
+    expect(await h.client.prompt({ sessionId: previous, prompt: [], onUpdate() {} })).toEqual({ stopReason: "end_turn" })
+    expect((await h.client.executeCommand(previous, "clear")).success).toBe(true)
+    expect(loadPersistedSession(h.cwd, "conversation")?.kiroSessionId).not.toBe(previous)
+  } finally { writes?.mockRestore(); await h.dispose() }
+})
+
+test("a partly saved clear names the rebound conversations and keeps both sessions usable", async () => {
+  const replaced: unknown[][] = [], h = v3Harness({ onSessionReplaced: (...args) => { replaced.push(args) } })
+  let writes: ReturnType<typeof failWrites> | undefined
+  try {
+    await h.client.start()
+    const { sessionId: previous } = await h.client.createSession()
+    for (const key of ["saved", "stuck"]) {
+      persistSession(h.cwd, previous, key, undefined, "v3")
+      rememberSessionMapping(h.client, previous, key)
+    }
+    writes = failWrites(getSessionFilePath(h.cwd, "stuck"))
+    const result = await h.client.executeCommand(previous, "clear")
+    writes.mockRestore()
+    const replacement = loadPersistedSession(h.cwd, "saved")!.kiroSessionId
+    expect(replacement).not.toBe(previous)
+    expect(loadPersistedSession(h.cwd, "stuck")?.kiroSessionId).toBe(previous)
+    expect(result.success).toBe(false)
+    for (const name of ["stuck", "saved", replacement]) expect(result.message).toContain(name)
+    expect(replaced).toEqual([[previous, replacement, ["saved"]]])
+    expect(h.client.getSessionReplacement(previous)).toBe(previous)
+    expect(sessionMappingKeys(h.client, replacement)).toEqual(["saved"])
+    for (const sessionId of [previous, replacement])
+      expect(await h.client.prompt({ sessionId, prompt: [], onUpdate() {} })).toEqual({ stopReason: "end_turn" })
+  } finally { writes?.mockRestore(); await h.dispose() }
+})

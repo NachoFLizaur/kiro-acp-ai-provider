@@ -2008,14 +2008,21 @@ export class ACPClient {
       }
       replacement = session!.sessionId
       this.clearingSessions.add(replacement)
+      const failed: string[] = []
       const changed = replacePersistedSessions(
         this.options.cwd,
         previous,
         replacement,
         inlineAgentId(this.options),
-        affinities
+        affinities,
+        failed
       )
       for (const affinity of changed) rememberSessionMapping(this, replacement, affinity)
+      if (failed.length) {
+        if (changed.length) try { this.options.onSessionReplaced?.(previous, replacement, changed) } catch {}
+        const rebound = changed.length ? `; already cleared, now on session ${replacement}: ${changed.join(", ")}` : ""
+        return { success: false, message: `Could not save the cleared session for: ${failed.join(", ")}${rebound}` }
+      }
       for (const [id, current] of this.sessionReplacements)
         if (current === previous) this.sessionReplacements.set(id, replacement)
       this.sessionReplacements.set(previous, replacement)
