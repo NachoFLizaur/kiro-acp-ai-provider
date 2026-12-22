@@ -2,6 +2,11 @@ import { expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import { activeCallFixture, deadline, mcpProcess } from "./v3-call-fixture"
 
+// Shorter than the bridge's 5 s limit for its cancellation request, so that limit cannot pass for a cancellation.
+const CANCEL_MS = 4000
+// The host is told before the bridge exits, and exiting with an open file watcher can take seconds under Bun.
+const EXIT_MS = 20_000
+
 for (const action of ["stdin EOF", "SIGKILL"]) test(`${action} cancels the real bridge's host request and fails its owned session`, async () => {
   const h = await activeCallFixture(), bridge = mcpProcess(h.path)
   const events: string[] = []
@@ -19,8 +24,8 @@ for (const action of ["stdin EOF", "SIGKILL"]) test(`${action} cancels the real 
     read = spyOn(fs, "readFileSync").mockImplementation((() => { reads++; throw new Error("Unexpected filesystem read") }) as any)
     if (action === "stdin EOF") bridge.proc.stdin.end()
     else bridge.proc.kill("SIGKILL")
-    await deadline(notification)
-    const error = await deadline(prompt)
+    await deadline(notification, CANCEL_MS)
+    const error = await deadline(prompt, CANCEL_MS)
     read.mockRestore(); read = undefined
     expect(error.modeCause).toBe("bridge-disconnected")
     expect(reads).toBe(0)
@@ -29,9 +34,9 @@ for (const action of ["stdin EOF", "SIGKILL"]) test(`${action} cancels the real 
     expect(events).toEqual([callId])
     expect(h.client.getResidentSession(h.session.sessionId)).toBeUndefined()
     h.server.resolveToolResult({ callId, result: "LATE_SECRET", isError: true })
-    await deadline(bridge.proc.exited)
+    await deadline(bridge.proc.exited, EXIT_MS)
   } finally { read?.mockRestore(); await bridge.dispose(); await h.dispose(); await prompt }
-})
+}, 40_000)
 
 test("a marked MCP cancellation retires only its call without failing the session", async () => {
   const h = await activeCallFixture(), bridge = mcpProcess(h.path)
