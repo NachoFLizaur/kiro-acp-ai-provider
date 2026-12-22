@@ -696,6 +696,21 @@ function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(p
   }
 }
 
+// A host may keep a result in the assistant message of its call.
+function separateResults(message: LanguageModelV3Message): LanguageModelV3Message[] {
+  if (message.role !== "assistant" || !message.content.some(part => part.type === "tool-result")) return [message]
+  const messages: LanguageModelV3Message[] = []
+  for (const part of message.content) {
+    const last = messages.at(-1)
+    if (part.type === "tool-result") {
+      if (last?.role === "tool") last.content.push(part)
+      else messages.push({ role: "tool", content: [part] })
+    } else if (last?.role === "assistant") last.content.push(part)
+    else messages.push({ role: "assistant", content: [part] })
+  }
+  return messages
+}
+
 /** Pair ids and names before replay so unmatched calls cannot prompt for duplicate execution. */
 export function formatConversationReplay(
   prompt: LanguageModelV3Prompt,
@@ -745,7 +760,8 @@ export function formatConversationReplay(
       historyStart = index
   }
 
-  for (const [index, message] of prompt.entries()) {
+  const separated = prompt.flatMap((message, index) => separateResults(message).map(part => [index, part] as const))
+  for (const [index, message] of separated) {
     if (message.role === "system") {
       systemParts.push(message.content)
       continue
