@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 
 /** An abort rejects without starting a worker, but only once the login check has settled or `settleMs` has passed: the check cannot be cancelled and has its own 20 s limit. */
@@ -29,8 +29,14 @@ export async function stopGroup(group: number, waitMs = 5000): Promise<boolean> 
   }
 }
 
+function checkParent(parent: string): void {
+  const { mode } = statSync(parent)
+  if (mode & 0o022 && !(mode & 0o1000)) throw new Error(`Other users can replace files in ${parent}, which is writable without the sticky bit; set TMPDIR to a private directory`)
+}
+
 /** Publish only after owner creation. Cleanup ignores unpublished staging names, so another runner cannot collect pending login work. */
 export function createScratch(parent: string): string {
+  checkParent(parent)
   const staging = mkdtempSync(join(parent, ".kiro-live-"))
   try {
     chmodSync(staging, 0o700)
@@ -61,6 +67,7 @@ function gone(target: number): boolean {
 
 /** Delete only own directories whose runner and marked worker group are both confirmed dead; anything unclear stays. Dry runs skip cleanup. */
 export function cleanupScratch(parent: string): void {
+  checkParent(parent)
   for (const name of readdirSync(parent)) {
     if (!name.startsWith("kiro-live-")) continue
     const path = join(parent, name)

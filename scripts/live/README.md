@@ -56,7 +56,7 @@ Because HOME is unchanged, Kiro also loads your global settings, agents and stee
 
 The parent hashes `~/.kiro/settings/*.json` and the `~/.kiro/agents` tree before guarded whoami and after cleanup. Links are hashed as links, not followed. Changes fail; no real file is restored or overwritten. This is detection, not a sandbox for account or CLI writes.
 
-Scratch ownership is written in a hidden staging directory before atomic publication. While the login check or the worker may still use the directory, a file named `active` in it says so: `preflight`, `launching`, or the worker's process-group id. It is removed only when the login check has settled or no process of that group is left.
+The runner refuses a temporary directory that other users can write to without the sticky bit. Scratch ownership is written in a hidden staging directory before atomic publication. While the login check or the worker may still use the directory, a file named `active` in it says so: `preflight`, `launching`, or the worker's process-group id. It is removed only when the login check has settled or no process of that group is left.
 
 The runner removes its own scratch only without that file. An interrupt during the login check waits up to 25 seconds for it, because it cannot be cancelled; an interrupt or a watchdog stop during the checks kills the worker group and waits for it to be gone. If either does not end in time, the runner keeps the directory, prints its path, reports settings and agents as not verified, and exits. An interrupt or a watchdog stop has its own FAIL row in the report. The exit code after an interrupt is 130 (SIGINT) or 143 (SIGTERM).
 

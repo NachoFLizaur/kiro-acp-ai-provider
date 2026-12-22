@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { spawn, spawnSync } from "node:child_process"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import { checkLogin, cleanupScratch, clearActive, markActive, releaseScratch, stopGroup } from "../scripts/live/safety"
+import { checkLogin, cleanupScratch, clearActive, createScratch, markActive, releaseScratch, stopGroup } from "../scripts/live/safety"
 
 const deadPid = "2147483647"
 let root = ""
@@ -87,3 +87,15 @@ test("the runner removes its own directory only after the marker is cleared", ()
   expect(releaseScratch(path)).toBe(false); expect(existsSync(path)).toBe(true)
   clearActive(path); expect(releaseScratch(path)).toBe(true); expect(existsSync(path)).toBe(false)
 })
+
+for (const [mode, accepted] of [[0o777, false], [0o770, false], [0o1777, true], [0o700, true], [0o755, true]] as const)
+  test(`a temporary directory with mode ${mode.toString(8)} is ${accepted ? "used" : "refused before the sweep and before new scratch"}`, () => {
+    const stale = abandoned("stale"); chmodSync(root, mode)
+    if (accepted) {
+      cleanupScratch(root); expect(existsSync(stale)).toBe(false)
+      expect(existsSync(createScratch(root))).toBe(true)
+    } else {
+      expect(() => cleanupScratch(root)).toThrow("without the sticky bit"); expect(existsSync(stale)).toBe(true)
+      expect(() => createScratch(root)).toThrow("without the sticky bit"); expect(readdirSync(root)).toEqual(["kiro-live-stale"])
+    }
+  })
