@@ -2788,8 +2788,8 @@ export class ACPClient {
       typeof serverName === "string" &&
       this.sessionMcpEntries.get(sessionId)?.some(server => server.name === serverName)
     if (!question && sessionId && this.v3Sessions.isReady(sessionId) && !bound) {
-      this.invalidateSession(sessionId, "foreign-permission")
       this.sendResponse(id, deny)
+      this.invalidateSession(sessionId, "foreign-permission")
       return
     }
     // Recheck readiness and bridge identity around policy dispatch so uncertainty never approves.
