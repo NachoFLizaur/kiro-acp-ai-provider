@@ -2287,7 +2287,7 @@ export class ACPClient {
    * Fires after mode switches and tool list updates.
    *
    * If `expectedTools` is provided, waits until all are present.
-   * Resolves with current tools on timeout.
+   * Resolves with current tools on timeout. Rejects on v3; use `waitForSessionTools` there.
    */
   waitForToolsReady(options?: {
     timeoutMs?: number
@@ -2364,14 +2364,10 @@ export class ACPClient {
 
     if (ready(this.sessionTools.get(sessionId))) return Promise.resolve(true)
 
-    return new Promise<boolean>((resolve, reject) => {
+    return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         this.removeToolsReadyListener(handler)
-        if (engineFor(this).scopedTools) {
-          const error = new KiroModeError("readiness-timeout")
-          this.invalidateSession(sessionId, error.modeCause)
-          reject(error)
-        } else resolve(false)
+        resolve(false)
       }, timeoutMs)
 
       const handler = (tools: AvailableTool[], toolsSessionId?: string): void => {
