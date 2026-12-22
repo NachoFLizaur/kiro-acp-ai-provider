@@ -59,6 +59,7 @@ import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLock } from "./conversation-lock"
+import { anyAbortSignal } from "./abort-signals"
 import {
   observeSessionRetirement,
   rememberSessionMapping,
@@ -1968,9 +1969,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (turn.failure || !usable) {
           this.pendingTurns.delete(pending.sessionId)
           await retireSession(this.client, pending.sessionId, { affinityId: turn.affinityId, keepTurn: false })
-          const signal = options.abortSignal
-            ? AbortSignal.any([options.abortSignal, turn.promptAbort.signal])
-            : turn.promptAbort.signal
+          const signal = anyAbortSignal(options.abortSignal, turn.promptAbort.signal)
           try {
             return await this.startFreshPrompt(
               {
@@ -1988,9 +1987,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (turn.settled) {
           this.pendingTurns.delete(pending.sessionId)
           if (turn.settled.stopReason !== "cancelled")
-            await this.deliverToolResults(this.unseenResults(options.prompt, turn), options.abortSignal
-              ? AbortSignal.any([options.abortSignal, turn.promptAbort.signal])
-              : turn.promptAbort.signal)
+            await this.deliverToolResults(
+              this.unseenResults(options.prompt, turn), anyAbortSignal(options.abortSignal, turn.promptAbort.signal))
           this.config.turns?.release(turn.promptAbort)
           if (turn.settled.stopReason !== "cancelled") {
             if (this.discardedTurns.has(turn.promptAbort)) return this.cancelledStreamResult()
@@ -3742,7 +3740,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
       return
     }
-    const signal = options.abortSignal ? AbortSignal.any([options.abortSignal, abort.signal]) : abort.signal
+    const signal = anyAbortSignal(options.abortSignal, abort.signal)
     const host = hostSessionFromOptions(options)
     const key = affinity
       ? `affinity:${affinity}`
@@ -3864,9 +3862,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.config.turns?.track(promptAbort, host, () => {
         this.discardedTurns.add(promptAbort)
       })
-    const waitSignal = options.abortSignal
-      ? AbortSignal.any([options.abortSignal, promptAbort.signal])
-      : promptAbort.signal
+    const waitSignal = anyAbortSignal(options.abortSignal, promptAbort.signal)
     const abortTurn = () => turn.promptAbort.abort()
     waitSignal.addEventListener("abort", abortTurn, { once: true })
     if (waitSignal.aborted) abortTurn()
@@ -3936,9 +3932,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (engineFor(this.client).scopedTools && !this.client.sessionUsable(sessionId, "prompt")) {
       await retireSession(this.client, sessionId, { affinityId: turn.affinityId })
       this.steeringLedger.reset(steeringKey)
-      const signal = options.abortSignal
-        ? AbortSignal.any([options.abortSignal, promptAbort.signal])
-        : promptAbort.signal
+      const signal = anyAbortSignal(options.abortSignal, promptAbort.signal)
       try { return await this.startFreshPrompt({ ...options, abortSignal: signal }, true, undefined, 1, imagesOf(toolResults)) }
       catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
       finally { this.config.turns?.release(promptAbort) }
