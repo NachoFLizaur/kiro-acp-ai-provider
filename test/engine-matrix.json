@@ -1,5 +1,6 @@
 {
   "files": [
+    "test/generate-failed-prompt.test.ts",
     "test/ipc-request-size-limit.test.ts",
     "test/ipc-body-lifetime.test.ts",
     "test/pending-argument-budget.test.ts",

@@ -4541,6 +4541,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let finishReason: LanguageModelV3FinishReason = { unified: "other", raw: undefined }
     let usage: LanguageModelV3Usage = emptyUsage()
     let providerMetadata: SharedV3ProviderMetadata | undefined
+    let failure: { error: unknown } | undefined
 
     // Mirror the stream's part-level provider metadata (credits dual
     // emission) onto the corresponding result content parts.
@@ -4619,8 +4620,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           usage = value.usage
           providerMetadata = value.providerMetadata
           break
+
+        case "error":
+          failure ??= { error: value.error }
+          break
       }
     }
+    reader.releaseLock()
+    if (failure) throw options.abortSignal?.aborted ? options.abortSignal.reason : failure.error
 
     flushText()
     flushReasoning()
