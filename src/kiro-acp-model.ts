@@ -1175,6 +1175,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string; restore?: () => void }> {
     if (engineFor(this.client).scopedTools)
       return this.acquireV3Session(tools, affinityId, signal, preferredSessionId, !!fresh)
+    const created: { path?: string } = {}
+    try { return await this.acquireLegacySession(tools, affinityId, preparedToolsPath, fresh, created) }
+    catch (error) {
+      if (created.path) this.client.removeSessionToolsFile(created.path)
+      throw error
+    }
+  }
+
+  private async acquireLegacySession(
+    tools: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool> | undefined,
+    affinityId: string | undefined,
+    preparedToolsPath: string | undefined,
+    fresh: boolean | "reset",
+    created: { path?: string },
+  ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined = preparedToolsPath
@@ -1189,7 +1204,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const previousPath = previousId ? this.client.getSessionToolsFilePath(previousId) : undefined
     if ((tools && tools.length > 0) || previousPath || preparedToolsPath) {
       const streamId = randomBytes(4).toString("hex")
-      toolsFilePath = previousPath ?? preparedToolsPath ?? this.client.createSessionToolsFilePath(streamId)
+      toolsFilePath = previousPath ?? preparedToolsPath ??
+        (created.path = this.client.createSessionToolsFilePath(streamId))
       toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation)
     }
 
