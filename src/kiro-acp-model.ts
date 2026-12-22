@@ -3297,12 +3297,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           ) {
             await retireSession(this.client, sessionId, { affinityId })
           }
-          const permissionFailure = err instanceof KiroModeError && err.modeCause === "foreign-permission"
           if (
             !streamClosed &&
             params.recoverPrompt &&
             !promptAbort.signal.aborted &&
-            (permissionFailure || params.recoverAfterOutput || !textStarted && !reasoningStarted)) {
+            (err instanceof KiroModeError || params.recoverAfterOutput || !textStarted && !reasoningStarted)) {
             try {
               const partial = recoveryText
                 ? `${recoveryTextTruncated ? "[Earlier partial response truncated.]\n" : ""}${recoveryText}`
