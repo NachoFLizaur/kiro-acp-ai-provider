@@ -87,6 +87,7 @@
     "test/output-backlog-gaps.test.ts",
     "test/frame-reader-batch-end.test.ts",
     "test/lane-call-binding.test.ts",
+    "test/lane-long-call-binding.test.ts",
     "test/withdrawn-call-arguments.test.ts",
     "test/provider-restoration-eligibility.test.ts"
   ],

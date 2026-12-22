@@ -193,10 +193,11 @@ export class LaneRouter {
         serverName !== owner.serverName)
     )
       return
-    // Sweep stale correlations (older than TTL)
+    // Sweep stale correlations (older than TTL) whose host call is not running
     const now = Date.now()
     for (const [id, correlation] of lane.pendingCorrelations) {
       if (now - correlation.timestamp <= CORRELATION_TTL_MS) break
+      if (correlation.hostCallId && lane.calls.has(correlation.hostCallId)) continue
       this.forgetToolCall(sessionId, id)
     }
     lane.announcements.accept(toolCallId, toolName, args, serverName)
