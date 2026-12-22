@@ -30,8 +30,10 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excludedCwd: strin
           const path = realpathSync.native(join(directory, name))
           if (same(dirname(path)) || !statSync(path).isFile()) continue
           if (windows && /\.(?:cmd|bat)$/i.test(path) && /["%!^\r\n]/.test(path)) continue
-          if (!windows) accessSync(path, constants.X_OK)
-          return path
+          if (windows) return path
+          accessSync(path, constants.X_OK)
+          // Multi-call shims dispatch on the name they are started under.
+          return join(directory, name)
         } catch { /* try the next executable or PATH entry */ }
       }
     } catch { /* missing or unreadable PATH entries are not candidates */ }
