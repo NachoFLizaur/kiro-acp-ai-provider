@@ -3002,7 +3002,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (!engineFor(this.client).scopedTools) laneRouter?.forgetToolCall(sessionId, update.toolCallId)
       }
       const held = this.pendingTurns.get(sessionId)
-      if (streamClosed && (engineFor(this.client).scopedTools || held?.promptAbort !== promptAbort || held.settled)) {
+      if (
+        streamClosed &&
+        (scopedTools && update.sessionUpdate !== "tool_call" || held?.promptAbort !== promptAbort || held.settled)
+      ) {
         if (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") {
           const text = (update.content as { text?: unknown } | undefined)?.text
           if (typeof text === "string")
