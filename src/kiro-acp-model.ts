@@ -57,7 +57,9 @@ import type { TurnRegistry } from "./turn-registry"
 import { subClientsChanged } from "./subclient-lifecycle"
 import { writeTrackedToolsFile } from "./client-tools"
 import { consumeLostPrompt, hasLostProcess, hasLostPrompt } from "./client-failure"
-import { cancelLostTurns, lostTurn, rememberLostTurn, replayLostTurns } from "./lost-turns"
+import {
+  callOwner, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
+} from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
@@ -914,6 +916,11 @@ function toolResultBlocks(toolResults: HostToolResult[]): string {
   return toolResults.some(r => r.isError) ? `${results}\nThe calls marked status="error" failed.` : results
 }
 
+function resultImageBlocks(results: Array<{ content?: IPCContentBlock[] }>): ContentBlock[] {
+  return results.flatMap(result => result.content ?? []).flatMap(({ type, data, mimeType }) =>
+    type === "image" && data && mimeType && !/^https?:/i.test(data) ? [{ type: "image" as const, data, mimeType }] : [])
+}
+
 function imageFollowUpText(toolResults: HostToolResult[]): string {
   const results = toolResultBlocks(toolResults)
   return [
@@ -1029,7 +1036,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * The next doStream() (with tool results) uses this to resume.
    */
   private pendingTurns = new Map<string, PendingTurnState>()
-  private readonly retiredCallIds = new Set<string>()
+  private readonly retiredCallIds = new Map<string, string>()
   private readonly sideSessions = new Set<string>()
   private readonly promptAborts = new Map<string, AbortController>()
   private readonly discardedTurns = new WeakSet<AbortController>()
@@ -2194,10 +2201,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options = filtered
     }
     const toolResults = this.extractToolResults(options.prompt)
+    const owned = this.ownedCalls(options)
 
     if (toolResults.length > 0) {
       const resumable = engineFor(this.client).scopedTools
-        ? toolResults.filter(result => !this.cancelledToolResult(result.toolCallId))
+        ? toolResults.filter(result => !this.cancelledToolResult(result.toolCallId, owned))
         : toolResults
       const pendingEntry = this.findPendingTurnForResults(resumable, options)
       if (pendingEntry) {
@@ -2250,10 +2258,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const trailingResults = this.extractToolResults(options.prompt.slice(trailingStart))
       const lost = trailingResults
         .map(result => lostTurn(this.client, result.toolCallId))
-        .flatMap(call => call?.state === "waiting" ? [call.turn] : [])
-        .find(turn =>
-          turn.hostSessionId === hostSessionFromOptions(options) &&
-          ((turn.conversationAffinity ?? turn.affinityId) || undefined) === (affinityId || undefined))
+        .find((call, index) => call?.state === "waiting" && owned(trailingResults[index].toolCallId))?.turn
       if (lost && options.headers?.["x-session-reset"] !== "true") {
         const replay: InternalCallOptions = {
           ...options,
@@ -2269,9 +2274,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         !lost &&
         trailingResults.length > 0 &&
         trailingResults.every(({ toolCallId }) =>
-          this.client.getIPCServer()?.hasRetiredCall(toolCallId) ||
-          interruptedResults.get(this.client)?.has(toolCallId) ||
-          lostTurn(this.client, toolCallId) !== undefined)
+          (this.client.getIPCServer()?.hasRetiredCall(toolCallId) ||
+            interruptedResults.get(this.client)?.has(toolCallId) ||
+            lostTurn(this.client, toolCallId) !== undefined) && owned(toolCallId))
       ) {
         return this.finishLateToolResult()
       }
@@ -2307,9 +2312,40 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     ).filter(result => turn.pendingToolCalls.has(result.toolCallId) && !this.cancelledToolResult(result.toolCallId))
   }
 
-  private cancelledToolResult(id: string): boolean {
+  private cancelledToolResult(id: string, owned?: (callId: string) => boolean): boolean {
     const lost = lostTurn(this.client, id)
-    return this.client.hasRetiredToolCall(id) && (!lost || lost.state === "cancelled")
+    return this.client.hasRetiredToolCall(id) && (!lost || lost.state === "cancelled") && owned?.(id) !== false
+  }
+
+  /** Match the owner of a call as waiting turns are matched; a call without a known owner is accepted. */
+  private ownedCalls(options: LanguageModelV3CallOptions): (callId: string) => boolean {
+    const host = hostSessionFromOptions(options)
+    const affinity = ((options as InternalCallOptions)[conversationOwner] ?? affinityFromOptions(options)) || undefined
+    const proves = (owner: CallOwner): boolean => {
+      if (host !== undefined || owner.hostSessionId !== undefined) return host === owner.hostSessionId
+      const ownerAffinity = (owner.conversationAffinity ?? owner.affinityId) || undefined
+      if (affinity !== undefined || ownerAffinity !== undefined) return affinity === ownerAffinity
+      return !!owner.anonymous && compatibleContinuation(
+        owner.anonymous.history,
+        options.prompt,
+        owner.anonymous.calls,
+        this.extractToolResults(options.prompt).map(result => result.toolCallId),
+        new Set(options.prompt.flatMap((_, index) => isToolMediaMessage(options.prompt, index) ? [index] : [])),
+        true
+      )
+    }
+    const proved = new Map<CallOwner, boolean>()
+    return callId => {
+      const owner = callOwner(this.client, callId)
+      if (owner && !proved.has(owner)) proved.set(owner, proves(owner))
+      return !owner || proved.get(owner)!
+    }
+  }
+
+  private ownerOf(turn: PendingTurnState): CallOwner {
+    const { affinityId, conversationAffinity, hostSessionId } = turn
+    if (hostSessionId || conversationAffinity || affinityId) return { affinityId, conversationAffinity, hostSessionId }
+    return { anonymous: { history: turn.continuationHistory ?? undefined, calls: new Map(turn.pendingToolCalls) } }
   }
 
   // Check retirement before resuming so late host output cannot replace cancellation data.
@@ -2317,8 +2353,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let start = options.prompt.length
     while (start > 0 && (options.prompt[start - 1].role === "tool" || isToolMediaMessage(options.prompt, start - 1)))
       start--
-    const trailing = this.extractToolResults(options.prompt.slice(start))
-    if (trailing.length && trailing.every(result => this.cancelledToolResult(result.toolCallId))) return
+    const trailing = this.extractToolResults(options.prompt.slice(start)), owned = this.ownedCalls(options)
+    if (trailing.length && trailing.every(result => this.cancelledToolResult(result.toolCallId, owned))) return
     const prompt: LanguageModelV3Prompt = []
     let changed = false, removedTool = false
     for (const [index, message] of options.prompt.entries()) {
@@ -2329,7 +2365,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const content = message.content.map(part => {
         // The media of a part replaced earlier is already gone; what follows belongs to later results.
         if (part.type !== "tool-result" || cancelledResultParts.has(part)) return part
-        if (!this.cancelledToolResult(part.toolCallId)) return part
+        if (!this.cancelledToolResult(part.toolCallId, owned)) return part
         changed = true; removedTool = true
         const replaced = { type: "tool-result" as const, toolCallId: part.toolCallId, toolName: part.toolName,
           output: { type: "error-text" as const, value: "Tool execution was cancelled" },
@@ -2395,7 +2431,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       trailingStart = index
     }
     const results = this.extractToolResults(options.prompt.slice(trailingStart))
-    if (results.length > 0 && results.every(result => this.retiredCallIds.has(result.toolCallId))) {
+    if (results.length > 0 && results.every(result => this.retiredCallIds.get(result.toolCallId) === affinityId)) {
       return this.finishLateToolResult()
     }
 
@@ -2468,7 +2504,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         return
       }
       this.subClients.delete(affinityId)
-      this.rememberRetiredCalls(entry.client)
+      this.rememberRetiredCalls(entry.client, affinityId)
       for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
       const stopping = entry.client.stop().catch(() => {}).finally(() => {
@@ -2485,11 +2521,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Call this when the parent provider is shutting down.
    */
   async shutdownSubClients(): Promise<void> {
-    const entries = [...this.subClients.values()]
+    const entries = [...this.subClients]
     this.subClients.clear()
-    await Promise.allSettled(entries.map(async entry => {
+    await Promise.allSettled(entries.map(async ([affinityId, entry]) => {
       if (entry.timer) clearTimeout(entry.timer)
-      this.rememberRetiredCalls(entry.client)
+      this.rememberRetiredCalls(entry.client, affinityId)
       for (const turn of entry.model.pendingTurns.values()) entry.model.config.turns?.release(turn.promptAbort)
       entry.model.pendingTurns.clear()
       await entry.client.stop()
@@ -2502,14 +2538,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // Pending turn lookup
   // -------------------------------------------------------------------------
 
-  private rememberRetiredCalls(client: ACPClient): void {
+  private rememberRetiredCalls(client: ACPClient, affinityId: string): void {
     for (const id of [
       ...client.getIPCServer()?.getRetiredCallIds() ?? [],
       ...interruptedResults.get(client) ?? []
     ]) {
-      this.retiredCallIds.add(id)
+      this.retiredCallIds.set(id, affinityId)
       if (this.retiredCallIds.size > MAX_RETIRED_CALL_IDS) {
-        this.retiredCallIds.delete(this.retiredCallIds.values().next().value!)
+        this.retiredCallIds.delete(this.retiredCallIds.keys().next().value!)
       }
     }
   }
@@ -3158,6 +3194,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         stallReason,
         carry,
       })
+      const saved = this.pendingTurns.get(sessionId)
+      if (saved) rememberCallOwner(this.client, saved.pendingToolCalls.keys(), this.ownerOf(saved))
       streamClosed = true
       // Settlement clears a call's arguments while earlier calls wait for the reader.
       for (const { call, args } of calls.map(call => ({ call, args: call.args }))) {
@@ -3769,7 +3807,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (replacedSessionId && replacedSessionId === this.config.sessionId) options = this.applyClearBoundary(options)
     // A replay already shows these results after their calls.
     if (created || reset) options = { ...options, prompt: options.prompt.filter(message => !lateResults.has(message)) }
-    const resultImages = recoveryImages.length ? recoveryImages : this.unansweredResultImages(options.prompt)
+    const unanswered = this.unansweredResults(options.prompt), owned = this.ownedCalls(options)
+    const resultImages = recoveryImages.length ? recoveryImages : resultImageBlocks(unanswered)
+    const lostResults = unanswered.map(result => result.toolCallId)
+      .filter(id => lostTurn(this.client, id)?.state === "waiting" && owned(id))
     const cancelled = async (): Promise<LanguageModelV3StreamResult> => {
       if (created) await this.discardUnsentSession(session.sessionId, sessionAffinity)
       else if (engineFor(this.client).scopedTools) restore?.()
@@ -3785,7 +3826,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         !preferredSessionId
       )
         this.oneShotSessions.add(session.sessionId)
-      const recoveringCrash = hasLostPrompt(this.client, session.sessionId) ||
+      const recoveringCrash = lostResults.length > 0 || hasLostPrompt(this.client, session.sessionId) ||
         (!!replacedSessionId && hasLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
       if (beside || detached) this.sideSessions.add(session.sessionId)
       if (options.abortSignal?.aborted) return await cancelled()
@@ -3818,18 +3859,22 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // Loaded sessions already retain history in kiro-cli.
       const trailing = options.prompt.at(-1)
       const unmatched =
+        lostResults.length > 0 ||
         trailing?.role === "tool" ||
         (trailing?.role === "user" && isToolMediaMessage(options.prompt, options.prompt.length - 1))
       const hasHistory = (reset || created || (recoveringCrash && unmatched)) && hasReplayableHistory(options.prompt)
 
       if (hasHistory) {
+        const lostCall = options.prompt.findLastIndex(message => message.role === "assistant" &&
+          message.content.some(part => part.type === "tool-call" && lostResults.includes(part.toolCallId)))
         const historyStart =
           created || reset
             ? 0
             : Math.max(
                 0,
                 options.prompt.findLastIndex(
-                  (message, index) => message.role === "user" && !isToolMediaMessage(options.prompt, index)
+                  (message, index) => message.role === "user" && !isToolMediaMessage(options.prompt, index) &&
+                    (lostCall < 0 || index < lostCall)
                 )
               )
         // Replay placeholders do not carry the current query's image bytes.
@@ -3940,9 +3985,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         onUpdate,
         signal: promptAbort.signal,
       })
-      const resultIds = options.prompt.flatMap(message => message.role === "tool"
-        ? message.content.flatMap(part => part.type === "tool-result" ? [part.toolCallId] : []) : [])
-      const replayed = replayLostTurns(this.client, resultIds, promptPromise, promptAbort.signal, this.config.turns)
+      const replayed = replayLostTurns(
+        this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
       // The client clears the marker of the session it prompts; one that was replaced is cleared here.
       if (this.client.isRunning())
         for (const id of [replacedSessionId, ...replayed.map(turn => turn.sessionId)])
@@ -3985,16 +4029,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // Resumption flow — doStream() called with tool results
   // -------------------------------------------------------------------------
 
-  private unansweredResultImages(prompt: LanguageModelV3Prompt): ContentBlock[] {
-    const last = prompt.findLastIndex(message => message.role === "assistant")
+  private unansweredResults(prompt: LanguageModelV3Prompt) {
+    // A recovered partial answer at the end does not answer the results before it.
+    const end = prompt.findLastIndex(message => message.role !== "assistant")
+    const last = prompt.slice(0, end + 1).findLastIndex(message => message.role === "assistant")
     const message = prompt[last]
     const calls = new Set(message?.role === "assistant"
       ? message.content.flatMap(part => part.type === "tool-call" ? [part.toolCallId] : []) : [])
     return this.extractToolResults(prompt.slice(last + 1).filter(message => message.role === "tool"))
       .filter(result => calls.has(result.toolCallId))
-      .flatMap(result => result.content ?? [])
-      .flatMap(({ type, data, mimeType }) =>
-        type === "image" && data && mimeType && !/^https?:/i.test(data) ? [{ type: "image" as const, data, mimeType }] : [])
   }
 
   // Kiro can load a session that never got a prompt, and a retry would then omit the history.
@@ -4017,13 +4060,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         : !hasLostPrompt(this.client, turn.sessionId)
     )
       return
-    const { sessionId, affinityId, conversationAffinity, hostSessionId, detached } = turn
+    const { sessionId, detached } = turn
     rememberLostTurn(
-      this.client,
-      turn.pendingToolCalls.keys(),
-      { sessionId, affinityId, conversationAffinity, hostSessionId, detached },
-      this.config.turns
-    )
+      this.client, turn.pendingToolCalls.keys(), { ...this.ownerOf(turn), sessionId, detached }, this.config.turns)
   }
 
   private assertHistoryCurrent(sessionId: string): void {

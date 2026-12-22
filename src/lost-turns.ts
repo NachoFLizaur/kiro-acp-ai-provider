@@ -1,11 +1,19 @@
+import type { ContinuationHistory } from "./continuation-history"
+import type { PendingToolCall } from "./ipc-server"
 import type { TurnRegistry } from "./turn-registry"
 
-/** A tool turn whose Kiro session was lost while the host was still running its calls. */
-export interface LostTurn {
-  sessionId: string
+/** The conversation that made a tool call; copies of a conversation keep the same call ids. */
+export interface CallOwner {
   affinityId?: string
   conversationAffinity?: string
   hostSessionId?: string
+  /** Proof for conversations without any id. */
+  anonymous?: { history?: ContinuationHistory; calls: ReadonlyMap<string, PendingToolCall> }
+}
+
+/** A tool turn whose Kiro session was lost while the host was still running its calls. */
+export interface LostTurn extends CallOwner {
+  sessionId: string
   detached?: boolean
   signal?: AbortSignal
 }
@@ -17,6 +25,8 @@ export interface LostCall {
 
 const MAX_LOST_CALLS = 1_000
 const lostCalls = new WeakMap<object, Map<string, LostCall>>()
+const MAX_OWNED_CALLS = 4_000
+const callOwners = new WeakMap<object, Map<string, CallOwner>>()
 const batches = new WeakMap<LostTurn, { calls: Set<LostCall>; release?: () => void }>()
 
 function wait(calls: LostCall[], registry: TurnRegistry | undefined): void {
@@ -66,6 +76,17 @@ export function rememberLostTurn(
     calls.delete(id)
     settle(oldest, oldest.state)
   }
+}
+
+export function rememberCallOwner(owner: object, callIds: Iterable<string>, conversation: CallOwner): void {
+  const calls = callOwners.get(owner) ?? new Map<string, CallOwner>()
+  callOwners.set(owner, calls)
+  for (const id of callIds) calls.set(id, conversation)
+  while (calls.size > MAX_OWNED_CALLS) calls.delete(calls.keys().next().value!)
+}
+
+export function callOwner(owner: object, callId: string): CallOwner | undefined {
+  return lostTurn(owner, callId)?.turn ?? callOwners.get(owner)?.get(callId)
 }
 
 export function lostTurn(owner: object, callId: string): LostCall | undefined {
