@@ -126,6 +126,7 @@
     "test/private-directory-concurrency.test.ts": "Filesystem concurrency controls run in the full suite.",
     "test/private-filesystem.test.ts": "Filesystem identity checks run in the full suite.",
     "test/process-lifecycle.test.ts": "Process lifecycle cases use v2 reply fixtures in the full suite.",
+    "test/kiro-pipe-errors.test.ts": "Real host processes choose their engine themselves; full-suite coverage.",
     "test/session-cwd.test.ts": "Configured v2 session-directory protocol fixtures run in the pinned full suite.",
     "test/session-directory.test.ts": "Session-directory filesystem checks run in the full suite.",
     "test/acp-client.test.ts": "Legacy protocol/agent inventory and startup-count fixture; explicit v2 behavior, not a neutral default fixture.",

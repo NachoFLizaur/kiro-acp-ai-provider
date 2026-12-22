@@ -888,6 +888,18 @@ export class ACPClient {
         ...launchOptions,
       })
     } catch (error) { await this.shutdown(); throw error }
+    // An unhandled stream error would end the host. `exit` settles the requests, so wait for it first.
+    let pipeTimer: ReturnType<typeof setTimeout> | undefined
+    const pipeFailed = (error: Error) => {
+      if (this.process !== proc || !this.running) return
+      pipeTimer ??= setTimeout(() => {
+        if (this.process === proc && this.running)
+          this.failInputTransport(new KiroACPConnectionError(`Lost the connection to kiro-cli: ${error.message}`))
+      }, PROCESS_CLOSE_TIMEOUT_MS)
+    }
+    proc.stdin?.on("error", pipeFailed)
+    proc.stdout?.on("error", pipeFailed)
+    proc.stderr?.on("error", () => {})
     this.processClosed = new Promise(resolve => { proc.once("close", () => {
         this.closedProcesses.add(proc)
         evidence.close()
@@ -914,6 +926,7 @@ export class ACPClient {
     // rejecting pending requests — the process can write a valid response
     // to stdout and then exit.
     proc.on("exit", (code, signal) => {
+      clearTimeout(pipeTimer)
       evidence.exit(code, signal)
       if (this.process !== proc) return
       this.endedToolsFiles ??= this.currentToolsFiles()

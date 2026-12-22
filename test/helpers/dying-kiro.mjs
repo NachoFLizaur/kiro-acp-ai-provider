@@ -1,0 +1,41 @@
+// Fake kiro-cli for both engines. DYING selects how it ends; the marker file makes only the first prompt fail.
+import { closeSync, existsSync, readSync, writeFileSync, writeSync } from "node:fs"
+const { DYING, DYING_MARKER } = process.env, v3 = process.argv.includes("v3")
+const out = message => writeSync(1, JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
+const hang = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)
+const say = (sessionId, text) => out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } })
+const chunk = Buffer.alloc(1024)
+let text = "", sessions = 0, sessionId = ""
+for (;;) {
+  const read = readSync(0, chunk, 0, chunk.length)
+  if (!read) process.exit(0)
+  text += chunk.toString("utf8", 0, read)
+  if (text.includes('"session/prompt"') && !existsSync(DYING_MARKER)) {
+    writeFileSync(DYING_MARKER, "")
+    // Most of the prompt is still in the pipe here.
+    if (DYING === "hang") { writeSync(2, "prompt started\n"); hang() }
+    if (DYING === "deaf") { closeSync(0); hang() }
+    say(sessionId, "partial")
+    process.kill(process.pid, "SIGKILL")
+  }
+  for (let end; (end = text.indexOf("\n")) >= 0;) {
+    const { id, method, params } = JSON.parse(text.slice(0, end))
+    text = text.slice(end + 1)
+    if (method === "initialize") {
+      if (DYING === "deaf-start") closeSync(0)
+      out({ id, result: { protocolVersion: 1, agentInfo: { name: "kiro-cli", version: "3.13.0" }, agentCapabilities: v3
+        ? { loadSession: true, sessionCapabilities: { close: {} }, _meta: { kiro: { strictSessionLoad: true } } } : {} } })
+      if (DYING === "deaf-start") hang()
+    }
+    if (method === "session/new" || method === "session/load") {
+      sessionId = params.sessionId ?? `${process.pid}-${++sessions}`
+      const mode = params._meta?.kiro?.modeId ?? "kiro_default"
+      if (v3) out({ method: "_kiro/tools/didChange", params: { sessionId, tags: [] } })
+      out({ id, result: { sessionId, modes: { currentModeId: mode, availableModes: [] }, models: { currentModelId: "m", availableModels: [] },
+        ...(v3 ? { configOptions: [{ id: "mode", currentValue: mode, options: [] },
+          { id: "model", currentValue: "m", options: [{ value: "m", name: "M", description: "Model" }] }] } : {}) } })
+    }
+    if (method === "session/prompt") { say(params.sessionId, "recovered"); out({ id, result: { stopReason: "end_turn" } }) }
+    if (method === "session/close") out({ id, result: {} })
+  }
+}
