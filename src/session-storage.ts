@@ -147,7 +147,8 @@ export function replacePersistedSessions(
   previous: string,
   replacement: string,
   agentName: string | undefined,
-  known: string[] = []
+  known: string[] = [],
+  failed: string[] = []
 ): string[] {
   const directory = getSessionDir(cwd), records = new Map<string, PersistedSession>()
   let names: string[] = []
@@ -168,7 +169,8 @@ export function replacePersistedSessions(
   for (const [key, data] of records) {
     try {
       const path = getSessionFilePath(cwd, key)
-      const current = loadPersistedSession(cwd, key)
+      const stored = existsSync(path) ? JSON.parse(readStored(path)) as PersistedSession | null : null
+      const current = ownsRecord(stored, key) ? stored : null
       if (existsSync(path) && (current?.kiroSessionId !== previous || current.engine !== "v3")) continue
       mkdirSync(directory, { recursive: true, mode: 0o700 })
       const { clearPrefix: _prefix, clearStart: _start, ...preserved } = data
@@ -187,7 +189,7 @@ export function replacePersistedSessions(
       persistPromptHashes(cwd, key, [])
       persistClearPrefix(cwd, key, replacement, {}, [previous, data.supersededSessionId ?? previous])
       changed.push(key)
-    } catch {}
+    } catch { failed.push(key) }
   }
   return changed
 }
