@@ -587,6 +587,6 @@ test.each([false, true])("finishes cancelled tool results locally without repeat
   expect(late.request?.body).toBe("[late tool result]")
   expect(parts.map(part => part.type)).toEqual(["stream-start", "finish"])
   expect(fake.prompts()).toHaveLength(1)
-  expect(fake.ipc.hasRetiredCall("late-call")).toBe(true)
+  expect(fake.ipc.hasRetiredCall("late-call")).toBe(!returned)
   expect(fake.wire.some(message => message.method === "_session/steer")).toBe(false)
 })

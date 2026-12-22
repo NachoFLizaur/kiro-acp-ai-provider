@@ -159,6 +159,8 @@ interface ModelDelivery {
   abandon(error: unknown): void
 }
 const modelDeliveries = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, () => ModelDelivery | undefined>()
+/** Finished calls of interrupted turns, so a repeated request cannot restart one. */
+const interruptedResults = new WeakMap<ACPClient, Set<string>>()
 const preparedClearPrompts = new WeakSet<LanguageModelV3Prompt>()
 const forkedContinuation = Symbol("forked-continuation")
 const supersededLegacySession = Symbol("superseded-legacy-session")
@@ -2046,7 +2048,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const trailingResults = this.extractToolResults(options.prompt.slice(trailingStart))
       if (
         trailingResults.length > 0 &&
-        trailingResults.every(result => this.client.getIPCServer()?.hasRetiredCall(result.toolCallId))
+        trailingResults.every(({ toolCallId }) =>
+          this.client.getIPCServer()?.hasRetiredCall(toolCallId) || interruptedResults.get(this.client)?.has(toolCallId))
       ) {
         return this.finishLateToolResult()
       }
@@ -2261,7 +2264,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
 
   private rememberRetiredCalls(client: ACPClient): void {
-    for (const id of client.getIPCServer()?.getRetiredCallIds() ?? []) {
+    for (const id of [
+      ...client.getIPCServer()?.getRetiredCallIds() ?? [],
+      ...interruptedResults.get(client) ?? []
+    ]) {
       this.retiredCallIds.add(id)
       if (this.retiredCallIds.size > MAX_RETIRED_CALL_IDS) {
         this.retiredCallIds.delete(this.retiredCallIds.values().next().value!)
@@ -2836,8 +2842,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         removeAbortListener()
         const ipc = this.client.getIPCServer()
         for (const callId of trackedTurn?.calls ?? []) {
-          ipc?.retireCall(callId)
-          ipc?.cancelToolCall(callId)
+          if (ipc?.hasPendingCall(callId)) {
+            ipc.retireCall(callId)
+            ipc.cancelToolCall(callId)
+          } else {
+            const finished = interruptedResults.get(this.client) ?? new Set<string>()
+            interruptedResults.set(this.client, finished.add(callId))
+            if (finished.size > MAX_RETIRED_CALL_IDS) finished.delete(finished.values().next().value!)
+          }
         }
         if (laneId) {
           if (laneGeneration !== undefined) laneRouter?.cancel(laneId, laneGeneration)
