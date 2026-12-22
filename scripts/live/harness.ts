@@ -332,7 +332,11 @@ export class Harness {
     writeFileSync(join(directory, `${affinity}.prompt.json`), JSON.stringify({ hashes: this.sdk.hashPromptMessages(prefix), lastUsed: Date.now() }), { mode: 0o600 })
     return path
   }
-  async waitUntil(predicate: () => boolean): Promise<void> { for (let i = 0; i < 80; i++) { if (predicate()) return; await Bun.sleep(25) }; throw new CheckFailure("Condition did not settle") }
+  async waitUntil(predicate: () => boolean): Promise<void> {
+    const end = Date.now() + 2000
+    do { if (predicate()) return; await Bun.sleep(25) } while (Date.now() < end)
+    throw new CheckFailure("Condition did not settle")
+  }
   private rows() {
     return execFileSync("ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", timeout: 2000 }).split("\n").flatMap(line => {
       const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line); return m ? [{ pid: Number(m[1]), parent: Number(m[2]), command: m[3]! }] : []
@@ -355,10 +359,11 @@ export class Harness {
   }
   async shutdown(): Promise<void> {
     this.control = this.baseline = undefined
-    const work = this.teardown = this.teardown
-      .then(() => Promise.allSettled([...this.providers].map(p => p.shutdown())))
-      .then(() => Promise.allSettled([...this.clients].map(c => c.stop())))
-    await bounded(work, this.settleMs)
+    const work = this.teardown.then(async () => [
+      ...await Promise.allSettled([...this.providers].map(p => p.shutdown())), ...await Promise.allSettled([...this.clients].map(c => c.stop()))
+    ])
+    this.teardown = work
+    check((await bounded(work, this.settleMs)).every(stop => stop.status === "fulfilled"), "A client could not be stopped")
   }
   residue() {
     this.descendants()
@@ -380,12 +385,12 @@ export class Harness {
   }
 }
 
-/** Run cases one after another; a case that fails must settle, with its shutdown, before the next one starts. */
+/** Run cases one after another; a case that fails must settle, with its shutdown and processes, before the next one starts. */
 export async function runCases(h: Harness, selected: Case[]): Promise<void> {
   let unsettled: string | undefined
   for (const item of selected) {
     if (unsettled) {
-      h.report.cases.push({ name: item.name, result: "FAIL", detail: `not run: ${unsettled} or its shutdown did not settle`, prompts: 0 }); h.save(); continue
+      h.report.cases.push({ name: item.name, result: "FAIL", detail: `not run: ${unsettled} did not end cleanly`, prompts: 0 }); h.save(); continue
     }
     h.active = true; h.casePrompts = 0; h.caseLimit = item.prompts; h.signal = new AbortController()
     const context = { active: true, abort: h.signal }, used = h.report.prompts, violations = h.violations.length, finished = h.finished
@@ -399,12 +404,15 @@ export async function runCases(h: Harness, selected: Case[]): Promise<void> {
       context.active = false; h.active = false; h.finished = finished; context.abort.abort()
       const stopped = await h.shutdown().then(() => true, () => false)
       const settled = await bounded(work.then(() => {}, () => {}), h.settleMs).then(() => true, () => false)
-      if (!stopped || !settled) unsettled = item.name
+      const gone = await h.waitUntil(() => h.residue().processes === 0).then(() => true, () => false)
+      const left = !settled ? "its work did not end" : !stopped ? "its clients did not stop" : !gone ? "its processes are still running" : undefined
+      if (left) unsettled = item.name
       const policy = h.violations.slice(violations)
+      const detail = policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only")
       h.report.cases.push({
         name: item.name,
-        result: error instanceof CheckSkip && !policy.length ? "SKIP" : "FAIL",
-        detail: policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only"),
+        result: error instanceof CheckSkip && !policy.length && !left ? "SKIP" : "FAIL",
+        detail: left ? `${detail}; ${left}` : detail,
         prompts: h.report.prompts - used
       })
     } finally { context.active = false; h.active = false; h.canaries = []; h.save() }

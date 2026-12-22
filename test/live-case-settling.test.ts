@@ -77,6 +77,19 @@ for (const [name, arrange] of [
     expect(JSON.parse(readFileSync(process.env.KIRO_LIVE_REPORT!, "utf8")).cases).toHaveLength(3)
   })
 
+for (const [name, arrange] of [
+  ["whose stop was rejected", (h: Harness) => { h.clients.add({ stop: async () => { throw new Error("still running") } } as any) }],
+  ["whose provider shutdown was rejected", (h: Harness) => { h.providers.add(provider(async () => { throw new Error("still running") })) }],
+  ["whose process survived a fulfilled stop", (h: Harness) => { (h as any).rows.mockReturnValue([{ pid: 2147483647, parent: process.pid, command: "kiro-cli acp" }]) }]
+] as const)
+  test(`a skipped case ${name} fails and stops the remaining cases`, async () => {
+    const { h, results } = fixture()
+    await runCases(h, [item("stuck", async () => { arrange(h); return skip("inconclusive") }), item("second", async () => "ok")])
+    expect(results()).toEqual(["stuck FAIL", "second FAIL"])
+    expect(h.report.cases[0]!.detail).toStartWith("inconclusive; ")
+    expect(h.report.cases[1]!.detail).toStartWith("not run")
+  })
+
 test("a retired case cannot refill shared fixtures, start clients or keep a finished turn", async () => {
   const { h, results } = fixture(), refused: string[] = []
   h.options.timeout = 60
