@@ -40,8 +40,8 @@ for (const failure of ["mode", "close", "bridge", "turn", "call", "server"]) tes
     for (;;) { const chunk = await reader!.read(); if (chunk.done) break; parts.push(chunk.value) }
     expect(parts.filter(part => part.type === "tool-call" || part.type.startsWith("tool-input"))).toEqual([])
     expect(JSON.stringify(parts)).not.toContain("not-exposed")
-    expect(cancel.mock.calls.some(([id]) => id === "queued")).toBe(true)
-    expect(ipc.hasRetiredCall("queued")).toBe(true)
+    expect(cancel.mock.calls.some(([id]) => id === "queued")).toBe(failure !== "call")
+    expect(ipc.hasRetiredCall("queued")).toBe(failure !== "call")
   } finally { await reader?.cancel().catch(() => {}); restore(); await h.dispose() }
 })
 

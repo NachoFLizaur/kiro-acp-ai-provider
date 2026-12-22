@@ -152,7 +152,12 @@ type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; 
 const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
 const MAX_RETIRED_CALL_IDS = 1_000
-interface ModelDelivery { assertCurrent(callId: string): void; cancel(callId: string): void }
+interface ModelDelivery {
+  /** False when only this call settled; throws when the turn lost its owner. */
+  assertCurrent(callId: string): boolean
+  drop(callId: string, cancel: boolean): void
+  abandon(error: unknown): void
+}
 const modelDeliveries = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, () => ModelDelivery | undefined>()
 const preparedClearPrompts = new WeakSet<LanguageModelV3Prompt>()
 const forkedContinuation = Symbol("forked-continuation")
@@ -2432,28 +2437,35 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const textId = `txt-${streamSegment}`
     const reasoningId = `reasoning-${streamSegment}`
 
-    const deliveryIPC = engineFor(this.client).scopedTools ? this.client.getIPCServer() : undefined
-    const sessionGeneration = engineFor(this.client).scopedTools
-      ? this.client.getSessionGeneration(sessionId)
-      : undefined
+    const { scopedTools } = engineFor(this.client)
+    const deliveryIPC = scopedTools ? this.client.getIPCServer() : undefined
+    const sessionGeneration = scopedTools ? this.client.getSessionGeneration(sessionId) : undefined
     const deliveryLane = this.sessionToolsFiles.get(sessionId)
     let deliveryError: unknown
+    let deliveredCall = false, droppedCall = false
     let currentDelivery: ModelDelivery | undefined = {
       assertCurrent: callId => {
-        this.client.assertSessionAction(sessionId, sessionGeneration)
         const lane = this.sessionToolsFiles.get(sessionId)
+        if (scopedTools) this.client.assertSessionAction(sessionId, sessionGeneration)
         if (
           promptAbort.signal.aborted ||
           this.discardedTurns.has(promptAbort) ||
-          this.promptAborts.get(sessionId) !== promptAbort ||
-          lane?.filePath !== deliveryLane?.filePath ||
-          lane?.generation !== deliveryLane?.generation ||
-          !deliveryIPC?.hasPendingCall(callId)
+          scopedTools && (
+            this.promptAborts.get(sessionId) !== promptAbort ||
+            lane?.filePath !== deliveryLane?.filePath ||
+            lane?.generation !== deliveryLane?.generation
+          )
         ) {
           throw new Error("Tool turn is no longer active")
         }
+        return (scopedTools ? deliveryIPC : this.client.getIPCServer())?.hasPendingCall(callId) === true
       },
-      cancel: callId => { deliveryIPC?.retireCall(callId); deliveryIPC?.cancelToolCall(callId) },
+      drop: (callId, cancel) => {
+        if (cancel) { deliveryIPC?.retireCall(callId); deliveryIPC?.cancelToolCall(callId) }
+        const held = this.pendingTurns.get(sessionId)
+        if (held?.promptAbort === promptAbort) held.pendingToolCalls.delete(callId)
+      },
+      abandon: error => releaseTurn(error),
     }
     const { readable, writable } = new TransformStream<
       { part: LanguageModelV3StreamPart; delivery?: ModelDelivery; bytes: number },
@@ -2461,23 +2473,29 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     >(
       {
         transform: ({ part, delivery }, controller) => {
-          if (engineFor(this.client).scopedTools) {
-            const callId = part.type === "tool-call" ? part.toolCallId :
-              ["tool-input-start", "tool-input-delta", "tool-input-end"].includes(part.type)
-                ? (part as { id: string }).id
-                : undefined
-            if (callId !== undefined) {
-              // Recheck the captured owner at delivery so changed proof suppresses host execution.
-              try {
-                if (!delivery) throw new Error("Tool delivery owner is unavailable")
-                delivery.assertCurrent(callId)
-              } catch (error) {
-                deliveryError ??= error
-                delivery?.cancel(callId)
-                return
-              }
+          const callId = part.type === "tool-call" ? part.toolCallId :
+            ["tool-input-start", "tool-input-delta", "tool-input-end"].includes(part.type)
+              ? (part as { id: string }).id
+              : undefined
+          if (callId !== undefined) {
+            // Recheck the captured owner at delivery so changed proof suppresses host execution.
+            let live = false, lost = false
+            try {
+              if (!delivery) throw new Error("Tool delivery owner is unavailable")
+              live = delivery.assertCurrent(callId)
+            } catch (error) {
+              deliveryError ??= error
+              lost = true
             }
-            if (part.type === "finish" && deliveryError !== undefined) {
+            if (!live) { droppedCall = true; delivery?.drop(callId, lost); return }
+            if (part.type === "tool-call") deliveredCall = true
+          }
+          if (part.type === "finish") {
+            if (droppedCall && !deliveredCall) {
+              deliveryError ??= new Error("Every tool call of this step ended before it was delivered")
+              delivery?.abandon(deliveryError)
+            }
+            if (deliveryError !== undefined) {
               controller.enqueue({ type: "error", error: deliveryError })
               part = { ...part, finishReason: { unified: "error", raw: "session-unsafe" } }
             }
@@ -2506,16 +2524,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const finishWrites = (): void => {
       if (!pumping && !writing && outputIndex === outputQueue.length) { resolveWrites?.(); resolveWrites = undefined }
     }
-    const abortOutput = (error: unknown): void => {
-      if (outputFailed) return
-      outputFailed = true
-      streamClosed = true
-      for (let i = outputIndex; i < outputQueue.length; i++) if (outputQueue[i]) releaseOutput(outputQueue[i]!)
-      outputQueue.length = 0
-      outputIndex = 0
-      // Abort the recovery chain first so an obsolete original session cannot keep recovery alive.
+    const releaseTurn = (error: unknown): void => {
       promptAbort.abort(error)
-      if (this.promptAborts.get(sessionId) !== promptAbort) { void writer.abort(error).catch(() => {}); return }
+      if (this.promptAborts.get(sessionId) !== promptAbort) return
       clearStallTimer()
       if (debounceTimer) clearTimeout(debounceTimer)
       removeAbortListener()
@@ -2524,6 +2535,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (pending?.promptAbort === promptAbort) this.pendingTurns.delete(sessionId)
       this.config.turns?.release(promptAbort)
       this.cleanupAfterStream(sessionId, affinityId)
+    }
+    const abortOutput = (error: unknown): void => {
+      if (outputFailed) return
+      outputFailed = true
+      streamClosed = true
+      for (let i = outputIndex; i < outputQueue.length; i++) if (outputQueue[i]) releaseOutput(outputQueue[i]!)
+      outputQueue.length = 0
+      outputIndex = 0
+      // Abort the recovery chain first so an obsolete original session cannot keep recovery alive.
+      releaseTurn(error)
       void writer.abort(error).catch(() => {})
     }
     void writer.closed.catch(error => abortOutput(error))
@@ -2884,8 +2905,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         carry,
       })
       streamClosed = true
-      for (const call of calls) {
-        const argsJson = JSON.stringify(call.args)
+      // Settlement clears a call's arguments while earlier calls wait for the reader.
+      for (const { call, args } of calls.map(call => ({ call, args: call.args }))) {
+        const argsJson = JSON.stringify(args)
         writePart({ type: "tool-input-start", id: call.callId, toolName: call.toolName }, true)
         writePart({ type: "tool-input-delta", id: call.callId, delta: argsJson }, true)
         writePart({ type: "tool-input-end", id: call.callId }, true)
