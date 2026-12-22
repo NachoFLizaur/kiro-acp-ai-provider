@@ -877,6 +877,16 @@ function escapeMarkupText(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
+// kiro-cli reports an unknown id as an internal error whose data names the session.
+function sessionMissing(error: unknown, sessionId: string): boolean {
+  if (!(error instanceof KiroACPError)) return false
+  if (error.code === -32000) return /^session not found/i.test(error.message)
+  return error.code === -32603 &&
+    typeof error.data === "string" &&
+    error.data.includes("Session not found") &&
+    error.data.includes(sessionId)
+}
+
 interface HostToolResult { toolName: string; result: string; isError?: boolean; content?: IPCContentBlock[] }
 
 function toolResultBlocks(toolResults: HostToolResult[]): string {
@@ -1209,9 +1219,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         else persistSession(this.client.getCwd(), sessionId, undefined, agentName, engineFor(this.client).id)
         return { session: loaded, created: false }
       } catch (err) {
-        // Only an isolation refusal permits replacing the explicit session.
+        // Only an isolation refusal or a missing session permits replacing the explicit session.
         // Database, protocol and transport failures retain their original error.
-        if (!scoped && (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation")) throw err
+        const missing = sessionMissing(err, explicit)
+        if (!scoped && !missing && (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation"))
+          throw err
         replacedSessionId = explicit
         rememberRefusal(this.client, this.config.sessionId!)
         if (scoped) {
@@ -1219,7 +1231,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"));
             toolNames = this.writeToolsToFile(toolsFilePath, tools ?? [], generation)
           }
-        } else {
+        } else if (!missing) {
           await this.client.stop()
           if (toolsFilePath && tools) toolNames = this.writeToolsToFile(toolsFilePath, tools)
           await this.ensureClient(toolsFilePath)
