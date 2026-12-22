@@ -35,6 +35,28 @@ function knownWindow(window: ReplayWindow): number | undefined {
   return firstValidWindow(window.contextWindow, window.reportedContextWindow)
 }
 
+// Most text outside ASCII needs about one token per character instead of a quarter.
+function charCost(code: number, weighted: boolean): number {
+  return weighted && code > 0x7F ? 4 : 1
+}
+
+function textCost(text: string, weighted: boolean): number {
+  if (!weighted) return text.length
+  let cost = 0
+  for (let index = 0; index < text.length; index++) cost += charCost(text.charCodeAt(index), true)
+  return cost
+}
+
+function affordableChars(text: string, budget: number, weighted: boolean, fromEnd: boolean): number {
+  let count = 0
+  while (count < text.length) {
+    budget -= charCost(text.charCodeAt(fromEnd ? text.length - 1 - count : count), weighted)
+    if (budget < 0) break
+    count++
+  }
+  return count
+}
+
 /** Estimate four characters per token for known windows, with a fixed cap otherwise. */
 export function replayWindowChars(window: ReplayWindow): number {
   const known = knownWindow(window)
@@ -75,12 +97,12 @@ function renderEntries(entries: ReplayEntry[], shorten = (part: ReplayPart): str
 }
 
 /** Shorten the longest fields first, so short arguments and results stay whole and in order. */
-function shortenGroup(entries: ReplayEntry[], length: number, size: number): string {
+function shortenGroup(entries: ReplayEntry[], cost: number, size: number, weighted: boolean): string {
   const parts = entries.flatMap(entry => entry.protected ? [] : entry.parts)
   const marker = parts.some(part => part.args) ? "[Replay group truncated.]" : "[Replay message truncated.]"
   const minimum = marker.length + 2
-  const excess = parts.map(part => Math.max(0, part.body.length - minimum)).sort((a, b) => a - b)
-  let room = Math.max(0, size - (length - excess.reduce((sum, value) => sum + value, 0)))
+  const excess = parts.map(part => Math.max(0, textCost(part.body, weighted) - minimum)).sort((a, b) => a - b)
+  let room = Math.max(0, size - (cost - excess.reduce((sum, value) => sum + value, 0)))
   let share = 0
   for (const [index, value] of excess.entries()) {
     share = Math.floor(room / (excess.length - index))
@@ -88,9 +110,10 @@ function shortenGroup(entries: ReplayEntry[], length: number, size: number): str
     room -= value
   }
   return renderEntries(entries, ({ body, args }) => {
-    if (body.length - minimum <= share) return body
-    if (args) return `${safeHead(body, share)}\n${marker}`
-    return `\n${marker}${share > 0 ? `\n${safeTail(body, share)}` : ""}`
+    if (textCost(body, weighted) - minimum <= share) return body
+    const kept = affordableChars(body, share, weighted, !args)
+    if (args) return `${safeHead(body, kept)}\n${marker}`
+    return `\n${marker}${kept > 0 ? `\n${safeTail(body, kept)}` : ""}`
   })
 }
 
@@ -112,38 +135,42 @@ export function boundReplay(
   const protectedText = render(entries.filter(entry => entry.protected).map(entry => renderEntries([entry])))
   assertReplayProtectedSize(protectedText, window)
   const fullLimit = replayWindowChars(window)
-  const limit =
-    knownWindow(window) === undefined
-      ? fullLimit
-      : Math.min(fullLimit, protectedText.length + Math.floor(fullLimit / 2))
-  const groups: Array<{ entries: ReplayEntry[]; end: number; text: string; dropped?: boolean }> = []
+  // The fixed cap for unknown windows is low enough to count plain characters.
+  const weighted = knownWindow(window) !== undefined
+  const protectedCost = textCost(protectedText, weighted)
+  const historyLimit = Math.max(0, Math.min(fullLimit - protectedCost, weighted ? Math.floor(fullLimit / 2) : fullLimit))
+  const limit = protectedCost + historyLimit
+  const groups: Array<{ entries: ReplayEntry[]; end: number; text: string; cost: number; dropped?: boolean }> = []
   for (const entry of entries) {
     let group = groups.at(-1)
     if (!group || entry.index > group.end) {
-      group = { entries: [], end: entry.end, text: "" }
+      group = { entries: [], end: entry.end, text: "", cost: 0 }
       groups.push(group)
     }
     group.entries.push(entry)
     group.end = Math.max(group.end, entry.end)
   }
-  for (const group of groups) group.text = renderEntries(group.entries)
+  for (const group of groups) {
+    group.text = renderEntries(group.entries)
+    group.cost = textCost(group.text, weighted)
+  }
   const renderGroups = (): string => render(groups.flatMap((group, index) =>
     !group.dropped ? [group.text] : groups[index - 1]?.dropped ? [] : [HISTORY_MARKER]))
   let text = renderGroups()
-  if (text.length <= limit) return text
+  let size = textCost(text, weighted)
+  if (size <= limit) return text
 
   const removable = groups.filter(group => !group.entries.some(entry => entry.protected))
-  const isTask = (group: { entries: ReplayEntry[]; text: string }): boolean =>
-    group.entries.some(entry => entry.task) && group.text.length <= (limit - protectedText.length) / 2
+  const isTask = (group: { entries: ReplayEntry[]; cost: number }): boolean =>
+    group.entries.some(entry => entry.task) && group.cost <= historyLimit / 2
   const positions = new Map(groups.map((group, index) => [group, index]))
   const oldestFirst = removable.slice(0, -1)
-  let size = text.length
   for (const group of [...oldestFirst.filter(group => !isTask(group)), ...oldestFirst.filter(isTask)]) {
     if (size <= limit) break
     group.dropped = true
     const position = positions.get(group)!
     const markers = 1 - Number(groups[position - 1]?.dropped ?? false) - Number(groups[position + 1]?.dropped ?? false)
-    size += markers * (HISTORY_MARKER.length + 2) - (group.text.length + 2)
+    size += markers * (HISTORY_MARKER.length + 2) - (group.cost + 2)
   }
 
   // A result the current turn still has to act on is refused rather than dropped.
@@ -153,14 +180,16 @@ export function boundReplay(
     if (dropLast) last!.dropped = true
     for (const group of groups) group.text = renderEntries(group.entries)
     text = renderGroups()
-    if (text.length <= limit) return text
+    if (textCost(text, weighted) <= limit) return text
     for (const group of groups) {
       if (group.dropped) continue
-      group.text = shortenGroup(group.entries, group.text.length, group.text.length - (text.length - limit))
+      group.text = shortenGroup(group.entries, group.cost, group.cost - (textCost(text, weighted) - limit), weighted)
       text = renderGroups()
-      if (text.length <= limit) return text
+      if (textCost(text, weighted) <= limit) return text
     }
   }
+  // Only the character count refuses a replay; the higher estimate just leaves less history.
+  if (text.length <= fullLimit) return text
   throw new KiroACPError("Replay context window cannot retain tool call names and truncation markers", -1, {
     reason: "replay-window-too-small"
   })
