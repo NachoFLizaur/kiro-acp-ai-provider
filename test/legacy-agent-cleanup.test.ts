@@ -10,7 +10,6 @@ import { generateAgentConfig as currentAgentConfig, generateToollessAgentConfig,
 const cleanups: Array<() => void> = []
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup() })
 const NAME = "opencode-deadbeef"
-/** Profiles of earlier versions had no bridge environment. */
 function generateAgentConfig(options: Parameters<typeof currentAgentConfig>[0]) {
   const config = currentAgentConfig(options)
   for (const entry of Object.values(config.mcpServers as Record<string, { env?: unknown }>)) delete entry.env

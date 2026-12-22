@@ -2,9 +2,12 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
+import * as inventory from "../src/agent-inventory"
+import * as legacy from "../src/legacy-agent-cleanup"
 import { createPrivateAgent } from "../src/private-agent"
 import { failureFixture } from "./failure-fixtures"
 
+const { externalAgentNames } = inventory
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 function workspaceWithEveryRoot() {
@@ -24,7 +27,12 @@ function workspaceWithEveryRoot() {
 }
 
 test.skipIf(process.platform === "win32")("v2 starts with the filesystem root as workspace", async () => {
-  const h = failureFixture({ cwd: "/" })
+  const h = failureFixture({ cwd: "/" }), home = join(h.cwd, "home"), visited: string[] = []
+  const spies = [
+    spyOn(os, "homedir").mockReturnValue(home),
+    spyOn(legacy, "cleanupLegacyAgentConfigs").mockImplementation(async cwd => { visited.push(cwd) }),
+    spyOn(inventory, "externalAgentNames").mockImplementation(cwd => { visited.push(cwd); return externalAgentNames(home) }),
+  ]
   try {
     await h.client.start()
     await h.client.createSession()
@@ -33,7 +41,8 @@ test.skipIf(process.platform === "win32")("v2 starts with the filesystem root as
     const cwd = h.processes[0].messages.find((m: any) => m.method === "session/new").params.cwd
     expect(cwd.startsWith(join(data, "cwd"))).toBe(true)
     expect(fs.readdirSync(cwd)).toEqual([])
-  } finally { await h.dispose() }
+    expect(visited).toEqual(["/", "/"])
+  } finally { await h.dispose(); for (const spy of spies) spy.mockRestore() }
 })
 
 test("a Windows home directory as workspace gets a private profile in its data directory", () => {

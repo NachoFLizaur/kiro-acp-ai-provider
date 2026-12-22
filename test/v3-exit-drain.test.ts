@@ -72,8 +72,9 @@ test("a permission request read after the exit is never approved", async () => {
   child.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...request(900) }) + "\n")
   expect(child.messages.at(-1).result.outcome).toEqual({ outcome: "selected", optionId: "allow_once" })
   const sent = child.messages.length
+  const drained = new Promise<void>(resolve => Reflect.get(h.client, "readline").once("close", () => resolve()))
   writeAndExit(child, [...backlog(sessionId), request(901)])
-  await Bun.sleep(20)
+  await deadline(drained)
   expect(onPermission).toHaveBeenCalledTimes(1)
   expect(child.messages.slice(sent)).toEqual([])
   expect(h.client.sessionUsable(sessionId, "tool")).toBe(false)

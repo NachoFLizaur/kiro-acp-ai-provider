@@ -29,7 +29,6 @@ function move(from: string, to: string) {
   const mode = fs.statSync(from).mode
   fs.chmodSync(from, 0o700); fs.renameSync(from, to); fs.chmodSync(to, mode)
 }
-/** Rename a directory as if a process that no longer runs had created it. */
 function abandon(path: string, tag = (own: string) => own.replace(/-[0-9]+$/, `-${DEAD}`)): string {
   const name = basename(path), split = name.lastIndexOf("-"), kind = /^(.*-)([a-f0-9]{16}-[0-9]+)$/.exec(name.slice(0, split))!
   const abandoned = join(dirname(path), `${kind[1]}${tag(kind[2]!)}${name.slice(split)}`)
