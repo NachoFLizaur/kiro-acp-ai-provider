@@ -216,6 +216,7 @@ class IPCServerImpl implements IPCServer {
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
   private readonly bodyIntake = { bytes: 0 }
   private readonly retiredCallIds: Set<string>
+  private readonly completedCallIds = new Set<string>()
   private readonly laneRouter: LaneRouter
   private readonly secret: string
   private readonly canDeliverResult: IPCServerOptions["canDeliverResult"]
@@ -338,6 +339,8 @@ class IPCServerImpl implements IPCServer {
   }
 
   retireCall(callId: string): void {
+    // A cancellation can cross with the result of a call that has already finished.
+    if (this.completedCallIds.has(callId)) return
     const first = !this.retiredCallIds.has(callId)
     this.retiredCallIds.add(callId)
     if (this.retiredCallIds.size > MAX_RETIRED_CALL_IDS) {
@@ -565,7 +568,13 @@ class IPCServerImpl implements IPCServer {
     const response = timedOut ? result : this.admitResult(callId, entry, result)
     // A write that fails on a closed connection also emits "finish".
     const intact = () => !req.socket.destroyed && !req.socket.errored
-    res.once("finish", () => entry.settleWritten?.(response === entry.hostResult && intact()))
+    res.once("finish", () => {
+      const written = response === entry.hostResult && intact()
+      if (written) this.completedCallIds.add(callId)
+      if (this.completedCallIds.size > MAX_RETIRED_CALL_IDS)
+        this.completedCallIds.delete(this.completedCallIds.values().next().value!)
+      entry.settleWritten?.(written)
+    })
     res.once("close", () => entry.settleWritten?.(false))
     respond(res, 200, response)
   }

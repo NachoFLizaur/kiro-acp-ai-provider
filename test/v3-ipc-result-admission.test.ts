@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
+import { connect } from "node:net"
 import { createIPCServer } from "../src/ipc-server"
 
 test("an error result from an unusable owner returns fixed text without host output", async () => {
@@ -78,4 +79,47 @@ for (const failAt of [1, 2, 3]) test(`an admission-hook exception refuses at bou
     expect(await response.json()).toEqual({ status: "error", code: "TOOL_CANCELLED", error: "Tool execution was cancelled" })
     expect(server.hasRetiredCall("guarded")).toBe(true)
   } finally { await server.stop() }
+})
+
+for (const reason of ["mcp-cancelled", "bridge-closed"]) test(`a ${reason} marker reports a call that has not arrived yet, but not one whose result was delivered`, async () => {
+  const cancelled: string[] = [], server = createIPCServer({ canDeliverResult: () => true, onToolCallCancelled: id => { cancelled.push(id) } })
+  await server.start()
+  server.getLaneRouter().register("session", call => server.resolveToolResult({ callId: call.callId, result: "done" }), "lane", "turn")
+  const post = async (route: string, callId: string) => (await fetch(`http://127.0.0.1:${server.getPort()}${route}`, {
+    method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` },
+    body: JSON.stringify({ callId, toolName: "echo", args: {}, reason, laneId: "lane", laneGeneration: "turn" })
+  })).json()
+  try {
+    expect(await post("/tool/pending", "finished")).toEqual({ status: "success", result: "done" })
+    await post("/tool/cancel", "finished")
+    expect(cancelled).toEqual([])
+    await post("/tool/cancel", "early")
+    expect(cancelled).toEqual(["early"])
+    expect(await post("/tool/pending", "early")).toMatchObject({ code: "TOOL_CANCELLED" })
+    for (let i = 0; i < 1000; i++) await post("/tool/pending", `later-${i}`)
+    expect(Reflect.get(server, "completedCallIds").size).toBe(1000)
+  } finally { await server.stop() }
+})
+
+test("a marker still reports a call whose connection died while its result was written", async () => {
+  const cancelled: string[] = [], server = createIPCServer({ canDeliverResult: () => true, onToolCallCancelled: id => { cancelled.push(id) } })
+  await server.start()
+  const body = JSON.stringify({ callId: "cut", toolName: "echo", args: {}, laneId: "lane", laneGeneration: "turn" })
+  const socket = connect(server.getPort()!, "127.0.0.1"), authorization = `Bearer ${server.getSecret()}`
+  let written: Promise<boolean> | undefined
+  const arrived = new Promise<void>(resolve => server.getLaneRouter().register("session", () => resolve(), "lane", "turn"))
+  try {
+    // Nobody reads the answer, so most of it stays unsent until the connection dies.
+    socket.pause()
+    socket.write(`POST /tool/pending HTTP/1.1\r\nHost: localhost\r\nAuthorization: ${authorization}\r\nContent-Length: ${body.length}\r\n\r\n${body}`)
+    await arrived
+    written = server.resultWritten!("cut")
+    server.resolveToolResult({ callId: "cut", result: "", content: [{ type: "image", mimeType: "image/png", data: "A".repeat(4_000_000) }] })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    socket.destroy()
+    expect(await written).toBe(false)
+    await fetch(`http://127.0.0.1:${server.getPort()}/tool/cancel`, { method: "POST", headers: { authorization },
+      body: JSON.stringify({ callId: "cut", reason: "bridge-closed", laneId: "lane", laneGeneration: "turn" }) })
+    expect(cancelled).toEqual(["cut"])
+  } finally { socket.destroy(); await server.stop() }
 })
