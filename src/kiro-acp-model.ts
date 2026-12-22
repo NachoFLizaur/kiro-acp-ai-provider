@@ -50,6 +50,7 @@ import {
   continuationIdentityMatches,
   type ContinuationHistory
 } from "./continuation-history"
+import { releaseToolCallArguments } from "./tool-call-identity"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
@@ -3218,7 +3219,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const calls = bufferedToolCalls
       bufferedToolCalls = []
       savePendingTurn({
-        pendingToolCalls: new Map(calls.map(c => [c.callId, c])),
+        pendingToolCalls: new Map(calls.map(c => [c.callId, releaseToolCallArguments(c)])),
         outputCharCount,
         nextSegment: streamSegment + 1,
         stalledMs,
@@ -3229,9 +3230,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const saved = this.pendingTurns.get(sessionId)
       if (saved) rememberCallOwner(this.client, saved.pendingToolCalls.keys(), { ...this.ownerOf(saved), sessionId })
       streamClosed = true
-      // Settlement clears a call's arguments while earlier calls wait for the reader.
-      for (const { call, args } of calls.map(call => ({ call, args: call.args }))) {
-        const argsJson = JSON.stringify(args)
+      for (const call of calls) {
+        const argsJson = JSON.stringify(call.args)
         writePart({ type: "tool-input-start", id: call.callId, toolName: call.toolName }, true)
         writePart({ type: "tool-input-delta", id: call.callId, delta: argsJson }, true)
         writePart({ type: "tool-input-end", id: call.callId }, true)
