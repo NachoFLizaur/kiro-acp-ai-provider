@@ -165,7 +165,7 @@ Without `x-opencode-session-id` or `x-session-affinity`, tool results resume the
 
 `await kiro.getClient().executeCommand(sessionId, "compact")` uses native session compaction on v3; v2 forwards Kiro's own command. The SDK sends its instructions again after Kiro reports that compaction completed; a successful reply alone does not cause that. Compaction can cost credits. On v3, compact is refused while a prompt is running (the error has no `data.reason`) and while other tool work is pending (`data.reason === "session-busy"`).
 
-On v3, `executeCommand(sessionId, "clear")` requires an idle session. A running prompt, pending bridge call or another clear is refused locally with `data.reason === "session-busy"`. Clear also works after invalidation: it returns an **empty** confirmed replacement in `result.data.sessionId`, closes the old session, and moves its saved conversations to the new one. No history is replayed by clear. With an affinity or a `sessionId`, later replays leave out the history from before it; otherwise the host must drop that history itself. Use the returned id for later direct commands. If a saved conversation cannot be updated, the result is `success: false`, and its `message` names the conversations that stay on the old session. On v2, clear is Kiro's own command and the SDK creates no replacement. Explicit `closeSession` rejects a running prompt with `data.reason === "session-closed"`.
+On v3, `executeCommand(sessionId, "clear")` requires an idle session. A running prompt, pending bridge call or another clear is refused locally with `data.reason === "session-busy"`. Clear also works after invalidation: it returns an **empty** confirmed replacement in `result.data.sessionId`, closes the old session, and moves its saved conversations to the new one. No history is replayed by clear. With an affinity, later replays leave out the history from before it; otherwise the host must drop that history itself. Use the returned id for later direct commands. If a saved conversation cannot be updated, the result is `success: false`, and its `message` names the conversations that stay on the old session. On v2, clear is Kiro's own command and the SDK creates no replacement. Explicit `closeSession` rejects a running prompt with `data.reason === "session-closed"`.
 
 Both engines unregister only a stream's own tool handler, so late cleanup cannot remove a newer stream's lane.
 
@@ -370,7 +370,7 @@ Other `data.reason` values:
 
 - `"agent-mode-not-confirmed/<cause>"`: a v3 session failed a safety check; `<cause>` names it.
 - `"session-cleared"`: the session was cleared during the request.
-- `"session-recovery-exhausted"`: the replacement session also asked for permission for a tool that is not from the bridge.
+- `"session-recovery-exhausted"`: the replacement session asked for permission for a tool that is not from the bridge.
 - `"prompt-cancel-timeout"`: Kiro did not stop within five seconds for a tool-image follow-up.
 - `"tool-announcement-overflow"`, `"invalid-tool-announcement"`: Kiro announced more tool calls than the size limits allow, or a malformed one.
 
