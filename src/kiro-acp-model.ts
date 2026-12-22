@@ -60,7 +60,7 @@ import { cancelLostTurns, lostTurn, rememberLostTurn, replayLostTurns } from "./
 import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
-import { withConversationLock } from "./conversation-lock"
+import { withConversationLocks } from "./conversation-lock"
 import { anyAbortSignal } from "./abort-signals"
 import {
   observeSessionRetirement,
@@ -2034,19 +2034,23 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
     if (!engineFor(this.client).scopedTools) return this.doStreamUnlocked(options)
-    const host = hostSessionFromOptions(options), affinity = affinityFromOptions(options)
-    const key = affinity
-      ? `affinity:${affinity}`
-      : host
-        ? `host:${host}`
-        : this.config.sessionId
-          ? `session:${this.config.sessionId}`
-          : undefined
     try {
-      this.client.assertHistoryIdle(affinity)
-      return await withConversationLock(this.client, key, options.abortSignal, () => this.doStreamUnlocked(options))
+      options.abortSignal?.throwIfAborted()
+      this.client.assertHistoryIdle(affinityFromOptions(options))
+      const keys = this.conversationKeys(options)
+      return await withConversationLocks(this.client, keys, () => this.doStreamUnlocked(options), options.abortSignal)
     }
     catch (error) { if (options.abortSignal?.aborted) return this.cancelledStreamResult(); throw error }
+  }
+
+  // An explicit session is also locked by id, as other conversations, clear and compact can reach it.
+  private conversationKeys(options: LanguageModelV3CallOptions): string[] {
+    const host = hostSessionFromOptions(options), affinity = affinityFromOptions(options)
+    const keys = affinity ? [`affinity:${affinity}`] : host ? [`host:${host}`] : []
+    const explicit = this.explicitFor(options, affinity)
+    if (explicit) keys.push(`session:${explicit}`)
+    if (this.config.sessionId && (explicit || !affinity)) keys.push(`session:${this.config.sessionId}`)
+    return keys
   }
 
   private async doStreamUnlocked(
@@ -3971,14 +3975,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return
     }
     const signal = anyAbortSignal(options.abortSignal, abort.signal)
-    const host = hostSessionFromOptions(options)
-    const key = affinity
-      ? `affinity:${affinity}`
-      : host
-        ? `host:${host}`
-        : this.config.sessionId
-          ? `session:${this.config.sessionId}`
-          : undefined
     const replay = partial
       ? {
         ...options,
@@ -3988,10 +3984,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         ]
       }
       : options
-    try { return await withConversationLock(this.client, key, signal, () => {
+    try { return await withConversationLocks(this.client, this.conversationKeys(options), () => {
         this.assertHistoryCurrent(sessionId)
         return this.startFreshPrompt({ ...replay, abortSignal: signal }, true, undefined, budget - 1, images)
-      }) }
+      }, signal) }
     catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
   }
 

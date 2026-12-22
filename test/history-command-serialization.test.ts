@@ -118,26 +118,27 @@ test("an in-flight compact refuses prompts and clears until Kiro answers", async
   } finally { release(); await h.dispose() }
 })
 
-test("a clear during host-keyed effort setup refuses the old prompt without replay", async () => {
+test("clear waits for a host-keyed set-up of the explicit session", async () => {
   const h = v3Harness()
   let release = () => {}, entered!: () => void, setup: ReturnType<typeof spyOn> | undefined
+  let clearing: Promise<any> | undefined
   const gate = new Promise<void>(resolve => { release = resolve }), reached = new Promise<void>(resolve => { entered = resolve })
   try {
     await h.client.start()
     const old = await h.client.createSession()
     const model = new KiroACPLanguageModel("model", { client: h.client, sessionId: old.sessionId })
     setup = spyOn(model as any, "ensureEffort").mockImplementation(async () => { entered(); await gate })
-    const running = model.doStream({ headers: { "x-opencode-session-id": "owner" }, prompt: [user("old query")] }).catch(error => error)
+    const running = model.doStream({ headers: { "x-opencode-session-id": "owner" }, prompt: [user("old query")] })
     await reached
-    expect((await h.client.executeCommand(old.sessionId, "clear")).success).toBe(true)
-    const created = h.processes.flatMap(process => process.messages).filter(message => message.method === "session/new").length
+    let settled = false
+    clearing = h.client.executeCommand(old.sessionId, "clear").finally(() => { settled = true })
+    clearing.catch(() => {})
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(settled).toBe(false)
     release()
-    const error = await running
-    expect(error).toBeInstanceOf(KiroACPError)
-    expect(error.data?.reason).toBe("session-cleared")
-    expect(h.processes.flatMap(process => process.messages).filter(message => message.method === "session/prompt")).toHaveLength(0)
-    expect(h.processes.flatMap(process => process.messages).filter(message => message.method === "session/new")).toHaveLength(created)
-  } finally { release(); setup?.mockRestore(); await h.dispose() }
+    for await (const part of (await running).stream) expect(part.type).not.toBe("error")
+    expect(h.processes.flatMap(process => process.messages).filter(message => message.method === "session/prompt").map(message => message.params.sessionId)).toEqual([old.sessionId])
+  } finally { release(); setup?.mockRestore(); await clearing?.catch(() => {}); await h.dispose() }
 })
 
 test("a request queued before clear rechecks its history boundary inside the host lock", async () => {
