@@ -216,6 +216,17 @@ interface PendingTurnState {
   stallReason: string | undefined
 }
 
+/** Models of one client that hold tool turns, so a result sent through another model object finds its turn. */
+const turnHolders = new WeakMap<ACPClient, Set<KiroACPLanguageModel>>()
+
+/** Reports every change, so that a model is listed as a holder only while it holds something. */
+class HeldMap<K, V> extends Map<K, V> {
+  constructor(private readonly changed: () => void) { super() }
+  override set(key: K, value: V): this { super.set(key, value); this.changed(); return this }
+  override delete(key: K): boolean { const deleted = super.delete(key); this.changed(); return deleted }
+  override clear(): void { super.clear(); this.changed() }
+}
+
 interface SubClientEntry {
   client: ACPClient
   model: KiroACPLanguageModel
@@ -1056,7 +1067,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * When a tool call arrives via IPC, we close the stream and store state here.
    * The next doStream() (with tool results) uses this to resume.
    */
-  private pendingTurns = new Map<string, PendingTurnState>()
+  private readonly noteHolding = (): void => {
+    const holders = turnHolders.get(this.client) ?? new Set<KiroACPLanguageModel>()
+    turnHolders.set(this.client, holders)
+    if (this.pendingTurns.size > 0 || this.subClients.size > 0) holders.add(this)
+    else holders.delete(this)
+  }
+  private pendingTurns = new HeldMap<string, PendingTurnState>(this.noteHolding)
   private readonly retiredCallIds = new Map<string, string>()
   private readonly sideSessions = new Set<string>()
   private readonly promptAborts = new Map<string, AbortController>()
@@ -1069,7 +1086,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Each subagent gets its own process to prevent tool leakage between parent
    * and child sessions that would otherwise share the same kiro-cli process.
    */
-  private subClients = new Map<string, SubClientEntry>()
+  private subClients = new HeldMap<string, SubClientEntry>(this.noteHolding)
   private readonly stoppingSubClients = new Set<Promise<void>>()
 
   /**
@@ -2123,6 +2140,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   ): Promise<LanguageModelV3StreamResult> {
     if (engineFor(this.client).scopedTools)
       options = this.applyClearBoundary(options)
+    const holder = this.turnHolder(options)
+    if (holder !== this) return holder.doStreamUnlocked(options)
     const affinityId = affinityFromOptions(options)
     const isChild = typeof options.headers?.["x-parent-session-id"] === "string"
     if (isChild) {
@@ -2616,6 +2635,23 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       for (const callId of oldest.pendingToolCalls.keys()) this.client.getIPCServer()?.cancelToolCall(callId)
       this.cleanupAfterStream(oldest.sessionId, oldest.affinityId)
     }
+  }
+
+  /** The model object that waits for these tool results; an open turn goes before one whose prompt ended. */
+  private turnHolder(options: LanguageModelV3CallOptions): KiroACPLanguageModel {
+    const others = [...turnHolders.get(this.client) ?? []].filter(model => model !== this)
+    if (!others.length) return this
+    const results = this.extractToolResults(options.prompt)
+    if (!results.length) return this
+    const key = typeof options.headers?.["x-parent-session-id"] === "string" ? this.childSessionKey(options) : undefined
+    const matches = [this, ...others].flatMap(model => {
+      const holder = key ? model.subClients.get(key)?.model : model
+      const turn = holder?.findPendingTurnForResults(results, options)?.state
+      return turn ? [{ model, turn }] : []
+    })
+    // Without any id the history must prove one owner.
+    if (matches.length > 1 && matches.some(({ turn }) => turn.continuationHistory)) return this
+    return (matches.find(({ turn }) => !turn.settled) ?? matches[0])?.model ?? this
   }
 
   private findPendingTurnForResults(
