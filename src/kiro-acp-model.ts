@@ -2115,7 +2115,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     for (const [index, message] of options.prompt.entries()) {
       // Omit shared media if any source was cancelled so surviving results cannot authorize it.
       if (removedTool && isToolMediaMessage(options.prompt, index)) { changed = true; continue }
-      removedTool = false
+      if (message.role !== "tool" || options.prompt[index - 1]?.role !== "tool") removedTool = false
       if (message.role !== "tool") { prompt.push(message); continue }
       const content = message.content.map(part => {
         if (part.type !== "tool-result" || !this.cancelledToolResult(part.toolCallId)) return part
