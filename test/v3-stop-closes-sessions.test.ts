@@ -146,6 +146,27 @@ test("the wait for a graceful exit starts only after the closes, when the input 
   expect(ends[0]! - start).toBeGreaterThan(900)
 })
 
+for (const engine of ["v2", "v3"] as const) test(`${engine} a process that ends itself ten seconds after its input closed gets no signal`, async () => {
+  const warning = spyOn(console, "warn").mockImplementation(() => {})
+  cleanups.push(() => warning.mockRestore())
+  const f = await opened(1, { engine }), waits: Array<{ ms: number; run: () => void }> = []
+  const kill = spyOn(f.p, "kill"), timeout = globalThis.setTimeout
+  f.p.stdin.removeAllListeners("finish")
+  const timers = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms: number, ...args: any[]) => {
+    if (ms <= 2_000) return timeout(run, ms, ...args)
+    waits.push({ ms, run })
+    return timeout(() => {}, 0)
+  }) as any)
+  cleanups.push(() => timers.mockRestore())
+  f.p.stdin.once("finish", () => setImmediate(() => {
+    for (const wait of waits) if (wait.ms <= 10_050) wait.run()
+    setImmediate(() => f.p.exit(1))
+  }))
+  await deadline(f.h.client.stop())
+  expect(waits).toHaveLength(1)
+  expect(kill).not.toHaveBeenCalled()
+})
+
 for (const kind of ["exits", "loses its input"]) test(`a process that ${kind} during the closes is not waited for`, async () => {
   const f = await opened(2)
   f.h.handle((m, p) => {

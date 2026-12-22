@@ -394,7 +394,8 @@ interface PendingRequest {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 300_000 // 5 minutes (prompts can be long)
 const INITIALIZE_TIMEOUT_MS = 30_000
-const STOP_TIMEOUT_MS = 10_000
+// Kiro ends an engine that hangs about 10 s after its input closes; a signal at that moment would race it.
+const STOP_TIMEOUT_MS = 12_000
 const STOP_CLOSE_TIMEOUT_MS = 1_000
 const PROCESS_CLOSE_TIMEOUT_MS = 1_000
 const PRIVATE_AGENT_UPDATE_HINT = "Update kiro-cli or the SDK to a compatible build that honors KIRO_AGENT_CONFIG_DIR."
