@@ -19,6 +19,10 @@ async function needV3(h: Harness): Promise<void> {
   try { await provider.getClient().start() } catch (error: any) { if (error?.data?.reason === "v3-unsupported") skip(error.message); throw error }
   await provider.shutdown()
 }
+async function checkMapping(h: Harness, affinity: string, engine: "v2" | "v3", id: string): Promise<void> {
+  const { loadPersistedSession } = await import("../../src/session-storage"), saved = loadPersistedSession(h.cwd, affinity)
+  check(saved?.engine === engine && saved.kiroSessionId === id, `The ${engine} mapping was not saved`)
+}
 function fallbackWarning(h: Harness): void {
   const [warning] = h.fallbacks
   check(h.fallbacks.length === 1 && warning!.reason && warning!.text.includes(warning!.reason), "Fallback warning missing, repeated or without its own cause")
@@ -212,11 +216,12 @@ export const cases: Case[] = [
       const affinity = `cross-${randomUUID()}`, first = h.provider({ engine: "v3" }), a = first(h.options.model) as any
       check(typeof a.acquireSession === "function", "Acquisition observation seam missing")
       const original = await a.acquireSession(tools, affinity); await first.shutdown()
+      await checkMapping(h, affinity, "v3", original.session.sessionId)
       const fallback = h.provider({ engine: undefined, env: h.faultEnvironment("reject-trust") }), b = fallback(h.options.model) as any, before = h.wire.length
       const replacement = await b.acquireSession(tools, affinity)
       check(h.engine(fallback.getClient()) === "v2" && replacement.session.sessionId !== original.session.sessionId, "Fallback mapping not replaced")
       check(!h.wire.slice(before).some(f => f.client === fallback.getClient() && f.method === "session/load" && f.params.sessionId === original.session.sessionId), "Foreign v3 mapping loaded by v2")
-      await fallback.shutdown()
+      await fallback.shutdown(); await checkMapping(h, affinity, "v2", replacement.session.sessionId)
       const back = h.provider({ engine: "v3" }), start = h.wire.length, c = back(h.options.model) as any
       const returned = await c.acquireSession(tools, affinity)
       check(

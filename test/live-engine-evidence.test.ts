@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { cases } from "../scripts/live/cases"
 import { Harness, runCases } from "../scripts/live/harness"
@@ -234,6 +234,29 @@ for (const name of ["cross-engine", "wrapper-no-v2", "wrapper-fallback"])
       const h = faulty({}, plain); await runCases(h, [cases.find(c => c.name === name)!])
       expect(h.report.cases[0]).toMatchObject({ result, prompts: 0 })
       if (result === "SKIP") expect(h.report.cases[0]!.detail).toContain("loadSession missing")
+    })
+
+test("cross-engine accepts both switches when each mapping was saved", async () => {
+  expect(await run(faulty(), "cross-engine")).toContain("Both directions")
+})
+for (const engine of ["v3", "v2"] as const)
+  for (const [name, change] of [["is missing", undefined], ["names another engine", { engine: "other" }], ["names another session", { kiroSessionId: "other" }]] as const)
+    test(`cross-engine refuses a switch when the ${engine} mapping ${name}`, async () => {
+      const h = faulty(), provider = h.provider.bind(h)
+      h.provider = extra => {
+        const created = provider(extra), shutdown = created.shutdown.bind(created)
+        created.shutdown = async () => {
+          const last = created.getClient().getEngineStatus().engine; await shutdown()
+          const directory = join(process.env.XDG_DATA_HOME!, "kiro-acp-ai-provider/sessions")
+          for (const file of last === engine && existsSync(directory) ? readdirSync(directory, { recursive: true }) as string[] : []) {
+            if (!/cross-[a-f0-9-]+\.json$/.test(file)) continue
+            const path = join(directory, file)
+            if (change) writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), ...change })); else rmSync(path)
+          }
+        }
+        return created
+      }
+      await expect(run(h, "cross-engine")).rejects.toThrow(`${engine} mapping was not saved`)
     })
 
 const compacted = (engine: string, proc: any, sessionId: string, state: string) => engine === "v2"
