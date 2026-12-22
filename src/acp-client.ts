@@ -1824,7 +1824,9 @@ export class ACPClient {
       this.forgetContextWindow(sessionId)
       return
     }
-    await this.executeCommand(sessionId, "model", { value: modelId })
+    const { success, message } = await this.executeCommand(sessionId, "model", { value: modelId })
+    if (!success)
+      throw new KiroACPError(`Model selection was not confirmed: ${message}`, -1, { reason: "model-not-confirmed" })
     this.forgetContextWindow(sessionId)
   }
 
