@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process"
+import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { closeSync, fstatSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { basename, delimiter, isAbsolute, join, resolve } from "node:path"
@@ -118,8 +118,25 @@ for (const file of batch.files) {
 }
 `
 
+// Nothing here may keep the host process alive.
+function runDetached(file: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }, input = ""): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(file, args, { ...options, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
+      clearTimeout(timer)
+      if (error) reject(error)
+      else resolve(stdout)
+    })
+    const timer = setTimeout(() => child.kill(), 5000)
+    timer.unref()
+    child.unref()
+    for (const stream of [child.stdin, child.stdout, child.stderr]) (stream as { unref?(): void } | null)?.unref?.()
+    child.stdin?.on("error", () => {})
+    child.stdin?.end(input)
+  })
+}
+
 /** Check age, defaults and liveness before deletion so ambiguous files remain untouched. */
-export function cleanupLegacyAgentConfigs(cwd: string): void {
+export async function cleanupLegacyAgentConfigs(cwd: string): Promise<void> {
   if (process.platform === "win32") return
   const verified: Array<{ fd: number; name: string; dev: number; ino: number; size: number; mtimeMs: number }> = []
   try {
@@ -142,11 +159,7 @@ export function cleanupLegacyAgentConfigs(cwd: string): void {
         if (!historical(JSON.parse(readFileSync(fd, "utf8")), name, cwd)) continue
         if (processes === undefined) {
           try {
-            processes = execFileSync("/bin/ps", ["-axo", "args"], {
-              encoding: "utf8",
-              timeout: 5000,
-              maxBuffer: 16 * 1024 * 1024
-            })
+            processes = await runDetached("/bin/ps", ["-axo", "args"], {})
           } catch {
             return
           }
@@ -179,16 +192,14 @@ export function cleanupLegacyAgentConfigs(cwd: string): void {
       const launch = createPrivateAgent({ name: "kiro-acp-cleanup" }, workspace)
       try {
         launch.verify()
-        execFileSync(node, ["--input-type=commonjs", "-e", REMOVE_VERIFIED], {
+        await runDetached(node, ["--input-type=commonjs", "-e", REMOVE_VERIFIED], {
           cwd: launch.directory,
-          input: JSON.stringify({
-            target: agents,
-            directory: { dev: agentsInfo.dev, ino: agentsInfo.ino },
-            files: verified.map(({ fd, ...file }) => file)
-          }),
           env: { ...process.env, NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: "" },
-          stdio: ["pipe", "ignore", "ignore"], timeout: 5000,
-        })
+        }, JSON.stringify({
+          target: agents,
+          directory: { dev: agentsInfo.dev, ino: agentsInfo.ino },
+          files: verified.map(({ fd, ...file }) => file)
+        }))
       } finally { launch.cleanup() }
     }
   } catch { /* cleanup must never prevent startup */ }

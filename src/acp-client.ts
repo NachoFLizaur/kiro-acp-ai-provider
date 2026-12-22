@@ -744,7 +744,7 @@ export class ACPClient {
     })
 
     if (this.options.agent && !engineFor(this).scopedTools) {
-      cleanupLegacyAgentConfigs(cwd)
+      void cleanupLegacyAgentConfigs(cwd)
       try { this.setupAgentConfig(toolsFilePath) } catch (error) {
         await this.stop()
         throw new KiroACPConnectionError(`Private agent profile verification failed: ${(error as Error).message}`)

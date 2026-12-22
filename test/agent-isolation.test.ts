@@ -118,10 +118,15 @@ test("startup actually removes a provable old generated workspace profile", asyn
   const path = join(agents, `${name}.json`)
   writeFileSync(path, JSON.stringify(generateToollessAgentConfig({ name })))
   const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000); utimesSync(path, old, old)
-  const original = cp.execFileSync
-  const exec = spyOn(cp, "execFileSync").mockImplementation(((...args: any[]) => args[0] === "/bin/ps" ? "" : Reflect.apply(original, cp, args)) as typeof cp.execFileSync)
+  const original = cp.execFile
+  const exec = spyOn(cp, "execFile").mockImplementation(((...args: any[]) => {
+    if (args[0] !== "/bin/ps") return Reflect.apply(original, cp, args)
+    queueMicrotask(() => args[3](null, ""))
+    return { unref() {} }
+  }) as any)
   try {
     await h.client.start()
+    for (let attempt = 0; existsSync(path) && attempt < 200; attempt++) await Bun.sleep(20)
     expect(existsSync(path)).toBe(false)
     expect(Reflect.get(h.client, "privateAgent")).toBeDefined()
   } finally { exec.mockRestore() }
