@@ -2150,6 +2150,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (turn.settled.stopReason !== "cancelled") {
             if (this.discardedTurns.has(turn.promptAbort)) return this.cancelledStreamResult()
             for (const callId of turn.pendingToolCalls.keys()) this.client.getIPCServer()?.cancelToolCall(callId)
+            // Calls the host never saw belong to the prompt that ended.
+            const lane = this.sessionToolsFiles.get(pending.sessionId)
+            if (lane?.generation) this.client.getIPCServer()?.cancelLane?.(lane.filePath, lane.generation)
             const last = options.prompt.at(-1)
             const trailing = last?.role === "tool" || isToolMediaMessage(options.prompt, options.prompt.length - 1)
             const unseen = this.unseenResults((this.withoutCancelledResults(options) ?? options).prompt, turn)
@@ -4016,6 +4019,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
   }
 
+  // Results that were never sent need the continuation of a settled turn, not the end of its prompt.
+  private async continueEndedTurn(
+    options: LanguageModelV3CallOptions,
+    abort: AbortController
+  ): Promise<LanguageModelV3StreamResult> {
+    const signal = anyAbortSignal(options.abortSignal, abort.signal)
+    try {
+      return await withConversationLocks(
+        this.client, this.conversationKeys(options), () => this.doStreamUnlocked(options), signal)
+    } catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
+  }
+
   private async resumeWithToolResults(
     sessionId: string,
     options: LanguageModelV3CallOptions,
@@ -4025,6 +4040,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       throw new Error(`No pending turn for session ${sessionId}`)
     }
 
+    const request = options, endedEarly = new Error("The prompt ended before its tool results were sent")
     const continued: InternalCallOptions = {
       ...options,
       [forkedContinuation]: turn.detached,
@@ -4059,7 +4075,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         initialCarry: turn.carry,
         initialSettled: turn.settled,
         recoverPrompt: engineFor(this.client).scopedTools
-          ? (error, partial) => this.recoverPromptStream(sessionId, options, turn.promptAbort, error, 1, [], partial)
+          ? (error, partial) => error === endedEarly
+            ? this.continueEndedTurn(request, turn.promptAbort)
+            : this.recoverPromptStream(sessionId, options, turn.promptAbort, error, 1, [], partial)
           : undefined,
         recoverAfterOutput: engineFor(this.client).scopedTools,
         savePendingTurn: (state) => {
@@ -4074,7 +4092,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         },
       })
 
-      const laneRouter = this.client.getLaneRouter()
+      const laneRouter = this.client.getLaneRouter(), alreadySettled = turn.settled
       if (!turn.settled) {
         laneRouter?.updateHandler(sessionId, onToolCall)
         this.client.setPromptCallback(sessionId, onUpdate)
@@ -4095,7 +4113,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
       }
 
-      attachPromise(turn.promptPromise)
+      const unsent = engineFor(this.client).scopedTools && !alreadySettled && !turn.promptAbort.signal.aborted &&
+        this.pendingTurns.get(sessionId) === turn && !turn.failure &&
+        turn.settled && turn.settled.stopReason !== "cancelled"
+      attachPromise(unsent ? Promise.reject(endedEarly) : turn.promptPromise)
 
       return {
         stream: readable,
