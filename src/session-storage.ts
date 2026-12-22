@@ -4,12 +4,13 @@ import {
   readFileSync,
   mkdirSync,
   readdirSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   existsSync
 } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
-import { isAbsolute, join } from "node:path"
+import { basename, isAbsolute, join } from "node:path"
 import { homedir } from "node:os"
 import { openRegularFile } from "./private-filesystem"
 
@@ -20,6 +21,7 @@ import { openRegularFile } from "./private-filesystem"
 export interface PersistedSession {
   kiroSessionId: string
   lastUsed: number
+  affinityId?: string | null
   agentName?: string
   engine?: "v2" | "v3"
   supersededSessionId?: string
@@ -59,10 +61,33 @@ function getSessionDir(cwd: string): string {
   return join(getXdgDataHome(), APP_DIR, "sessions", cwdHash)
 }
 
+/** Plain ids keep their own name; "~" separates every other id from plain ids and "_default". */
 export function getSessionFilePath(cwd: string, affinityId?: string): string {
-  const sanitized = affinityId ? affinityId.replace(/[^a-zA-Z0-9_-]/g, "_") : undefined
-  const fileName = sanitized ? `${sanitized}.json` : "_default.json"
-  return join(getSessionDir(cwd), fileName)
+  const directory = getSessionDir(cwd)
+  if (!affinityId) return join(directory, "_default.json")
+  const readable = affinityId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64)
+  const hash = createHash("sha256").update(affinityId).digest("hex").slice(0, 32)
+  const unique = join(directory, `${readable}~${hash}.json`)
+  if (!/^[a-zA-Z0-9_-]+$/.test(affinityId) || affinityId.toLowerCase() === "_default") return unique
+  const plain = join(directory, `${affinityId}.json`)
+  return existsSync(unique) || existsSync(promptHashesPath(unique)) ||
+    [plain, promptHashesPath(plain)].some(path => storedName(path) !== basename(path))
+    ? unique
+    : plain
+}
+
+function promptHashesPath(sessionPath: string): string { return sessionPath.replace(/\.json$/, ".prompt.json") }
+
+// A case-insensitive file system can hold another id's file at this path.
+function storedName(path: string): string {
+  try { return basename(realpathSync.native(path)) } catch { return basename(path) }
+}
+
+// Records without an owner predate hashed names, where "_" could stand for any character.
+function ownsRecord(data: { affinityId?: unknown } | null, affinityId?: string): boolean {
+  if (!data) return false
+  if (data.affinityId !== undefined) return data.affinityId === (affinityId || null)
+  return !!affinityId && /^(?:[a-z]+_[a-zA-Z0-9]{20,}|[a-zA-Z0-9-]+)$/.test(affinityId)
 }
 
 function readStored(path: string): string {
@@ -92,6 +117,7 @@ export function persistSession(
     const data: PersistedSession = {
       kiroSessionId: sessionId,
       lastUsed: Date.now(),
+      affinityId: affinityId || null,
       ...(agentName === undefined ? {} : { agentName }),
       ...(engine === undefined ? {} : { engine }),
       ...((supersededSessionId ?? retained?.supersededSessionId) === undefined
@@ -125,10 +151,11 @@ export function replacePersistedSessions(
   let names: string[] = []
   try { names = readdirSync(directory) } catch {}
   for (const name of names) {
-    if (!/^[a-zA-Z0-9_-]+\.json$/.test(name)) continue
+    if (!/^[a-zA-Z0-9_~-]+\.json$/.test(name)) continue
     try {
       const data = JSON.parse(readStored(join(directory, name))) as PersistedSession | null
-      if (data?.kiroSessionId === previous && data.engine === "v3") records.set(name.slice(0, -5), data)
+      const key = data?.affinityId ?? name.slice(0, -5)
+      if (data?.kiroSessionId === previous && data.engine === "v3" && ownsRecord(data, key)) records.set(key, data)
     } catch {}
   }
   for (const key of known) {
@@ -148,6 +175,7 @@ export function replacePersistedSessions(
         temporary,
         JSON.stringify({
           ...preserved,
+          affinityId: key,
           kiroSessionId: replacement,
           lastUsed: Date.now(),
           engine: "v3",
@@ -172,14 +200,15 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
         temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
       writeFileSync(
         temporary,
-        JSON.stringify({ ...data, cleared: true, clearPrefix: boundary.prefix, clearStart: boundary.start }),
+        JSON.stringify({
+          ...data, affinityId: affinity, cleared: true, clearPrefix: boundary.prefix, clearStart: boundary.start
+        }),
         { mode: 0o600 }
       )
       renameSync(temporary, path)
     }
     const path = getPromptHashesFilePath(cwd, affinity)
-    let previous: PersistedPromptHashes | undefined
-    try { previous = JSON.parse(readStored(path)) } catch {}
+    const previous = loadPromptRecord(cwd, affinity)
     if (!owned && !previous?.cleared) return
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(
@@ -187,6 +216,7 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
       JSON.stringify({
         hashes: [],
         ...previous,
+        affinityId: affinity,
         lastUsed: Date.now(),
         cleared: true,
         clearPrefix: boundary.prefix,
@@ -201,8 +231,8 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
 /** Read clear intent independently: neither native retirement nor session expiry may erase it. */
 export function loadClearBoundary(cwd: string, affinity: string): ClearBoundary | undefined {
   try {
-    const data = JSON.parse(readStored(getPromptHashesFilePath(cwd, affinity))) as PersistedPromptHashes
-    if (data.cleared !== true) return
+    const data = loadPromptRecord(cwd, affinity)
+    if (data?.cleared !== true) return
     return {
       prefix:
         Array.isArray(data.clearPrefix) &&
@@ -229,6 +259,7 @@ export function clearPersistedSession(cwd: string, affinityId?: string): void {
 interface PersistedPromptHashes {
   hashes: string[]
   lastUsed: number
+  affinityId?: string
   cleared?: true
   clearPrefix?: string[]
   clearStart?: string
@@ -236,7 +267,14 @@ interface PersistedPromptHashes {
 }
 
 function getPromptHashesFilePath(cwd: string, affinityId: string): string {
-  return getSessionFilePath(cwd, affinityId).replace(/\.json$/, ".prompt.json")
+  return promptHashesPath(getSessionFilePath(cwd, affinityId))
+}
+
+function loadPromptRecord(cwd: string, affinityId: string): PersistedPromptHashes | undefined {
+  try {
+    const data = JSON.parse(readStored(getPromptHashesFilePath(cwd, affinityId))) as PersistedPromptHashes
+    return ownsRecord(data, affinityId) ? data : undefined
+  } catch { return undefined }
 }
 
 /** Persist restart-continuation fingerprints without storing message text. */
@@ -249,16 +287,14 @@ export function persistPromptHashes(
   try {
     const filePath = getPromptHashesFilePath(cwd, affinityId)
     mkdirSync(join(filePath, ".."), { recursive: true, mode: 0o700 })
-    const data: PersistedPromptHashes = { hashes, lastUsed: Date.now() }
+    const data: PersistedPromptHashes = { hashes, lastUsed: Date.now(), affinityId }
     if (cancelledSession) data.cancelledSession = createHash("sha256").update(cancelledSession).digest("hex")
     // Preserve clear intent across fingerprint changes so expiry cannot restore old history.
-    try {
-      const previous = JSON.parse(readStored(filePath)) as PersistedPromptHashes
-      if (previous.cleared)
-        Object.assign(data, {
-          cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart
-        })
-    } catch {}
+    const previous = loadPromptRecord(cwd, affinityId)
+    if (previous?.cleared)
+      Object.assign(data, {
+        cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart
+      })
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
     renameSync(tmpPath, filePath)
@@ -270,9 +306,9 @@ export function persistPromptHashes(
 /** Check fresh hashes and ownership before trusting cancellation so changed proof refuses. */
 export function loadPromptCancellation(cwd: string, affinityId: string, hashes: string[]): boolean {
   try {
-    const data = JSON.parse(readStored(getPromptHashesFilePath(cwd, affinityId))) as PersistedPromptHashes
+    const data = loadPromptRecord(cwd, affinityId)
     const saved = loadPersistedSession(cwd, affinityId)
-    return !!saved &&
+    return !!saved && !!data &&
       hasFreshTimestamp(data.lastUsed) &&
       Array.isArray(data.hashes) &&
       data.hashes.length === hashes.length &&
@@ -284,8 +320,8 @@ export function loadPromptCancellation(cwd: string, affinityId: string, hashes: 
 /** Always reject disk timestamps outside the past 24 hours before restoration; return null. */
 export function loadPromptHashes(cwd: string, affinityId: string): string[] | null {
   try {
-    const data = JSON.parse(readStored(getPromptHashesFilePath(cwd, affinityId))) as PersistedPromptHashes
-    if (!hasFreshTimestamp(data.lastUsed)) return null
+    const data = loadPromptRecord(cwd, affinityId)
+    if (!data || !hasFreshTimestamp(data.lastUsed)) return null
     if (!Array.isArray(data.hashes) || !data.hashes.every((h) => typeof h === "string")) return null
     return data.hashes
   } catch {
@@ -300,7 +336,7 @@ export function loadPersistedSession(cwd: string, affinityId?: string): Persiste
     const raw = readStored(filePath)
     const data = JSON.parse(raw) as PersistedSession
 
-    if (!hasFreshTimestamp(data.lastUsed)) return null
+    if (!ownsRecord(data, affinityId) || !hasFreshTimestamp(data.lastUsed)) return null
     if (!data.kiroSessionId || typeof data.kiroSessionId !== "string") return null
 
     return data
