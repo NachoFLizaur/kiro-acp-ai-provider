@@ -171,8 +171,10 @@ const interruptedResults = new WeakMap<ACPClient, Set<string>>()
 const preparedClearPrompts = new WeakMap<LanguageModelV3Prompt, ClearBoundary>()
 const forkedContinuation = Symbol("forked-continuation")
 const supersededLegacySession = Symbol("superseded-legacy-session")
+/** The affinity the host uses for a turn that runs without it, so its next result is matched. */
+const conversationOwner = Symbol("conversation-owner")
 type InternalCallOptions = LanguageModelV3CallOptions & {
-  [forkedContinuation]?: boolean; [supersededLegacySession]?: string
+  [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
 }
 
 interface TurnCarry {
@@ -2123,6 +2125,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
                 ...options,
                 abortSignal: signal,
                 [forkedContinuation]: turn.detached,
+                [conversationOwner]: turn.conversationAffinity,
                 headers: { ...options.headers, "x-session-affinity": turn.affinityId }
               } as InternalCallOptions,
               true
@@ -2229,6 +2232,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           ...options,
           abortSignal: anyAbortSignal(options.abortSignal, lost.signal),
           [forkedContinuation]: lost.detached,
+          [conversationOwner]: lost.conversationAffinity,
           headers: { ...options.headers, "x-session-affinity": lost.affinityId }
         }
         try { return await this.startFreshPrompt(replay, engineFor(this.client).scopedTools) }
@@ -3653,6 +3657,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const separate: InternalCallOptions = {
         ...options,
         [forkedContinuation]: true,
+        [conversationOwner]: affinityId,
         headers: { ...options.headers, "x-session-affinity": undefined }
       }
       options = separate
@@ -3834,7 +3839,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             carry: state.carry,
             affinityId: affinityFromOptions(options),
             hostSessionId: hostSessionFromOptions(options),
-            conversationAffinity: affinityId,
+            conversationAffinity: (options as InternalCallOptions)[conversationOwner] ?? affinityId,
             continuationHistory:
               !hostSessionFromOptions(options) && !affinityId ? continuationHistory(options.prompt) : null,
             detached,
