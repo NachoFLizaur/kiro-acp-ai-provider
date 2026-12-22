@@ -430,6 +430,7 @@ export class ACPClient {
   private readonly promptCallbacks = new Map<string, (update: SessionUpdate) => void>()
   private readonly promptTokens = new Map<string, symbol>()
   private running = false
+  private draining = false
   startedToolless = false
   private stderrBuffer = ""
   private toolsFilePath: string | null = null
@@ -865,6 +866,7 @@ export class ACPClient {
       }) })
 
     this.running = true
+    this.draining = false
 
     proc.stderr?.on("data", (chunk: Buffer) => {
       evidence.stderr(chunk)
@@ -883,6 +885,7 @@ export class ACPClient {
       if (this.process !== proc) return
       const unexpected = this.running
       if (unexpected) processFailed(this, true)
+      this.draining = unexpected
       this.running = false
       if (unexpected || engineFor(this).scopedTools)
         for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()]))
@@ -1113,6 +1116,7 @@ export class ACPClient {
     const previous = this.agentTeardown
     const graceful = this.running
     this.running = false
+    this.draining = false
     const teardown = this.agentTeardown = (async () => {
       await previous
       const proc = this.process
@@ -1408,6 +1412,12 @@ export class ACPClient {
       (action === "prompt" || (!!this.options.agent && !!entry.serverName && !this.clearingSessions.has(sessionId)))
   }
 
+  // Output read after a crash still counts; tools and approvals need a live process.
+  private outputUsable(sessionId: string): boolean {
+    return this.sessionUsable(sessionId, "prompt") ||
+      this.draining && this.v3StartupReady && this.v3Sessions.isReady(sessionId)
+  }
+
   /** Refuse an unusable session without repair, asynchronous work or filesystem access.
    * @internal */
   assertSessionMode(sessionId: string): void {
@@ -1678,7 +1688,7 @@ export class ACPClient {
         0,
       )
       const promptResult = result as { stopReason: string }
-      this.assertSessionMode(sessionId)
+      if (!this.outputUsable(sessionId)) this.assertSessionMode(sessionId)
       if (promptResult?.stopReason === "cancelled") this.cancelSessionCalls(sessionId)
       if (!promptResult || typeof promptResult !== "object" || typeof promptResult.stopReason !== "string") {
         throw new KiroACPError("Invalid response from session/prompt: missing stopReason", -1)
@@ -2906,7 +2916,7 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
-    if (engineFor(this).scopedTools && (!sessionId || !this.sessionUsable(sessionId, "prompt"))) return
+    if (engineFor(this).scopedTools && (!sessionId || !this.outputUsable(sessionId))) return
     if (
       !engineFor(this).scopedTools && this.options.agent && sessionId && this.sessionMcpEntries.has(sessionId) &&
       update.sessionUpdate === "current_mode_update" &&
