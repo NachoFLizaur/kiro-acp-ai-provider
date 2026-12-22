@@ -30,7 +30,7 @@ import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
-import { embeddedBridge } from "./bridge-launch"
+import { embeddedBridge, hasBytes } from "./bridge-launch"
 import {
   consumeLostPrompt,
   forgetLostPrompts,
@@ -2316,6 +2316,7 @@ export class ACPClient {
       this.temporaryBridgeCleanup = undefined
     }
 
+    const source = embeddedBridge()
     try {
       const modulePath = typeof import.meta.url === "string" && import.meta.url
         ? fileURLToPath(import.meta.url)
@@ -2333,15 +2334,16 @@ export class ACPClient {
             && (info.mode & 0o002) === 0
             && ((info.mode & 0o020) === 0 || ((moduleInfo.mode & 0o020) !== 0 && info.gid === moduleInfo.gid))
         }
-        if (info.isFile() && !info.isSymbolicLink() && trusted) {
+        const packaged = () => !source || hasBytes(directPath, source.bytes)
+        if (info.isFile() && !info.isSymbolicLink() && trusted && packaged()) {
           this.resolvedBridgePath = directPath
+          this.verifyResolvedBridge = packaged
           this.bridgeVerificationStub = undefined
           return directPath
         }
       }
     } catch { /* use the embedded bridge */ }
 
-    const source = embeddedBridge()
     if (source) {
       try {
         const extracted = extractBridge(source)
