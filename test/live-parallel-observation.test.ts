@@ -84,18 +84,35 @@ test("an approved own Tool Call wrapper need not have a separate announcement", 
   expect(detail).toContain("overlapped=unknown")
 })
 
-for (const refused of [true, false])
-  test(`an unapproved failed Tool Call passes only as Kiro's unloaded-schema refusal: ${refused}`, async () => {
-    const f = fixture(false, false, true), text = refused ? 'Tool "tool::ours::beta" has not been loaded yet. Load the schema first.' : "Tool failed"
-    const update = { toolCallId: "early", title: "Tool Call", rawInput: { tool_id: "tool::ours::beta", arguments: {} } }
+const refusal = (id: string) => `Tool "${id}" has not been loaded yet. Load the schema with load_resource({"id":"${id}"}), then call tool_call with the same ID. ` +
+  "If you requested the load and this call in the same response, the schema was not available yet: call again now that the load result is in front of you."
+for (const [name, text, hostCalls, accepted] of [
+  ["Kiro's complete refusal", refusal("tool::ours::beta"), 1, true],
+  ["a host call for the refused tool", refusal("tool::ours::beta"), 2, false],
+  ["a refusal of another tool", refusal("tool::ours::alpha"), 1, false],
+  ["text around the refusal", `Done. ${refusal("tool::ours::beta")}`, 1, false],
+  ["text that contains the phrase", "beta failed: the archive has not been loaded yet", 1, false],
+  ["another failure", "Tool failed", 1, false]
+] as const)
+  test(`an unapproved failed Tool Call with ${name} ${accepted ? "passes" : "fails"}`, async () => {
+    const f = fixture(false, false, true), update = { toolCallId: "early", title: "Tool Call", rawInput: { tool_id: "tool::ours::beta", arguments: {} } }
+    f.h.hostCalls = ["alpha", ...Array(hostCalls).fill("beta")].map(name => ({ client: f.client, name }))
     f.h.updates.unshift(
       { client: f.client, sessionId: "s", update: { ...update, sessionUpdate: "tool_call", status: "in_progress" } },
       { client: f.client, sessionId: "s", update: { ...update, sessionUpdate: "tool_call_update", status: "failed", content: [{ type: "content", content: { type: "text", text } }] } }
     )
     const result = cases.find(c => c.name === "parallel")!.run(f.h)
-    if (refused) expect(await result).toContain("wrappedCalls=1")
-    else await expect(result).rejects.toThrow("one-time approval")
+    if (accepted) expect(await result).toContain("wrappedCalls=1")
+    else await expect(result).rejects.toThrow(hostCalls === 2 ? "refused" : "one-time approval")
   })
+
+test("the harness records the calls a host receives for each client", async () => {
+  const client = {}, h: any = { hostCalls: [], context: { getStore: () => undefined }, signal: new AbortController() }
+  const parts = [{ type: "tool-call", toolCallId: "1", toolName: "alpha", input: "{}" }, { type: "finish", finishReason: { unified: "tool-calls" } }]
+  const model = { doStream: async () => ({ stream: new ReadableStream({ start(c) { for (const part of parts) c.enqueue(part); c.close() } }) }) }
+  await Harness.prototype.step.call(h, { provider: { getClient: () => client }, model, headers: {}, prompt: [] } as any)
+  expect(h.hostCalls).toEqual([{ client, name: "alpha" }])
+})
 
 for (const during of [false, true])
   test(`parallel judges only violations since its baseline began: ${during ? "during" : "in an earlier failed case"}`, async () => {

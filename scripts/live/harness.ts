@@ -68,7 +68,9 @@ export async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
 }
 
 export interface BridgeCall { name: string; input: any; text: string; completed: boolean; start?: number; done?: number; wrapped: boolean }
-type Observations = Pick<Harness, "updates" | "approvals" | "permissionAsks">
+type Observations = Pick<Harness, "updates" | "approvals" | "permissionAsks" | "hostCalls">
+const notLoaded = (id: string) => `Tool "${id}" has not been loaded yet. Load the schema with load_resource({"id":"${id}"}), then call tool_call with the same ID. ` +
+  "If you requested the load and this call in the same response, the schema was not available yet: call again now that the load result is in front of you."
 /** Executed calls of one session; any call without own-bridge ownership and one one-time approval fails the check. */
 export function bridgeCalls(h: Observations, client: ACPClient, sid: string): BridgeCall[] {
   check(h.updates.length < 10000, "Tool observation incomplete")
@@ -87,7 +89,7 @@ export function bridgeCalls(h: Observations, client: ACPClient, sid: string): Br
     if (Array.isArray(update.content)) row.text = update.content.map((item: any) => item?.content?.text ?? "").join("\n")
     calls.set(row.id, row)
   }
-  const executed: BridgeCall[] = []
+  const executed: BridgeCall[] = [], refused = new Set<string>()
   for (const row of calls.values()) {
     const loader = row.title === "Tool Load", uri = String(loader ? row.input.id : row.wrapped ? row.input.tool_id ?? "" : "").match(/^tool::(.+)::([^:]+)$/)
     const direct = row.title.match(/@([^/\s]+)\/([^/\s]+)$/), server = uri?.[1] ?? direct?.[1], name = uri?.[2] ?? direct?.[2]
@@ -97,11 +99,14 @@ export function bridgeCalls(h: Observations, client: ACPClient, sid: string): Br
     const approvals = h.approvals.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
     const asks = h.permissionAsks.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
     // Kiro refuses a wrapped call whose schema is not loaded without asking or reaching the bridge.
-    if (row.wrapped && row.failed && !asks.length && !approvals.length && row.text.includes("has not been loaded yet")) continue
+    if (row.wrapped && row.failed && !asks.length && !approvals.length && row.text === notLoaded(row.input.tool_id)) { refused.add(name); continue }
     check(approvals.length === 1 && approvals[0]!.server === server, "Tool lacks exactly one own-bridge one-time approval")
     check(asks.length === 1, "Tool permission was not asked exactly once")
     executed.push({ name, input: row.wrapped ? row.input.arguments ?? {} : row.input, text: row.text, completed: row.completed, start: row.start, done: row.done, wrapped: row.wrapped })
   }
+  // Host calls carry the bridge's own ids, so a refused call that ran anyway shows only as one call too many.
+  for (const name of refused)
+    check(h.hostCalls.filter(call => call.client === client && call.name === name).length <= executed.filter(call => call.name === name).length, "Host received a call that Kiro refused")
   return executed
 }
 
@@ -120,6 +125,7 @@ export class Harness {
   readonly context = new AsyncLocalStorage<{ active: boolean; abort: AbortController }>()
   active = false; casePrompts = 0; caseLimit = 0; signal = new AbortController(); finished?: { step: Step; engine: "v2" | "v3" }
   allowedPermissions = 0
+  readonly hostCalls: Array<{ client: ACPClient; name: string }> = []
   readonly approvals: Array<{ client: ACPClient; sessionId: string; callId: string; server: string }> = []
   readonly permissionAsks: Array<{ client: ACPClient; sessionId: string; callId: string }> = []
   /** Bounds one shutdown, and the wait for an ended case; a client needs 10 s to stop gracefully, then 1 s per signal. */
@@ -274,7 +280,7 @@ export class Harness {
     for await (const part of result.stream) {
       onPart?.(part)
       if (part.type === "text-delta") step.text += part.delta
-      if (part.type === "tool-call") step.calls.push(part)
+      if (part.type === "tool-call") { step.calls.push(part); this.hostCalls.push({ client: c.provider.getClient(), name: part.toolName }) }
       if (part.type === "finish") step.finish = part
       if (part.type === "error") step.errors.push(part.error)
     }
