@@ -2829,7 +2829,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     let userAbortHandler: (() => void) | undefined
     if (options.abortSignal) {
-      userAbortHandler = () => promptAbort.abort()
+      userAbortHandler = () => {
+        promptAbort.abort()
+        // An open stream cleans up when its prompt settles; a closed one with unread calls does not.
+        if (streamClosed) releaseTurn(promptAbort.signal.reason)
+      }
       options.abortSignal.addEventListener("abort", userAbortHandler, { once: true })
     }
 
