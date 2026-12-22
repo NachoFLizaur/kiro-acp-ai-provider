@@ -120,6 +120,9 @@ export class Harness {
   allowedPermissions = 0
   readonly approvals: Array<{ client: ACPClient; sessionId: string; callId: string; server: string }> = []
   readonly permissionAsks: Array<{ client: ACPClient; sessionId: string; callId: string }> = []
+  /** Bounds one shutdown, and the wait for an ended case; a client needs 10 s to stop gracefully, then 1 s per signal. */
+  settleMs = 15000
+  private teardown: Promise<unknown> = Promise.resolve()
   private fallen = new WeakSet<ACPClient>()
   private pending = new WeakMap<ACPClient, Map<unknown, any>>()
   private undo: Array<() => void> = []
@@ -154,6 +157,7 @@ export class Harness {
     }
     this.undo.push(() => { console.warn = warn })
     wrap("start", original => function(this: ACPClient, ...args: any[]) {
+      if (h.ended()) return Promise.reject(new CheckFailure("Case ended"))
       const started = original.apply(this, args)
       started.then(() => { if (this.getEngineStatus().fallbackReason) h.fallen.add(this) }, () => {})
       return started
@@ -211,7 +215,9 @@ export class Harness {
     })
     wrap("stop", original => function(this: ACPClient, ...args: any[]) { h.descendants(); return original.apply(this, args) })
   }
+  private ended(): boolean { return this.context.getStore()?.active === false }
   provider(extra: Partial<KiroACPProviderSettings> = {}): KiroACPProvider {
+    check(!this.ended(), "Case ended")
     const cwd = extra.cwd ?? this.cwd
     if (!this.agentSnapshots.has(cwd)) this.agentSnapshots.set(cwd, this.agentInventory(cwd))
     const provider = this.sdk.createKiroAcp({ cwd: this.cwd, ...(this.options.engine ? { engine: this.options.engine } : {}), agent: "live-check", effort: this.options.effort,
@@ -250,7 +256,8 @@ export class Harness {
     )
     return id
   }
-  getControl() {
+  async getControl() {
+    check(!this.ended(), "Case ended")
     return this.control ??= (async () => {
       const before = argv().length, provider = this.provider(), init = await provider.getClient().start()
       const session = await provider.getClient().createSession(); return { provider, session, init, launches: argv().slice(before).filter(row => row.args[0] === "acp" && !row.fault) }
@@ -287,10 +294,11 @@ export class Harness {
   async turn(c: Conversation, first?: Step): Promise<Step> {
     let step = first ?? await this.step(c)
     for (let i = 0; step.calls.length; i++) { check(i < 4 && !step.errors.length, "Tool loop exceeded limit or failed"); this.results(c, step); step = await this.step(c) }
-    check(!step.errors.length && step.finish?.finishReason.unified === "stop", "Turn did not finish successfully")
+    check(!step.errors.length && step.finish?.finishReason.unified === "stop", "Turn did not finish successfully"); check(!this.ended(), "Case ended")
     c.prompt.push({ role: "assistant", content: [{ type: "text", text: step.text }] }); this.finished = { step, engine: this.engine(c.provider.getClient()) }; return step
   }
-  getBaseline() {
+  async getBaseline() {
+    check(!this.ended(), "Case ended")
     return this.baseline ??= (async () => {
       const conversation = this.conversation("In ONE response call alpha and beta once each in parallel. Load schemas if deferred. Then reply with both exact results only.")
       const prompts = this.report.prompts, first = await this.step(conversation)
@@ -346,7 +354,11 @@ export class Harness {
     child.kill("SIGKILL")
   }
   async shutdown(): Promise<void> {
-    await bounded(Promise.allSettled([...this.providers].map(p => p.shutdown())).then(() => Promise.allSettled([...this.clients].map(c => c.stop()))), 6000)
+    this.control = this.baseline = undefined
+    const work = this.teardown = this.teardown
+      .then(() => Promise.allSettled([...this.providers].map(p => p.shutdown())))
+      .then(() => Promise.allSettled([...this.clients].map(c => c.stop())))
+    await bounded(work, this.settleMs)
   }
   residue() {
     this.descendants()
@@ -368,30 +380,43 @@ export class Harness {
   }
 }
 
+/** Run cases one after another; a case that fails must settle, with its shutdown, before the next one starts. */
+export async function runCases(h: Harness, selected: Case[]): Promise<void> {
+  let unsettled: string | undefined
+  for (const item of selected) {
+    if (unsettled) {
+      h.report.cases.push({ name: item.name, result: "FAIL", detail: `not run: ${unsettled} or its shutdown did not settle`, prompts: 0 }); h.save(); continue
+    }
+    h.active = true; h.casePrompts = 0; h.caseLimit = item.prompts; h.signal = new AbortController()
+    const context = { active: true, abort: h.signal }, used = h.report.prompts, violations = h.violations.length, finished = h.finished
+    const work = h.context.run(context, async () => item.run(h))
+    try {
+      const detail = await bounded(work, h.options.timeout)
+      h.checkWorkspaceAgents()
+      check(h.violations.length === violations, h.violations.slice(violations).join("; "))
+      h.report.cases.push({ name: item.name, result: "PASS", detail, prompts: h.report.prompts - used })
+    } catch (error) {
+      context.active = false; h.active = false; h.finished = finished; context.abort.abort()
+      const stopped = await h.shutdown().then(() => true, () => false)
+      const settled = await bounded(work.then(() => {}, () => {}), h.settleMs).then(() => true, () => false)
+      if (!stopped || !settled) unsettled = item.name
+      const policy = h.violations.slice(violations)
+      h.report.cases.push({
+        name: item.name,
+        result: error instanceof CheckSkip && !policy.length ? "SKIP" : "FAIL",
+        detail: policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only"),
+        prompts: h.report.prompts - used
+      })
+    } finally { context.active = false; h.active = false; h.canaries = []; h.save() }
+  }
+}
+
 export async function runChecks(options: Options, selected: Case[]): Promise<void> {
   const sdk: typeof import("../../src/index") = await import(new URL("../../dist/index.js", import.meta.url).href)
   const h = new Harness(options, sdk)
   try {
     check(process.env.KIRO_LIVE_AUTHENTICATED === "1", "Real-home guarded whoami required")
-    for (const item of selected) {
-      h.active = true; h.casePrompts = 0; h.caseLimit = item.prompts; h.signal = new AbortController()
-      const context = { active: true, abort: h.signal }, used = h.report.prompts, violations = h.violations.length
-      try {
-        const detail = await bounded(h.context.run(context, () => item.run(h)), options.timeout)
-        h.checkWorkspaceAgents()
-        check(h.violations.length === violations, h.violations.slice(violations).join("; "))
-        h.report.cases.push({ name: item.name, result: "PASS", detail, prompts: h.report.prompts - used })
-      } catch (error) {
-        const policy = h.violations.slice(violations)
-        h.report.cases.push({
-          name: item.name,
-          result: error instanceof CheckSkip && !policy.length ? "SKIP" : "FAIL",
-          detail: policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only"),
-          prompts: h.report.prompts - used
-        })
-        h.active = false; h.signal.abort(); await h.shutdown().catch(() => {})
-      } finally { context.active = false; h.active = false; h.canaries = []; h.save() }
-    }
+    await runCases(h, selected)
   } finally {
     await h.close().catch(() => { h.report.cases.push({ name: "cleanup", result: "FAIL", detail: "Shutdown left processes/files or timed out", prompts: 0 }) })
     h.save(); if (h.report.cases.some(row => row.result === "FAIL")) process.exitCode = 1

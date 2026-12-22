@@ -61,6 +61,7 @@ for (const kind of ["missing-approval", "repeated-approval", "repeated-ask", "fo
 
 test("shared baseline records split delivery instead of asserting parallelism", async () => {
   const h: any = {
+    ended: () => false,
     report: { prompts: 0 },
     tokens: { alpha: "ALPHA", beta: "BETA" },
     conversation: () => ({}),
