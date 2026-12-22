@@ -80,7 +80,7 @@ async function main(): Promise<void> {
   const abort = new AbortController()
   const interrupt = () => { abort.abort(new Error("Interrupted")); process.exitCode = 130 }
   const terminate = () => { abort.abort(new Error("Terminated")); process.exitCode = 143 }
-  process.once("SIGINT", interrupt); process.once("SIGTERM", terminate)
+  process.on("SIGINT", interrupt); process.on("SIGTERM", terminate)
   try {
     for (const name of ["project", "bin", "data", "config", "cache", "state", "tmp"]) mkdirSync(join(scratch, name), { mode: 0o700 })
     writeFileSync(join(scratch, "bin/kiro-cli"), guardScript(), { mode: 0o700 })
@@ -115,11 +115,12 @@ async function main(): Promise<void> {
     console.log(`Prompts: ${report.prompts}/${report.maxPrompts}; report: ${options.report}`)
     if (report.cases.some(row => row.result === "FAIL")) process.exitCode = failureExit(process.exitCode)
   } finally {
-    await stopWorker(); process.removeListener("SIGINT", interrupt); process.removeListener("SIGTERM", terminate)
+    await stopWorker()
     if (!releaseScratch(scratch)) {
       console.error(`Scratch kept at ${scratch}: a login check or worker may still use it. Real Kiro settings and agents were not verified`)
       process.exitCode = failureExit(process.exitCode)
     } else if (snapshotConfiguration(home) !== before) { console.error("Real Kiro settings or agents changed; no automatic restore attempted"); process.exitCode = failureExit(process.exitCode) }
+    process.removeListener("SIGINT", interrupt); process.removeListener("SIGTERM", terminate)
   }
 }
 if (import.meta.main) {

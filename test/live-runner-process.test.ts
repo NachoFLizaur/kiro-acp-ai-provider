@@ -16,7 +16,10 @@ if (process.env.KIRO_LIVE_WORKER !== "1") {
   if (mode === "watchdog") globalThis.setTimeout = (run, ms, ...rest) => timer(run, ms > 100000 ? 1500 : ms, ...rest)
   if (mode === "stuck-login") globalThis.setTimeout = (run, ms, ...rest) => timer(run, ms === 25000 ? 100 : ms, ...rest)
 }
-process.once("SIGINT", () => writeFileSync(process.env.LIVE_TEST_ROOT + "/interrupted", ""))
+process.once("SIGINT", () => {
+  if (process.env.LIVE_TEST_MODE === "twice") process.kill(process.pid, "SIGINT")
+  writeFileSync(process.env.LIVE_TEST_ROOT + "/interrupted", "")
+})
 if (process.env.KIRO_LIVE_WORKER === "1") {
   writeFileSync(process.env.KIRO_LIVE_REPORT, '{"cases":[')
   await new Promise(done => setTimeout(done, 15000)); process.exit(1)
@@ -60,9 +63,9 @@ test("an interrupted run keeps its exit code and still writes a report when the 
   expect(result.scratch).toEqual([])
 }, 20000)
 
-test("an interrupted login check ends before its scratch directory is removed", async () => {
+for (const mode of ["once", "twice"]) test(`a login check interrupted ${mode} ends before its scratch directory is removed`, async () => {
   const check = 'until [ -e "$LIVE_TEST_ROOT/interrupted" ]; do sleep 0.05; done; sleep 0.3; if [ -d "$TMPDIR" ]; then echo kept; else echo removed; fi > "$LIVE_TEST_ROOT/note"'
-  const result = await interrupted(check, scratch => existsSync(join(scratch, "argv.jsonl")), "SIGINT")
+  const result = await interrupted(check, scratch => existsSync(join(scratch, "argv.jsonl")), "SIGINT", undefined, mode)
   expect(result).toMatchObject({ exit: 130, note: "kept", scratch: [], report: undefined })
 }, 20000)
 
