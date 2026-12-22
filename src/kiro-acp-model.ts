@@ -2169,6 +2169,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             turn.failure ??= error
             turn.settled ??= { stopReason: "error" }
             this.pendingTurns.set(pending.sessionId, turn)
+            // The refused session took the conversation over, and a clear must still find it here.
+            if (turn.affinityId) rememberSessionMapping(this.client, pending.sessionId, turn.affinityId)
             throw error
           } finally {
             if (this.pendingTurns.get(pending.sessionId) !== turn) this.config.turns?.release(turn.promptAbort)
@@ -2274,7 +2276,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           headers: { ...options.headers, "x-session-affinity": lost.affinityId }
         }
         try { return await this.startFreshPrompt(replay, engineFor(this.client).scopedTools) }
-        catch (error) { if (lost.signal?.aborted) return this.cancelledStreamResult(); throw error }
+        catch (error) {
+          if (lost.signal?.aborted) return this.cancelledStreamResult()
+          if (lost.affinityId && engineFor(this.client).scopedTools)
+            rememberSessionMapping(this.client, lost.sessionId, lost.affinityId)
+          throw error
+        }
       }
       if (
         !lost &&
