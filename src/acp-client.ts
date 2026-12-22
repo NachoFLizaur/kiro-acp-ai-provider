@@ -385,6 +385,7 @@ interface PendingRequest {
   reject: (error: Error) => void
   method: string
   timer: ReturnType<typeof setTimeout> | null
+  cancelled?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -913,7 +914,8 @@ export class ACPClient {
       evidence.exit(code, signal)
       if (this.process !== proc) return
       const unexpected = this.running
-      if (unexpected) processFailed(this, true)
+      const cancelled = this.rejectCancelledPrompts()
+      if (unexpected) processFailed(this, true, cancelled)
       this.draining = unexpected
       this.running = false
       if (unexpected || engineFor(this).scopedTools)
@@ -1146,6 +1148,7 @@ export class ACPClient {
     const graceful = this.running
     this.running = false
     this.draining = false
+    this.rejectCancelledPrompts()
     const teardown = this.agentTeardown = (async () => {
       await previous
       const proc = this.process
@@ -1194,6 +1197,19 @@ export class ACPClient {
     this.ipcServer = null
     this.ipcPort = null
     try { await server?.stop() } catch { /* nothing else depends on it */ }
+  }
+
+  // The next message waits for a cancelled prompt, and an ending process no longer has to answer it.
+  private rejectCancelledPrompts(): string[] {
+    const sessions: string[] = []
+    for (const [id, pending] of this.pending) {
+      if (!pending.cancelled) continue
+      this.pending.delete(id)
+      clearTimeout(pending.timer ?? undefined)
+      sessions.push(pending.sessionId!)
+      pending.reject(new KiroACPConnectionError("Client is not running"))
+    }
+    return sessions
   }
 
   private rejectStoppedRequests(): void {
@@ -1741,6 +1757,8 @@ export class ACPClient {
           }
           return
         }
+        for (const pending of this.pending.values())
+          if (pending.method === "session/prompt" && pending.sessionId === sessionId) pending.cancelled = true
         this.sendNotification("session/cancel", { sessionId })
       }
       if (signal.aborted) {
