@@ -66,3 +66,21 @@ for (const engine of ["v2", "v3"] as const) {
     child.exit(0)
   })
 }
+
+test("a rejected v2 engine value releases the tool server and private directories", async () => {
+  const h = harness({ engine: "v2" })
+  let server: any
+  h.handle((m, p) => {
+    if (m.method !== "initialize") return
+    server = h.client.getIPCServer()
+    p.stderr.write("error: invalid value 'v2' for '--agent-engine <ENGINE>'\n")
+    p.exit(2)
+    return true
+  })
+  await expect(h.client.start()).rejects.toThrow("v2 engine value rejected")
+  cleanups.push(() => server?.stop())
+  expect(server.getPort()).toBeNull()
+  expect(h.client.getIPCServer()).toBeNull()
+  expect(Reflect.get(h.client, "privateAgent")).toBeUndefined()
+  expect(Reflect.get(h.client, "privateSessionDirectory")).toBeUndefined()
+})

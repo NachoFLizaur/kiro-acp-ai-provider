@@ -652,7 +652,10 @@ export class ACPClient {
       const unavailable = evidence.unavailable("v2")
       if (unavailable) { await this.shutdown(); throw new KiroV2CompatibilityError(unavailable) }
       const rejection = evidence?.rejection("v2")
-      if (rejection === "v2 value rejected") throw new KiroV2CompatibilityError("v2 engine value rejected")
+      if (rejection === "v2 value rejected") {
+        await this.shutdown()
+        throw new KiroV2CompatibilityError("v2 engine value rejected")
+      }
       if (rejection !== "engine flag rejected") throw error
       this.readline?.close()
       this.readline = null
