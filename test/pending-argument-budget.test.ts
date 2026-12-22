@@ -66,6 +66,9 @@ for (const engine of ["v2", "v3"] as const) test(`${engine} accepts several brid
     const laneId = entry.args[entry.args.indexOf("--tools") + 1], laneGeneration = JSON.parse(readFileSync(laneId, "utf8")).laneGeneration
     const sizes = [10 * 1024 * 1024 - 1024, 10 * 1024 * 1024 - 1024, 10 * 1024 * 1024 - 1024, 5_000_000, 600_000]
     const emitted: string[] = []
+    const router = server.getLaneRouter(), route = router.route.bind(router), admitted: Parameters<typeof route>[0][] = []
+    // A step ends when no further call arrives for a moment, so route the calls together once all of them are admitted.
+    spyOn(router, "route").mockImplementation(call => { if (admitted.push(call) === sizes.length) for (const held of admitted) route(held) })
     const read = (async () => { for await (const part of result.stream) if (part.type === "tool-call") emitted.push(part.toolCallId) })()
     for (const [index, size] of sizes.entries()) requests.push(fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
       method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` },
