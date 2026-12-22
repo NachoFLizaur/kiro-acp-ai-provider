@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { getSessionFilePath, loadPersistedSession, persistSession } from "../src/session-storage"
@@ -83,4 +84,28 @@ test("a partly saved clear names the rebound conversations and keeps both sessio
     for (const sessionId of [previous, replacement])
       expect(await h.client.prompt({ sessionId, prompt: [], onUpdate() {} })).toEqual({ stopReason: "end_turn" })
   } finally { writes?.mockRestore(); await h.dispose() }
+})
+
+for (const kind of ["malformed", "unreadable", ...(process.platform === "win32" ? [] : ["a pipe"])]) test(`a clear fails for a conversation whose saved mapping is ${kind}`, async () => {
+  const h = v3Harness()
+  let reads: { mockRestore(): void } | undefined
+  try {
+    await h.client.start()
+    const { sessionId: previous } = await h.client.createSession(), path = getSessionFilePath(h.cwd, "broken")
+    persistSession(h.cwd, previous, "broken", undefined, "v3")
+    rememberSessionMapping(h.client, previous, "broken")
+    if (kind === "malformed") fs.writeFileSync(path, "{")
+    else if (kind === "a pipe") { fs.unlinkSync(path); expect(spawnSync("mkfifo", [path]).status).toBe(0) }
+    else {
+      const open = fs.openSync
+      reads = spyOn(fs, "openSync").mockImplementation(((file: any, ...args: any[]) => {
+        if (file === path) throw new Error("input/output error")
+        return Reflect.apply(open, fs, [file, ...args])
+      }) as any)
+    }
+    const result = await h.client.executeCommand(previous, "clear")
+    expect(result.success).toBe(false)
+    expect(result.message).toContain("broken")
+    expect(h.client.getSessionReplacement(previous)).toBe(previous)
+  } finally { reads?.mockRestore(); await h.dispose() }
 })

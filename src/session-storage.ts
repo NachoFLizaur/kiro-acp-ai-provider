@@ -164,6 +164,7 @@ export function replacePersistedSessions(
   for (const key of known) {
     if (!existsSync(getSessionFilePath(cwd, key)))
       records.set(key, { kiroSessionId: previous, lastUsed: Date.now(), engine: "v3", agentName })
+    else try { JSON.parse(readStored(getSessionFilePath(cwd, key))) } catch { failed.push(key) }
   }
   const changed: string[] = []
   for (const [key, data] of records) {
