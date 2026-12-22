@@ -3538,6 +3538,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       let deliveries = this.steeringLedger.entries(steeringKey)
       if (deliveries.length > 0) {
         await this.steeringLedger.reconcile(steeringKey)
+        if (options.abortSignal?.aborted) {
+          if (created && sessionAffinity) clearPersistedSession(this.client.getCwd(), sessionAffinity)
+          await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
+          if (!engineFor(this.client).scopedTools) this.cleanupAfterStream(session.sessionId, sessionAffinity)
+          return this.cancelledStreamResult()
+        }
         deliveries = this.steeringLedger.matching(steeringKey, userMessages(options.prompt))
       }
       const carried = deliveries.filter(entry => entry.state === "carried")

@@ -13,6 +13,7 @@
     "test/affinity-tool-delivery-proof.test.ts",
     "test/image-cancellation-settlement.test.ts",
     "test/image-shared-process.test.ts",
+    "test/steering-reconcile-cancel.test.ts",
     "test/abort-signals.test.ts",
     "test/image-follow-up-errors.test.ts",
     "test/image-follow-up-tools.test.ts",
