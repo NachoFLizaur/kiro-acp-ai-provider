@@ -1216,7 +1216,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           })
         }
         if (affinityId) this.persistSessionBinding(sessionId, affinityId)
-        else persistSession(this.client.getCwd(), sessionId, undefined, agentName, engineFor(this.client).id)
         return { session: loaded, created: false }
       } catch (err) {
         // Only an isolation refusal or a missing session permits replacing the explicit session.

@@ -85,3 +85,13 @@ test("a clear marker still filters history when the explicit session it does not
     expect(result.body).not.toContain("OLD")
   } finally { await provider.shutdown(); await h.dispose() }
 })
+
+for (const engine of engines) test(`${engine} saves no mapping when the explicit session is loaded without an affinity`, async () => {
+  const h = sessionFixture(engine)
+  h.save("other", "_default")
+  try {
+    expect((await turn(h.model({ sessionId: "explicit" }), { prompt: [user("Q")] })).error).toBeUndefined()
+    expect(h.log()).toEqual(["load:explicit", "prompt:explicit"])
+    expect(loadPersistedSession(h.cwd, "_default")?.kiroSessionId).toBe("other")
+  } finally { await h.dispose() }
+})
