@@ -9,11 +9,11 @@ test("two conversations starting on one explicit session leave it usable", async
     const ask = (id: string) => turn(model, { headers: affinity(id), prompt: [user(id)] })
     const [one, two] = await Promise.all([ask("one"), ask("two")])
     expect(one.error).toBeUndefined()
-    if (two.error) expect(two.error.message).toBe("Prompt already in progress")
-    expect(h.log().filter(entry => !entry.startsWith("prompt"))).toEqual(["load:explicit"])
+    expect(two.error).toBeUndefined()
+    expect(h.log().filter(entry => entry.startsWith("load"))).toEqual(["load:explicit"])
     expect(existsSync(h.client.getSessionToolsFilePath("explicit")!)).toBe(true)
     for (const id of ["one", "two"]) expect((await ask(id)).error).toBeUndefined()
-    expect(new Set(h.prompts().map(m => m.params.sessionId))).toEqual(new Set(["explicit"]))
+    expect(h.prompts().slice(-2).map(m => m.params.sessionId)).toEqual(["explicit", "explicit"])
   } finally { await h.dispose() }
 })
 
@@ -32,6 +32,6 @@ test("a second conversation waits for the explicit session's set-up", async () =
     expect(readFileSync(path, "utf8")).toBe(before)
     release()
     expect((await one).error).toBeUndefined()
-    await two
+    expect((await two).error).toBeUndefined()
   } finally { release(); await h.dispose() }
 })

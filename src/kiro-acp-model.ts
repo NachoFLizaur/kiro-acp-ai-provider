@@ -70,6 +70,7 @@ import {
   retireSession,
   sessionSuperseded,
   sessionNeedsRecovery,
+  sessionPrompting,
   shareSessionLoad
 } from "./v3-turn-recovery"
 
@@ -3654,6 +3655,24 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    */
   private async startFreshPrompt(
     options: LanguageModelV3CallOptions,
+    ...rest: [reset?: boolean, preferredSessionId?: string, recoveryBudget?: number, recoveryImages?: ContentBlock[]]
+  ): Promise<LanguageModelV3StreamResult> {
+    // v3 callers already hold these locks for the whole request.
+    if (engineFor(this.client).scopedTools) return this.sendFreshPrompt(options, ...rest)
+    let entered = false
+    try {
+      return await withConversationLocks(this.client, this.conversationKeys(options), () => {
+        entered = true
+        return this.sendFreshPrompt(options, ...rest)
+      }, options.abortSignal)
+    } catch (error) {
+      if (!entered && options.abortSignal?.aborted) return this.cancelledStreamResult()
+      throw error
+    }
+  }
+
+  private async sendFreshPrompt(
+    options: LanguageModelV3CallOptions,
     reset = false,
     preferredSessionId?: string,
     recoveryBudget = 1,
@@ -3662,8 +3681,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const restartingProcess = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
     let beside = false
+    const separated = (options as InternalCallOptions)[forkedContinuation] === true
     const explicit = reset ? undefined : this.explicitSession(affinityId)
-    if (!reset && (affinityId || explicit)) {
+    if (!reset && !separated && !preferredSessionId && (affinityId || explicit)) {
+      const saved = explicit || !affinityId ? undefined : loadPersistedSession(this.client.getCwd(), affinityId)
+      const target = explicit ?? (saved && (engineFor(this.client).scopedTools
+        ? this.client.getSessionReplacement(saved.kiroSessionId) : saved.kiroSessionId))
+      // Another model may own the open prompt; one this model has cancelled is only finishing.
+      if (target && sessionPrompting(this.client, target) && !this.promptAborts.get(target)?.signal.aborted)
+        beside = true
       for (const turn of this.pendingTurns.values()) {
         if (turn.settled) continue
         if (affinityId && turn.affinityId === affinityId || turn.sessionId === explicit) beside = true

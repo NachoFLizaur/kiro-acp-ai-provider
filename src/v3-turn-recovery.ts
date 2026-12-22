@@ -99,6 +99,11 @@ export function observeSessionRetirement(
   return () => { set.delete(reference) }
 }
 
+/** Read the client's own prompts, since every model on a client shares its native sessions. */
+export function sessionPrompting(owner: object, sessionId: string): boolean {
+  return owners.get(owner)?.hasPrompt(sessionId) === true
+}
+
 /** Check cached retirement before load so forgotten sessions cannot be reused natively. */
 export function sessionSuperseded(owner: object, sessionId: string): boolean {
   return owners.get(owner)?.registry.isForgotten(sessionId) === true
