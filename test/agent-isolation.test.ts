@@ -249,7 +249,8 @@ test("model discovery uses a private toolless process and session cwd and cleans
   await listModels({ cwd: h.cwd })
   expect(sessionCwd!.startsWith(realpathSync(h.cwd) + "/")).toBe(false)
   expect(profile.tools).toEqual([]); expect(profile.allowedTools).toEqual([]); expect(profile.mcpServers).toEqual({}); expect(profile.includeMcpJson).toBe(false)
-  expect(existsSync(sessionCwd!)).toBe(false)
+  // The process ends in the background.
+  while (existsSync(sessionCwd!)) await new Promise(setImmediate)
 })
 
 for (const method of ["session/new", "session/load"]) for (const extra of ["personal", "code-deadbeef", "kiro_custom", "missing-list", "empty-list", "missing-own", "invalid-entry"]) test(`${method} detects an unisolated mode inventory: ${extra}`, async () => {

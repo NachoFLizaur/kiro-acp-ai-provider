@@ -1,4 +1,4 @@
-import { ACPClient, type Model } from "./acp-client"
+import { ACPClient, useOnce, type Model } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { engineFor } from "./kiro-engine"
 
@@ -13,7 +13,7 @@ export interface ModelWithEfforts extends Model {
   baselineEffort?: KiroEffort
 }
 
-/** List runtime models and their opaque effort options, then shut down. */
+/** List runtime models and their opaque effort options. The process used for it ends in the background. */
 export async function listModels(options?: ListModelsOptions): Promise<ModelWithEfforts[]> {
   const client = new ACPClient({
     cwd: options?.cwd ?? process.cwd(),
@@ -21,6 +21,7 @@ export async function listModels(options?: ListModelsOptions): Promise<ModelWith
     privateSessionCwd: true,
     engine: options?.engine,
   })
+  const end = useOnce(client)
   let sessionId: string | undefined
   let originalModelId: string | undefined
 
@@ -80,11 +81,11 @@ export async function listModels(options?: ListModelsOptions): Promise<ModelWith
         try {
           await client.setModel(sessionId, originalModelId)
         } catch {
-          // Restoration is best-effort; shutdown must still run.
+          // Restoration is best-effort; the process must still end.
         }
       }
     } finally {
-      await client.stop()
+      end()
     }
   }
 }

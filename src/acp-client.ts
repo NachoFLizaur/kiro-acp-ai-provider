@@ -412,6 +412,13 @@ export interface AcpStdioMcpServer {
   env: Array<{ name: string; value: string }>
 }
 
+/** Never wait for this client's process to end; the returned function ends it in the background. */
+export let useOnce: (client: ACPClient) => () => void
+
+// One listener for all of them. Only for sessions nobody resumes: a signal can leave a session locked.
+const endingProcesses = new Set<ChildProcess>()
+const signalEnding = () => { for (const proc of endingProcesses) proc.kill("SIGTERM") }
+
 export class ACPClient {
   private readonly options: ACPClientOptions
   private readonly limits: ToolTimeLimits
@@ -435,6 +442,7 @@ export class ACPClient {
   private running = false
   private draining = false
   private closingSessions = false
+  private usedOnce = false
   private endedToolsFiles?: string[]
   startedToolless = false
   private stderrBuffer = ""
@@ -520,6 +528,13 @@ export class ACPClient {
    * early against a still-starting toolless client.
    */
   private ensureClientLock: Promise<void> = Promise.resolve()
+
+  static {
+    useOnce = client => {
+      client.usedOnce = true
+      return () => client.endUnattended()
+    }
+  }
 
   constructor(options: ACPClientOptions) {
     this.options = options
@@ -621,6 +636,7 @@ export class ACPClient {
         if (fallback !== undefined) await preserveLostPrompts(this, cleanup)
         else await cleanup()
         if (fallback !== undefined) {
+          await this.agentTeardown
           this.assertNotStopped(signal)
           const selected = engineFor(this)
           bindEngine(this, v2Engine)
@@ -1187,7 +1203,25 @@ export class ACPClient {
       }
       await this.releaseResources(toolsFiles)
     })()
-    await teardown
+    if (this.usedOnce) teardown.catch(() => {})
+    else await teardown
+  }
+
+  // Nothing here may keep the host alive; if it exits first, the process gets a signal.
+  private endUnattended(): void {
+    const proc = this.process
+    if (proc && !this.closedProcesses.has(proc)) {
+      if (!endingProcesses.size) process.on("exit", signalEnding)
+      endingProcesses.add(proc)
+      proc.once("close", () => {
+        endingProcesses.delete(proc)
+        if (!endingProcesses.size) process.off("exit", signalEnding)
+      })
+      proc.unref?.()
+      for (const pipe of [proc.stdin, proc.stdout, proc.stderr]) (pipe as { unref?(): void } | null)?.unref?.()
+    }
+    void this.stopIPCServer()
+    void this.stop().catch(() => {})
   }
 
   // An open session can stay locked after kiro-cli ends, so close it but keep its saved mapping.
@@ -1202,6 +1236,7 @@ export class ACPClient {
     await new Promise<void>(resolve => {
       const done = () => { clearTimeout(timer); proc.off("exit", done); proc.off("close", done); resolve() }
       const timer = setTimeout(done, STOP_CLOSE_TIMEOUT_MS)
+      if (this.usedOnce) timer.unref()
       proc.once("exit", done)
       proc.once("close", done)
       input.on("error", done)
@@ -1257,6 +1292,7 @@ export class ACPClient {
     const wait = (ms: number) => new Promise<boolean>(resolve => {
       const done = () => { clearTimeout(timer); resolve(true) }
       const timer = setTimeout(() => { proc.removeListener("close", done); resolve(false) }, ms)
+      if (this.usedOnce) timer.unref()
       proc.once("close", done)
     })
     if (graceful) {

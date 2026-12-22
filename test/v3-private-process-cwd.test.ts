@@ -77,7 +77,8 @@ test("v3 catalogue discovery uses private process and session cwds and cleans up
     const path = (h.spawn.mock.calls[0]![2] as any).cwd
     expect(path).not.toBe(h.cwd)
     expect(h.processes[0]!.messages.filter(m => m.method === "session/new").every(m => m.params.cwd !== path && m.params.cwd !== h.cwd)).toBe(true)
-    expect(existsSync(path)).toBe(false)
+    // The process ends in the background.
+    while (existsSync(path)) await new Promise(setImmediate)
     expect(readdirSync(h.cwd)).toEqual([])
   } finally { await h.dispose() }
 })
