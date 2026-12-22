@@ -9,6 +9,8 @@ export interface ReplayEntry {
   index: number
   text: string
   protected: boolean
+  /** Dropped after other history because the current turn started or continued with it. */
+  task?: boolean
   callNames: string[]
   end: number
 }
@@ -85,8 +87,11 @@ export function boundReplay(
   if (text.length <= limit) return text
 
   const removable = groups.filter(group => !group.entries.some(entry => entry.protected))
+  const isTask = (group: { entries: ReplayEntry[]; text: string }): boolean =>
+    group.entries.some(entry => entry.task) && group.text.length <= (limit - protectedText.length) / 2
+  const oldestFirst = removable.slice(0, -1)
   let size = text.length + HISTORY_MARKER.length + 2
-  for (const group of removable.slice(0, -1)) {
+  for (const group of [...oldestFirst.filter(group => !isTask(group)), ...oldestFirst.filter(isTask)]) {
     if (size <= limit) break
     group.dropped = true
     size -= group.text.length + 2

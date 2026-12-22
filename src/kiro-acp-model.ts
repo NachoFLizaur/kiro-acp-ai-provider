@@ -698,6 +698,16 @@ export function formatConversationReplay(
     .some((m) => m.role === "assistant" || m.role === "tool")
   const queryOnly = new Set(midTurn ? [] : queryIndexes)
   const protectedIndexes = new Set(queryIndexes)
+  const taskIndexes = new Set<number>()
+  for (let index = prompt.length - 1; index >= 0; index--) {
+    const message = prompt[index]
+    if (message.role === "user" && !isToolMediaMessage(prompt, index)) {
+      if (taskIndexes.size === 0) protectedIndexes.add(index)
+      taskIndexes.add(index)
+    }
+    // An assistant message without tool calls ended the turn before this one.
+    if (taskIndexes.size > 0 && message.role === "assistant" && !message.content.some(part => part.type === "tool-call")) break
+  }
   const queryMessages: string[] = []
   const results = new Map<string, number>()
   for (const [index, message] of prompt.entries()) {
@@ -743,6 +753,7 @@ export function formatConversationReplay(
           index,
           text: escapeMarkupText(`User: ${text}`),
           protected: protectedIndexes.has(index),
+          task: taskIndexes.has(index),
           callNames: [],
           end: index
         })
