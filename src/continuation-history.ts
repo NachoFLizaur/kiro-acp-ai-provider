@@ -195,6 +195,7 @@ function checkContinuation(
       )
     let overlapCursor = 0
     let overlap = false
+    const inPlace = new Set<string>()
     for (const [index, message] of prompt.entries()) {
       if (message.role === "system" || mediaMessages.has(index)) continue
       const hash = hashes([message])[0]
@@ -205,7 +206,11 @@ function checkContinuation(
           part.type !== "tool-call" && part.type !== "tool-result" || calls.has(part.toolCallId))
         : message.role === "tool" &&
         message.content.every(part => part.type === "tool-result" && calls.has(part.toolCallId)))
+      // A new message may repeat an earlier one, but only while that one is still in place.
+      if (index >= boundary && message.role === "user" && inPlace.has(hash) && inPlace.has(history.query ?? hash))
+        continue
       if (index >= boundary && !activeTools) return false
+      inPlace.add(hash)
       if (known.has(hash)) {
         const next = nextPosition(hash, overlapCursor)
         if (next < 0) return false

@@ -8,6 +8,7 @@
     "test/anonymous-history-compatibility.test.ts",
     "test/continuation-pruning.test.ts",
     "test/continuation-history-shape.test.ts",
+    "test/continuation-repeated-message.test.ts",
     "test/refused-continuation.test.ts",
     "test/published-api.test.ts",
     "test/v3-ignored-trust-warning.test.ts",
