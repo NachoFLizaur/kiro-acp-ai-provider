@@ -1278,6 +1278,7 @@ export class ACPClient {
       this.sessionMcpEntries.set(sessionId, mcpServers)
       if (entry) {
         await this.v3Sessions.waitForReady(entry)
+        this.assertSessionOpened(sessionId, entry)
         this.publishSessionTools(sessionId)
       }
       return session
@@ -1330,6 +1331,7 @@ export class ACPClient {
       if (entry) this.rememberHistoryTools(sessionId, effectivePath)
       if (entry) {
         await this.v3Sessions.waitForReady(entry)
+        this.assertSessionOpened(sessionId, entry)
         this.publishSessionTools(sessionId)
       }
       return session
@@ -1438,6 +1440,11 @@ export class ACPClient {
     if (!engineFor(this).scopedTools) return
     this.assertSessionMode(sessionId)
     if (!generation || generation !== this.v3Sessions.get(sessionId)) throw new KiroModeError("registration-conflict")
+  }
+
+  private assertSessionOpened(sessionId: string, entry: V3SessionEntry): void {
+    if (this.v3Sessions.get(sessionId) !== entry || !this.outputUsable(sessionId))
+      this.assertSessionAction(sessionId, entry)
   }
 
   /** Return an idle, ready resident session without reading Kiro or the filesystem.
