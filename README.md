@@ -74,7 +74,7 @@ const kiro = createKiroAcp({ cwd: process.cwd(), agent: "my-agent", engine: "v2"
 
 With no engine option, an unsupported v3 startup falls back to v2 with one warning per process naming the cause. Causes include rejected engine/trust flags, missing strict-load or close support, an ignored inline agent, and an unexpected reply shape. Spawn errors, crashes, login failures and timeouts are not treated as proof of incompatibility. Checks are prompt-free and cached by CLI identity. A conversation keeps its selected engine for that process.
 
-`engine: "v3"` forces v3 and refuses with the named cause instead of falling back. A CLI that rejects the `v2` engine value also fails clearly; the SDK does not retry without the flag. Only an older CLI that rejects the engine flag itself gets the legacy flagless retry. If both engines are unsupported, one error names both causes.
+`engine: "v3"` forces v3 and refuses with the named cause instead of falling back; the error has `data.reason === "v3-unsupported"`. A CLI that rejects the `v2` engine value also fails clearly (`"v2-unsupported"`); the SDK does not retry without the flag. Only an older CLI that rejects the engine flag itself gets the legacy flagless retry. If both engines are unsupported, one error (`"engines-unavailable"`) names both causes, also in `data.v3Cause` and `data.v2Cause`.
 
 Default mode accepts inline-agent failure notifications during its startup probe as fallback evidence; use `engine: "v3"` when a downgrade is not acceptable.
 
@@ -86,11 +86,11 @@ Read the main client's selected engine after startup with `kiro.getClient().getE
 
 ### v2 isolation
 
-With an `agent`, v2 uses a fresh read-only private profile outside the workspace and sets `KIRO_AGENT_CONFIG_DIR`. The SDK checks its bytes and directory inventory before launch, after initialization and before new/load/prompt requests. Active mode and a per-launch description prove the private origin; listed workspace/global agents are refused. Process, profile and session cwd stay outside the workspace. Stop/restart removes known private files and retains unexpected content. Windows checks links, types, bytes and read-only files, but does not audit ownership or DACLs.
+With an `agent`, v2 uses a fresh read-only private profile outside the workspace and sets `KIRO_AGENT_CONFIG_DIR`. The SDK checks its bytes and directory inventory before launch, after initialization and before new/load/prompt requests. Active mode and a per-launch description prove the private origin. The SDK also reads the agent names (the filename and `name` field of each `.json`) in the workspace's `.kiro/agents` and in `~/.kiro/agents`, only to check that no mode Kiro lists comes from them. Process, profile and session cwd stay outside the workspace. Stop/restart removes known private files and retains unexpected content. Windows checks links, types, bytes and read-only files, but does not audit ownership or DACLs.
 
 Configured v2 also excludes global agent definitions. The SDK does not change your Kiro settings. Agentless **v2** chat keeps Kiro-native behavior and uses the workspace as its process and session directory. Use `engine: "v2"` for Kiro-native agentless behavior; the v3 default denies built-in tools even without an agent. Model discovery uses private process and session directories on both engines.
 
-An explicit v2 `sessionId` is loaded independently of saved mappings; only an agent-isolation refusal replaces it and replays history. Other load errors propagate. On POSIX, legacy cleanup removes only recognized generated profiles older than seven days and not in use; when the workspace is home, this includes matching old files in `~/.kiro/agents`.
+An explicit v2 `sessionId` is loaded independently of saved mappings; only an agent-isolation refusal replaces it and replays history. Other load errors propagate. With an `agent`, on macOS and Linux, v2 startup removes from the workspace's `.kiro/agents` only profiles that earlier SDK versions generated there, older than seven days and not in use; when the workspace is home, that directory is `~/.kiro/agents`. The provider writes nothing new there.
 
 ## Configuration
 
@@ -265,6 +265,12 @@ starts a temporary private client, returns exact runtime IDs and always stops it
 v3 reads model/effort config options without switching through every model. v2
 queries each model's effort options and best-effort restores the original model.
 
+Use an id that `listModels()` returns. v3 refuses any other id before the prompt with
+`data.reason === "unknown-model"`. If Kiro's model list is not ready in time, the reason is
+`"model-options-unavailable"`; on v3 only, a selection that Kiro does not confirm gives
+`"model-not-confirmed"`. v2 checks the id only when Kiro sends a list, with the same
+`"unknown-model"` reason; without a list, the id goes to Kiro unchecked.
+
 Every `ModelWithEfforts` owns a `runtimeEfforts` array. It contains validated opaque
 values in runtime order, or `[]` when switching or option discovery is unavailable,
 invalid, incomplete, or unsupported. `baselineEffort` is present only when the same
@@ -307,7 +313,7 @@ Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-
 
 Text over 20,000 characters is paged by a bridge-local `read_tool_result_*` tool. The first page is returned with its opaque id; read later pages through that tool, not a file path. Each page has up to 20,000 characters plus a navigation footer. Images in successful structured results stay on the first response.
 
-Storage is bounded to 500,000 characters per result, 2,000,000 characters in total and 8 results per bridge. Extra text is discarded with a marker. Pages expire 5 minutes after storage, or when the bridge generation changes. IDs belong only to that bridge and turn; unknown/expired IDs fail. v2 results are not paged by this reader.
+Storage is bounded to 500,000 characters per result, 2,000,000 characters in total and 8 results per bridge. Extra text is discarded with a marker. Pages expire 5 minutes after storage, or when the bridge generation changes; when storage is full, the oldest results are dropped first, even within those 5 minutes. IDs belong only to that bridge and turn; unknown/expired IDs fail. v2 results are not paged by this reader. On both engines, a result over 10 MiB is neither delivered nor paged: Kiro gets a tool error.
 
 ### Credits and token estimates
 
@@ -341,6 +347,7 @@ This is necessary because kiro-cli's MCP tool result path doesn't reliably handl
 - **Limited per-turn options**: Temperature and similar sampling parameters are controlled by kiro-cli. Reasoning effort is the exception (see Reasoning effort)
 - **Estimated token counts**: Not billing counts; v3 needs a known window to estimate input.
 - **Process model**: A main client, a separate client for isolated toolless flows, and separate child clients as needed. Concurrent sessions use owned lanes.
+- **Size limits**: One message from Kiro can be up to 8 MiB on either engine. A larger one ends that client's kiro-cli process and every session running on it; requests that are not recovered by replay fail with a `KiroACPConnectionError` whose `reason` is `acp-frame-too-large`. A stream with more than 16 MiB of unread output or 256 MiB of unread tool payloads is cancelled with `data.reason === "stream-output-overflow"`.
 - **Revert-to-message**: The host signals reset with `x-session-reset`; this SDK uses bounded replay rather than native fork/truncate.
 - **Reasoning**: Depends on the model. The SDK forwards reasoning when Kiro emits it; effort values come from the runtime.
 - **Tool-returned images**: Use an extra prompt and a synthetic continuation in Kiro's history.
