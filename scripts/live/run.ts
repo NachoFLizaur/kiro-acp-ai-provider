@@ -33,6 +33,14 @@ export function finalizeWorkerReport(report: Report, exit: number | null): void 
   if ((exit !== 0 || !report.cases.length) && !report.cases.some(row => row.result === "FAIL"))
     report.cases.push({ name: "worker", result: "FAIL", prompts: 0, detail: "Worker did not complete cleanly" })
 }
+export async function findKiro(env: NodeJS.ProcessEnv, cwd: string): Promise<string> {
+  const { resolveKiroExecutable } = await import("../../src/kiro-command")
+  try { return resolveKiroExecutable(env, cwd) } catch { throw new Error("Install kiro-cli and log in outside this runner") }
+}
+/** Version output is free text from the CLI, so anything but a plain version stays out of the report. */
+export function reportedVersion(output?: string): string {
+  return output && /^kiro-cli \d{1,5}\.\d{1,5}\.\d{1,5}$/.test(output) ? output : "unrecognized"
+}
 async function main(): Promise<void> {
   const options = parse(process.argv.slice(2)), selected = cases.filter(item => !options.only.length || options.only.includes(item.name))
   if (options.dryRun) {
@@ -45,7 +53,7 @@ async function main(): Promise<void> {
   if (process.platform === "win32") throw new Error("Live checks need macOS or Linux process groups")
   const repository = fileURLToPath(new URL("../..", import.meta.url))
   for (const name of ["index.js", "mcp-bridge.mjs"]) if (!existsSync(join(repository, "dist", name))) throw new Error("Run bun run build first")
-  const real = Bun.which("kiro-cli"); if (!real) throw new Error("Install kiro-cli and log in outside this runner")
+  const real = await findKiro(process.env, process.cwd())
   const reportPath = resolve(options.report); if (existsSync(reportPath)) throw new Error("Report exists; choose a new path")
   const home = homedir(), before = snapshotConfiguration(home)
   cleanupScratch(tmpdir()); const scratch = createScratch(tmpdir())
@@ -63,7 +71,7 @@ async function main(): Promise<void> {
     const authEnv = Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined))
     const auth = await runPreflight(() => sdk.verifyAuthAsync({ fresh: true, env: authEnv }), AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]))
     if (!auth.installed || !auth.authenticated || auth.inconclusive) throw new Error("Existing login required; run kiro-cli login normally outside the runner")
-    env.KIRO_LIVE_AUTHENTICATED = "1"; env.KIRO_LIVE_VERSION = auth.version
+    env.KIRO_LIVE_AUTHENTICATED = "1"; env.KIRO_LIVE_VERSION = reportedVersion(auth.version)
     abort.signal.throwIfAborted()
     child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { cwd: repository, env, detached: true, stdio: ["ignore", "ignore", "pipe"] })
     child.stderr?.resume()
