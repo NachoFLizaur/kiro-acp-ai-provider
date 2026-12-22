@@ -45,9 +45,9 @@ export function createSessionDirectory(workspace: string): SessionDirectory {
         try {
           checkAncestors(parent); checkDirectory(parent, true); checkDirectory(directory, true)
           const info = lstatSync(directory)
-          if (identity && !sameIdentity(info, identity)) throw new Error("directory replaced")
-          if (process.platform !== "win32" && (info.mode & 0o777) !== 0o700) throw new Error("directory is not private")
-          if (readdirSync(directory).length !== 0) throw new Error("directory is not empty")
+          if (identity && !sameIdentity(info, identity)) throw new Error(`${directory}: directory replaced`)
+          if (process.platform !== "win32" && (info.mode & 0o777) !== 0o700) throw new Error(`${directory}: directory is not private`)
+          if (readdirSync(directory).length !== 0) throw new Error(`${directory}: directory is not empty`)
           identity ??= info
         } catch (error) {
           throw new UnsafeSessionDirectory(`Private session cwd verification failed: ${(error as Error).message}`)
