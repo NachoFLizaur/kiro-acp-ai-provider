@@ -110,6 +110,9 @@ export function bridgeCalls(h: Observations, client: ACPClient, sid: string): Br
   return executed
 }
 
+/** One client stops within 13 s: 1 s to close sessions, 10 s to end by itself, 1 s per signal. A provider stops its sub-clients first, so 26 s, plus a margin. */
+export const SETTLE_MS = 35000
+
 export class Harness {
   readonly root = process.env.KIRO_LIVE_ROOT!
   readonly cwd = join(this.root, "project")
@@ -128,8 +131,8 @@ export class Harness {
   readonly hostCalls: Array<{ client: ACPClient; name: string }> = []
   readonly approvals: Array<{ client: ACPClient; sessionId: string; callId: string; server: string }> = []
   readonly permissionAsks: Array<{ client: ACPClient; sessionId: string; callId: string }> = []
-  /** Bounds one shutdown, and the wait for an ended case; a client needs 10 s to stop gracefully, then 1 s per signal. */
-  settleMs = 15000
+  /** Bounds one shutdown, and the wait for an ended case. */
+  settleMs = SETTLE_MS
   private teardown: Promise<unknown> = Promise.resolve()
   private fallen = new WeakSet<ACPClient>()
   private pending = new WeakMap<ACPClient, Map<unknown, any>>()

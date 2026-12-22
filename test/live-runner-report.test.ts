@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
-import type { Report } from "../scripts/live/harness"
+import { SETTLE_MS, type Report } from "../scripts/live/harness"
 import { failureExit, readWorkerReport, watchdogMs } from "../scripts/live/run"
 
 const empty: Report = { engine: "v3", model: "model", maxPrompts: 2, prompts: 0, cases: [] }
@@ -25,6 +25,7 @@ test("a failure sets exit code 1 without replacing an interrupt's code", () => {
 })
 
 test("the watchdog leaves every case its timeout and time to shut down", () => {
-  expect(watchdogMs(1, 60000)).toBe(300000)
-  expect(watchdogMs(20, 1000)).toBe(22 * 41000)
+  expect(watchdogMs(1, 60000)).toBe(420000)
+  expect(watchdogMs(0, 0) / 2).toBeGreaterThan(2 * SETTLE_MS)
+  expect(watchdogMs(20, 1000)).toBe(22 * 81000)
 })

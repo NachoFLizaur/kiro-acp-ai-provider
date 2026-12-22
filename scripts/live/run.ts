@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import { cases } from "./cases"
 import { buildEnvironment, checkLogin, cleanupScratch, clearActive, createScratch, markActive, releaseScratch, snapshotConfiguration, stopGroup } from "./safety"
-import { runChecks, type Options, type Report } from "./harness"
+import { runChecks, SETTLE_MS, type Options, type Report } from "./harness"
 import { guardScript } from "./guard"
 
 export function parse(args: string[]): Options {
@@ -45,7 +45,8 @@ export function readWorkerReport(path: string, empty: Report): Report {
 }
 /** Keep the exit code an interrupt has already set. */
 export function failureExit(current: typeof process.exitCode): number | string { return current || 1 }
-export function watchdogMs(count: number, timeout: number): number { return (count + 2) * (timeout + 40000) }
+/** Each case may use its timeout, one shutdown, one wait for its work, and 10 s for process checks. */
+export function watchdogMs(count: number, timeout: number): number { return (count + 2) * (timeout + 2 * SETTLE_MS + 10000) }
 export async function findKiro(env: NodeJS.ProcessEnv, cwd: string): Promise<string> {
   const { resolveKiroExecutable } = await import("../../src/kiro-command")
   try { return resolveKiroExecutable(env, cwd) } catch { throw new Error("Install kiro-cli and log in outside this runner") }
