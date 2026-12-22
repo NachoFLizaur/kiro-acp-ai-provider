@@ -35,6 +35,7 @@ import {
   clearPersistedSession,
   persistClearPrefix,
   loadClearBoundary,
+  dropClearBoundary,
   type ClearBoundary
 } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
@@ -1186,12 +1187,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const agentName = this.storedAgentName()
     // An explicit id is the caller's resume request, not a hint dependent on
     // our optional mapping. Runtime profile proof still applies to every load.
-    if (!fresh && this.config.sessionId) {
+    const explicit = fresh ? undefined : this.explicitSession(affinityId)
+    if (explicit) {
       try {
         const loaded =
-          (scoped ? this.client.getResidentSession(this.config.sessionId) : undefined) ??
-          await this.client.loadSession(this.config.sessionId, toolsFilePath)
-        const sessionId = loaded.sessionId || this.config.sessionId
+          (scoped ? this.client.getResidentSession(explicit) : undefined) ??
+          await this.client.loadSession(explicit, toolsFilePath)
+        const sessionId = loaded.sessionId || explicit
         if (!loaded.sessionId) loaded.sessionId = sessionId
         if (toolsFilePath) {
           toolsFilePath = (scoped ? this.client.getSessionToolsFilePath(sessionId) : undefined) ?? toolsFilePath
@@ -1208,7 +1210,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         // Only an isolation refusal permits replacing the explicit session.
         // Database, protocol and transport failures retain their original error.
         if (!scoped && (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation")) throw err
-        replacedSessionId = this.config.sessionId
+        replacedSessionId = explicit
         if (scoped) {
           if (toolsFilePath) {
             toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"));
@@ -1291,7 +1293,25 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return engineFor(this.client).scopedTools ? inlineAgentId(this.client.getOptions()) : this.client.getAgentName()
   }
 
+  // The configured id applies unless this conversation's record replaced it or ties it to another engine.
+  private explicitSession(affinityId?: string): string | undefined {
+    const requested = this.config.sessionId
+    if (!requested) return
+    const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
+    if (saved?.supersededSessionId === requested) return
+    const { id: engine, scopedTools } = engineFor(this.client)
+    const id = scopedTools ? this.client.getSessionReplacement(requested) : requested
+    if (sessionSuperseded(this.client, id)) return
+    if (saved?.kiroSessionId === id) {
+      if ((saved.engine ?? "v2") !== engine || scopedTools && saved.agentName !== this.storedAgentName()) return
+    }
+    return id
+  }
+
   private persistSessionBinding(sessionId: string, affinityId: string): void {
+    const saved = loadPersistedSession(this.client.getCwd(), affinityId)
+    if (saved && saved.kiroSessionId !== sessionId && this.explicitSession(affinityId) === sessionId)
+      dropClearBoundary(this.client.getCwd(), affinityId)
     const superseded = this.config.sessionId && this.config.sessionId !== sessionId ? this.config.sessionId : undefined
     persistSession(
       this.client.getCwd(),
@@ -1322,19 +1342,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     signal?.throwIfAborted()
     const persisted = !fresh && affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     const compatible = persisted?.engine === "v3" && persisted.agentName === this.storedAgentName()
-    const configuredId =
-      !fresh && this.config.sessionId ? this.client.getSessionReplacement(this.config.sessionId) : undefined
-    const configured =
-      configuredId && !sessionSuperseded(this.client, configuredId) && persisted?.supersededSessionId !== configuredId
-        ? configuredId : undefined
     const persistedId = persisted ? this.client.getSessionReplacement(persisted.kiroSessionId) : undefined
     const candidate = fresh
       ? undefined
-      : preferredSessionId ??
-      (configured && (!persisted || compatible && persistedId === configured) ? configured
-        : compatible
-          ? persistedId
-          : undefined)
+      : preferredSessionId ?? this.explicitSession(affinityId) ?? (compatible ? persistedId : undefined)
     if (candidate) this.client.assertSessionIdle(candidate)
     let path = candidate ? this.client.getSessionToolsFilePath(candidate) : undefined
     const previousPath = path
@@ -1840,7 +1851,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     options = this.applyClearBoundary(options)
     if (!this.config.affinityPrompts) return options
-    const intercepted = interceptSessionAffinity(options, this.config.affinityPrompts, this.config.affinityStore)
+    const affinity = affinityFromOptions(options), explicit = this.explicitFor(options, affinity)
+    const recorded =
+      explicit && affinity ? loadPersistedSession(this.client.getCwd(), affinity)?.kiroSessionId === explicit : false
+    const intercepted = interceptSessionAffinity(
+      options,
+      this.config.affinityPrompts,
+      this.config.affinityStore,
+      explicit ? (recorded ? "recorded" : "unrecorded") : undefined
+    )
     const affinityId = affinityFromOptions(intercepted)
     if (affinityId && intercepted.headers?.["x-session-reset"] === "true") {
       this.steeringLedger.reset(`affinity:${affinityId}`)
@@ -1849,20 +1868,31 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     return intercepted
   }
 
+  // Subagents, and toolless calls with an affinity, run on other clients that ignore the configured id.
+  private explicitFor(options: LanguageModelV3CallOptions, key: string | undefined): string | undefined {
+    if (typeof options.headers?.["x-parent-session-id"] === "string") return
+    if (key && this.config.getEphemeralClient && !(options.tools ?? []).length) return
+    return this.explicitSession(key)
+  }
+
   private applyClearBoundary(options: LanguageModelV3CallOptions): LanguageModelV3CallOptions {
     // Check clear hashes before interception so changed proof cannot restore pre-clear history.
     if (!engineFor(this.client).scopedTools) return options
     const affinity = affinityFromOptions(options)
     const key =
       affinity && this.config.affinityPrompts && !(options.tools ?? []).length ? `${affinity}:ephemeral` : affinity
-    const saved = key ? loadPersistedSession(this.client.getCwd(), key) : null
+    const record = key ? loadPersistedSession(this.client.getCwd(), key) : null
+    const explicit = this.explicitFor(options, key)
+    const unrelated = !!explicit && !!record && record.kiroSessionId !== explicit
+    const saved = unrelated ? null : record
     const id = saved
       ? this.client.getSessionReplacement(saved.kiroSessionId)
       : this.config.sessionId
         ? this.client.getSessionReplacement(this.config.sessionId)
         : undefined
     const cached = id ? this.client.getClearPrefix(id) : undefined
-    const marker = key && (!saved || saved.engine === "v3") ? loadClearBoundary(this.client.getCwd(), key) : undefined
+    const marker =
+      key && !unrelated && (!saved || saved.engine === "v3") ? loadClearBoundary(this.client.getCwd(), key) : undefined
     let boundary: ClearBoundary | undefined =
       marker ??
       (saved?.engine === "v3" && saved.cleared
@@ -3573,6 +3603,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       throw error
     }
     const { session, created, replacedSessionId } = acquired
+    // The refused session's own conversation had no clear; its replacement inherits this conversation's.
+    if (replacedSessionId && replacedSessionId === this.config.sessionId) options = this.applyClearBoundary(options)
     // A replay already shows these results after their calls.
     if (created || reset) options = { ...options, prompt: options.prompt.filter(message => !lateResults.has(message)) }
     const resultImages = recoveryImages.length ? recoveryImages : this.unansweredResultImages(options.prompt)

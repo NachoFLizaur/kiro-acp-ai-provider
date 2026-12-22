@@ -120,6 +120,7 @@
     "test/engine-default-setup.test.ts": "Matrix orchestration verification launches its own isolated probes; avoid recursively selecting it."
   },
   "excludedPrefixes": {
+    "test/explicit-session-": "Explicit sessionId fixtures pin each engine themselves; run in the full suite.",
     "test/live-": "Live-runner safety/type/dry-run tests run in the full suite; no live Kiro is executed by unit tests.",
     "test/replay-": "Pure renderer checks and fixtures that choose their engine; run in the full suite, the explicit files list takes precedence.",
     "test/v2-": "Explicit legacy engine/profile/lane regressions, not neutral default fixtures; run in the full pinned suite.",

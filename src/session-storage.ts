@@ -344,3 +344,15 @@ export function loadPersistedSession(cwd: string, affinityId?: string): Persiste
     return null
   }
 }
+
+/** Forget clear intent recorded for a session the caller has explicitly replaced. */
+export function dropClearBoundary(cwd: string, affinityId: string): void {
+  try {
+    const path = getPromptHashesFilePath(cwd, affinityId), record = loadPromptRecord(cwd, affinityId)
+    if (!record?.cleared) return
+    const { cleared: _cleared, clearPrefix: _prefix, clearStart: _start, ...rest } = record
+    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    writeFileSync(temporary, JSON.stringify(rest), { mode: 0o600 })
+    renameSync(temporary, path)
+  } catch {}
+}

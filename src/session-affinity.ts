@@ -110,11 +110,13 @@ function restoredPrefix(
 }
 
 /** Restore stored prefixes before mutation; invalid prefixes use first-call resets.
- * Without a store, or for toolless keys, restoration is disabled. */
+ * Without a store, or for toolless keys, restoration is disabled.
+ * An explicitly chosen session resets only on fingerprints recorded for it. */
 export function interceptSessionAffinity(
   options: LanguageModelV3CallOptions,
   prompts: Map<string, string[]>,
   store?: AffinityHashStore,
+  explicit?: "recorded" | "unrecorded",
 ): LanguageModelV3CallOptions {
   const affinity = options.headers?.["x-session-affinity"]
   if (typeof affinity !== "string") return options
@@ -126,7 +128,7 @@ export function interceptSessionAffinity(
 
   const msgs = hashPromptMessages(options.prompt)
   const memory = prompts.get(key)
-  const stored = memory === undefined && !ephemeral ? store?.load(key) : undefined
+  const stored = memory === undefined && !ephemeral && explicit !== "unrecorded" ? store?.load(key) : undefined
   const restoreTools = !!stored && store?.canRestoreToolResults?.(key) === true
   const prev =
     memory ??
@@ -140,7 +142,7 @@ export function interceptSessionAffinity(
   const hasHistory = options.prompt.some((m) => m.role === "assistant" || m.role === "tool")
   const reset = prev
     ? diverged(prev, msgs)
-    : hasHistory || (stored !== undefined && stored.length > 0 && diverged(stored, msgs))
+    : explicit && !stored?.length ? false : hasHistory || (stored !== undefined && stored.length > 0 && diverged(stored, msgs))
   prompts.set(key, msgs)
   if (!ephemeral) store?.save(key, msgs)
 
