@@ -50,3 +50,11 @@ test("a setter reply completes a notification that named only the new model", as
     expect(await h.effort()).toBe("high")
   } finally { await h.dispose() }
 })
+
+test("an effort that is not in force is not reported as selected", async () => {
+  const h = await setterFixture(() => [effort("low")], v3ConfigOptions("model", "high"))
+  try {
+    expect((await h.client.setEffort(h.sessionId, "high")).success).toBe(false)
+    expect(await h.effort()).toBe("low")
+  } finally { await h.dispose() }
+})

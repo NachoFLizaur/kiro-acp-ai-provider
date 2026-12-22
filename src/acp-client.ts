@@ -1805,7 +1805,9 @@ export class ACPClient {
       if (!effort.options?.some(option => option.value === level))
         return { success: false, message: `Unknown effort level: ${JSON.stringify(level)}` }
       if (effort.currentValue !== level) await this.setConfigOption(sessionId, "effortLevel", level)
-      return { success: true, message: "" }
+      return config.effortOptions(session)?.baselineEffort === level
+        ? { success: true, message: "" }
+        : { success: false, message: `Effort selection was not confirmed: ${JSON.stringify(level)}` }
     }
     return this.executeCommand(sessionId, "effort", { value: level })
   }
