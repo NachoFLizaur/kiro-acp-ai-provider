@@ -304,9 +304,12 @@ export const cases: Case[] = [
     } },
   { name: "compact", prompts: 1, description: "Native compaction of populated session; may cost extra credits", async run(h) {
       const c = h.conversation("Remember PELICAN; reply only READY. No tools."); await h.turn(c)
-      const client = c.provider.getClient(), sid = h.promptedSession(c), before = h.wire.length
+      const client = c.provider.getClient(), sid = h.promptedSession(c), before = h.wire.length, earlier = h.compacted.length
       check((await client.executeCommand(sid, "compact")).success, "Compact failed")
-      check(h.wire.slice(before).some(f => f.method === (h.engine(client) === "v3" ? "_kiro/session/compact" : "_kiro.dev/commands/execute")), "Wrong compact method"); return "Session compacted"
+      check(h.wire.slice(before).some(f => f.method === (h.engine(client) === "v3" ? "_kiro/session/compact" : "_kiro.dev/commands/execute")), "Wrong compact method")
+      // v2 replies when it starts to compact, v3 when it is done.
+      const done = () => h.compacted.slice(earlier).some(row => row.client === client && row.sessionId === sid)
+      await h.waitUntil(done, 30000).catch(() => {}); check(done(), "Kiro did not report a completed compaction"); return "Session compacted"
     } },
   { name: "clear", prompts: 2, description: "Empty confirmed replacement and no old-history replay", async run(h) {
       const marker = `BEFORE-CLEAR-${randomUUID()}`, c = h.conversation(`Remember ${marker}; reply only READY. No tools.`)

@@ -42,7 +42,11 @@ for (const name of ["startup", "mode", "unknown-replay", "compact", "clear", "ho
         appendFileSync(process.env.KIRO_LIVE_ARGV!, JSON.stringify({ args: launch[1], cwd, entries: readdirSync(cwd), mode: directory.mode & 0o777, uid: directory.uid,
           parentMode: parent.mode & 0o777, parentUid: parent.uid }) + "\n")
       }
-      if (message.method === "_kiro/session/compact") { proc.reply(message.id, {}); return true }
+      if (message.method === "_kiro/session/compact") {
+        const _meta = { kiro: { kind: "summarization_completed", summarization: { status: "success" } } }
+        proc.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "session_info_update", _meta } })
+        proc.reply(message.id, {}); return true
+      }
       if (name === "unknown-replay" && message.method === "session/load") { proc.error(message.id, -32000, "Session not found"); return true }
       if (["hostile-workspace", "unknown-replay"].includes(name) && message.method === "session/prompt") {
         const text = name === "hostile-workspace" ? "SAFE_OK" : JSON.stringify(message.params.prompt).match(/REPLAY-[a-f0-9-]+/)![0]

@@ -120,6 +120,7 @@ export class Harness {
   readonly wire: Array<{ client: ACPClient; method: string; params: any }> = []
   readonly updates: Array<{ client: ACPClient; sessionId: string; update: any }> = []
   readonly sessions: Array<{ client: ACPClient; params: any; reply: any }> = []
+  readonly compacted: Array<{ client: ACPClient; sessionId: string }> = []
   canaries: string[] = []; readonly sightings: Array<{ client: ACPClient; canary: string }> = []
   readonly clients = new Set<ACPClient>(); readonly providers = new Set<KiroACPProvider>()
   readonly violations: string[] = []; readonly fallbacks: Array<{ text: string; reason?: string }> = []
@@ -200,6 +201,9 @@ export class Harness {
         if (h.permissionAsks.some(ask => ask.client === this && ask.sessionId === sessionId && ask.callId === callId)) h.violations.push("Bridge call asked permission more than once")
         h.permissionAsks.push({ client: this, sessionId, callId })
       }
+      const kiro = message.params?.update?._meta?.kiro
+      if (message.method === "_kiro.dev/compaction/status" ? message.params?.status?.type === "completed" : kiro?.kind === "summarization_completed" && kiro.summarization?.status === "success")
+        h.compacted.push({ client: this, sessionId: message.params.sessionId })
       if (message.method === "session/update" && message.params?.update) {
         h.updates.push({ client: this, sessionId: message.params.sessionId, update: message.params.update })
         if (h.updates.length > 10000) h.updates.shift()
