@@ -2,6 +2,7 @@ import { expect, test } from "bun:test"
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
+import { legEnvironment } from "../scripts/test-engines"
 import * as rootExports from "../src/index"
 import * as ipcExports from "../src/ipc"
 
@@ -25,6 +26,12 @@ test("the recorded matrix resolves unique test files and has pinned/real legs", 
   expect(matrix.legs).toEqual(["v2", "real"])
   expect(new Set(matrix.files).size).toBe(matrix.files.length)
   for (const path of matrix.files) expect(existsSync(new URL(`../${path}`, import.meta.url))).toBe(true)
+})
+
+test.skipIf(process.platform === "win32")("the matrix legs get only absolute PATH entries", () => {
+  const env = legEnvironment("real", "/scratch", { PATH: "relative:/usr/bin::.:/bin", HOME: "/home" })
+  expect(env).toEqual({ PATH: "/usr/bin:/bin", HOME: "/home", TMPDIR: "/scratch/tmp", XDG_DATA_HOME: "/scratch/xdg", KIRO_ACP_TEST_ENGINE_DEFAULT: "real" })
+  expect(legEnvironment("v2", "/scratch", {})).not.toHaveProperty("PATH")
 })
 
 test("every test file is explicitly selected or has a recorded exclusion", () => {
