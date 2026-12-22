@@ -3557,8 +3557,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (recoveryBudget > 0)
           return this.startFreshPrompt(options, true, undefined, recoveryBudget - 1, recoveryImages)
       }
-      if (engineFor(this.client).scopedTools && acquired?.created)
-        await retireSession(this.client, acquired.session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
+      if (acquired?.created) await this.discardUnsentSession(acquired.session.sessionId, sessionAffinity)
       throw error
     }
     const { session, created, replacedSessionId } = acquired
@@ -3769,8 +3768,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         response: { headers: {} },
       }
     } catch (error) {
-      if (engineFor(this.client).scopedTools && created)
-        await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity, keepTurn: false })
+      if (created) await this.discardUnsentSession(session.sessionId, sessionAffinity)
       throw error
     }
   }
@@ -3778,6 +3776,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // -------------------------------------------------------------------------
   // Resumption flow — doStream() called with tool results
   // -------------------------------------------------------------------------
+
+  // Kiro can load a session that never got a prompt, and a retry would then omit the history.
+  private async discardUnsentSession(sessionId: string, affinityId: string | undefined): Promise<void> {
+    if (engineFor(this.client).scopedTools)
+      return retireSession(this.client, sessionId, { affinityId, keepTurn: false })
+    if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId)
+      clearPersistedSession(this.client.getCwd(), affinityId)
+    this.cleanupSessionToolsFile(sessionId)
+  }
 
   private rememberLostTurn(turn: PendingTurnState, error: unknown): void {
     if (turn.promptAbort.signal.aborted || this.discardedTurns.has(turn.promptAbort)) return
