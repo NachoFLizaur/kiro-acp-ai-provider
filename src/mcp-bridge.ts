@@ -618,10 +618,10 @@ function sendNotification(method: string, params: unknown): void {
 // File watcher for tool definitions
 // ---------------------------------------------------------------------------
 
-const REMOVAL_CHECK_MS = 500
+const TOOLS_FILE_CHECK_MS = 500
 
 function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false, retireOnRemoval = false): void {
-  let debounceTimer: ReturnType<typeof setTimeout> | null = null, retired = false
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null, retired = false, checked = ""
   const reload = () => {
     if (debounceTimer) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(() => {
@@ -643,9 +643,13 @@ function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent =
     }, 100)
   }
 
-  // fs.watch can miss a removal under Bun.
-  if (retireOnRemoval)
-    setInterval(() => fs.stat(toolsPath, err => { if (err?.code === "ENOENT") reload() }), REMOVAL_CHECK_MS).unref()
+  // fs.watch can miss a change or report it many seconds late.
+  if (persistent || retireOnRemoval) setInterval(() => fs.stat(toolsPath, (err, stat) => {
+    if (err) { if (retireOnRemoval && err.code === "ENOENT") reload(); return }
+    if (!persistent) return
+    const version = `${stat.ino}:${stat.mtimeMs}:${stat.size}`
+    if (version !== checked) { checked = version; reload() }
+  }), TOOLS_FILE_CHECK_MS).unref()
 
   try {
     fs.watch(persistent ? dirname(toolsPath) : toolsPath, (_event, filename) => {
