@@ -13,18 +13,16 @@ npm install kiro-acp-ai-provider @ai-sdk/provider
 > npm install ai
 > ```
 
-**Bridge security:** The bridge comes only from the package: the SDK's adjacent `mcp-bridge.mjs` if its bytes equal the embedded copy, otherwise that copy. Extracted copies go to a verified private directory, with a temporary fallback. For those copies, the `node` launcher—Node.js or Bun acting as `node`—checks the size and SHA-256 of the bytes it reads, then runs exactly those bytes. Bridge MCP entries clear `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE` and `BUN_OPTIONS`. Windows extraction checks links, file type and content, but not ownership or DACLs.
+**Bridge security:** The MCP bridge comes only from this package, and extracted copies are checked before they run. See [SECURITY.md](./SECURITY.md).
 
 ## Prerequisites
 
 - **Node.js 20+** (enforced via `engines.node`) or **Bun**
-- **kiro-cli** installed and authenticated:
+- **kiro-cli** in a directory that `PATH` lists by its absolute path (relative entries and the workspace folder itself are skipped), and authenticated:
   ```bash
   kiro-cli login
   ```
 - **Kiro subscription** (Pro, Pro+, Pro Max, or Power)
-
-The SDK checks at startup whether your kiro-cli can run the default engine (see Engines).
 
 ## Quick Start
 
@@ -58,11 +56,11 @@ The provider translates AI SDK calls into ACP messages sent to a `kiro-cli` subp
 
 ## Engines
 
-**v3 is the default.** It starts Kiro with `--agent-engine v3 --workspace-trust untrusted` from a fresh private, empty directory. Sessions use an empty private directory keyed by the workspace; host tools and the bridge still use your workspace. The SDK sends the agent inline on every new session and load; it writes no agent file or `.bak` in the workspace.
+**v3 is the default.** It starts Kiro with `--agent-engine v3 --workspace-trust untrusted` from a fresh private, empty directory. Sessions use an empty private directory keyed by the workspace; host tools and the bridge still use your workspace. The SDK sends the agent inline and writes no agent file or `.bak` in the workspace.
 
 On v3 and on v2 with an `agent`, Kiro does not load the workspace Kiro configuration (steering, skills, agents, `mcp.json`, hooks). Project instructions come from the host; for OpenCode, that means `AGENTS.md` and its `instructions` setting. This is context isolation, not a promise of zero filesystem reads: Kiro can still inspect workspace files for validation.
 
-Each bridge call asks for permission. The SDK answers only for that ready session's exact bridge, using an offered one-time option; it never selects an always-allow option. Built-in tools are denied.
+On v3, built-in tools are denied and each bridge call asks for permission. The SDK answers only for that ready session's exact bridge, using an offered one-time option. Without an `agent`, a fallback to v2 allows built-in tools once per request, unless `onPermission` decides otherwise.
 
 v2 is Kiro's previous engine and no longer receives new features. The SDK keeps it as a fallback for kiro-cli installations that cannot run v3.
 
@@ -82,13 +80,13 @@ A mapping from another engine is never loaded; the history is replayed in a new 
 
 Untrusted ACP launch was added in kiro-cli 3.9.0, but v3 also needs inline agents, strict session load and session close. The startup check, not that version number alone, decides support. The live checks last ran with 3.13.0 on macOS. The inline-agent interface can change after a CLI update; rerun the live checks before relying on a new build.
 
-Read the main client's selected engine after startup with `kiro.getClient().getEngineStatus()`: it reports `engine`, `selection`, `ready`, and an optional `fallbackReason`. Readiness here is not permission to use an unconfirmed session.
+Read the main client's selected engine after startup with `kiro.getClient().getEngineStatus()`: it reports `engine`, `selection`, `ready`, and an optional `fallbackReason`.
 
 ### v2 isolation
 
-With an `agent`, v2 uses a fresh read-only private profile outside the workspace and sets `KIRO_AGENT_CONFIG_DIR`. The SDK checks that profile at startup and before it opens, loads or prompts a session. The SDK also reads the agent names (the filename of each `.json` and, if it is a readable regular file, its `name` field) in the workspace's `.kiro/agents` and in `~/.kiro/agents`, only to check that no mode Kiro lists comes from them. Process, profile and session cwd stay outside the workspace unless it contains every possible location, as `/` does. If a check fails while Kiro runs, or Kiro leaves the profile, the SDK ends the process and the request fails with a `KiroACPConnectionError` whose `reason` is `agent-isolation`. An explicit `sessionId` that fails this way is replaced instead. Windows checks links, types, bytes and read-only files, but does not audit ownership or DACLs.
+With an `agent`, v2 uses a fresh read-only private profile outside the workspace and sets `KIRO_AGENT_CONFIG_DIR`. The SDK checks that profile at startup and before it opens, loads or prompts a session. The SDK also reads the agent names (the filename of each `.json` and, if it is a readable regular file, its `name` field) in the workspace's `.kiro/agents` and in `~/.kiro/agents`, only to check that no mode Kiro lists comes from them. Process, profile and session cwd stay outside the workspace unless it contains every possible location, as `/` does. If a check fails while Kiro runs, or Kiro leaves the profile, the SDK ends the process and the request fails with a `KiroACPConnectionError` whose `reason` is `agent-isolation`. An explicit `sessionId` that fails this way is replaced instead.
 
-Configured v2 also excludes global agent definitions. The SDK does not change your Kiro settings. Agentless **v2** chat keeps Kiro-native behavior and uses the workspace as its process and session directory. Use `engine: "v2"` for Kiro-native agentless behavior; the v3 default denies built-in tools even without an agent. Model discovery uses private process and session directories on both engines.
+Configured v2 also excludes global agent definitions. The SDK does not change your Kiro settings. Agentless **v2** chat keeps Kiro-native behavior and uses the workspace as its process and session directory. Model discovery uses private process and session directories on both engines.
 
 With an `agent`, on macOS and Linux, v2 startup removes from the workspace's `.kiro/agents` only profiles that earlier SDK versions generated there, older than seven days and not in use; when the workspace is home, that directory is `~/.kiro/agents`. The provider writes nothing new there.
 
@@ -118,7 +116,7 @@ const kiro = createKiroAcp({
   env: { MY_VAR: "value" },       // Extra env vars for kiro-cli
   clientInfo: { name: "my-app", version: "1.0.0" },
   onPermission: ({ options }) => {
-    const allow = options.find(o => o.kind === "allow_once")
+    const allow = options.find(o => (o.kind ?? o.optionId ?? o.id) === "allow_once")
     const optionId = allow?.optionId ?? allow?.id
     return { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } }
   },
@@ -133,7 +131,7 @@ On v3, only the ready session's exact bridge can be approved with an offered `al
 
 ### Resuming a session
 
-A conversation sent with `x-session-affinity` is resumed automatically within 24 hours of its last use, if the engine and `agent` (or none) are those it was saved with. Otherwise its history is replayed in a new session.
+A conversation sent with `x-session-affinity` is resumed automatically within 24 hours of its last use, if the engine and `agent` (or none) are those it was saved with. Otherwise its history is replayed in a new session. Records are stored under `XDG_DATA_HOME`; a relative value is ignored.
 
 An explicit `sessionId` works on both engines and takes precedence over a saved conversation, unless that conversation has already replaced it. If it does not load under the SDK's agent, or Kiro no longer knows it, the history is replayed in a new session, which is used from then on, and the caller gets no error. v3 does this for every failed load; v2 reports other load errors.
 
@@ -149,7 +147,7 @@ Each distinct child host session id in `x-opencode-session-id` gets its own proc
 
 Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open or held turn for that id.
 
-This cancels held bridge calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. Late results are not sent to the old session. The next message in that conversation waits up to five seconds for Kiro to end the cancelled prompt and then continues in the same session; if Kiro does not end it in time, the history is replayed in a new session.
+This cancels held bridge calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. Late results are not sent to the old session. With `x-session-affinity` or a `sessionId`, the next message waits up to five seconds for Kiro to end the cancelled prompt and then continues in the same session. Without either, or if Kiro takes longer, the history is replayed in a new session.
 
 Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled?.(callId => { /* stop matching host work */ })`. The method is optional in the type, so the unsubscribe function it returns can be `undefined`. Both engines report the ids of cancelled calls that were still unfinished. The host must bind that notification to its own tool cancellation; notification alone does not prove a running host tool stopped.
 
@@ -167,7 +165,7 @@ Without `x-opencode-session-id` or `x-session-affinity`, tool results resume the
 
 `await kiro.getClient().executeCommand(sessionId, "compact")` uses native session compaction on v3; v2 forwards Kiro's own command. The SDK sends its instructions again after Kiro reports that compaction completed; a successful reply alone does not cause that. Compaction can cost credits. On v3, compact is refused while a prompt is running (the error has no `data.reason`) and while other tool work is pending (`data.reason === "session-busy"`).
 
-On v3, `executeCommand(sessionId, "clear")` requires an idle session. A running prompt, pending bridge call or another clear is refused locally with `data.reason === "session-busy"`. Clear also works after invalidation: it returns an **empty** confirmed replacement in `result.data.sessionId`, closes the old session, and moves its saved conversations to the new one. No history is replayed by clear, and pre-clear history is excluded from later recovery. Use the returned id for later direct commands. If a saved conversation cannot be updated, the result is `success: false`, and its `message` names the conversations that stay on the old session. On v2, clear is Kiro's own command and the SDK creates no replacement. Explicit `closeSession` rejects a running prompt with `data.reason === "session-closed"`.
+On v3, `executeCommand(sessionId, "clear")` requires an idle session. A running prompt, pending bridge call or another clear is refused locally with `data.reason === "session-busy"`. Clear also works after invalidation: it returns an **empty** confirmed replacement in `result.data.sessionId`, closes the old session, and moves its saved conversations to the new one. No history is replayed by clear. With an affinity or a `sessionId`, later replays leave out the history from before it; otherwise the host must drop that history itself. Use the returned id for later direct commands. If a saved conversation cannot be updated, the result is `success: false`, and its `message` names the conversations that stay on the old session. On v2, clear is Kiro's own command and the SDK creates no replacement. Explicit `closeSession` rejects a running prompt with `data.reason === "session-closed"`.
 
 Both engines unregister only a stream's own tool handler, so late cleanup cannot remove a newer stream's lane.
 
@@ -193,7 +191,7 @@ const kiro = createKiroAcp({
 ```
 
 - **`afterMs`** (default `10_000`): how long `kiro-cli` may stay silent during a turn before it counts as stalled. The timer starts when the prompt (or a batch of tool results) is sent, resets on every update from `kiro-cli`, and is cleared when the turn finishes, errors, or hands tool calls back to your application. `0` turns stall detection off entirely: no live notice and no `status` field in the provider metadata described below.
-- **`live`** (default `"reasoning"`): with `"reasoning"`, the provider streams a small reasoning fragment (separate from the model's own reasoning) while the turn is stalled. It opens with a notice that no output has arrived for the configured time — neutral ("still waiting for output"), unless kiro-cli's log has already produced a reason during this silence window. The "may be overloaded and kiro-cli is retrying" wording appears only when that reason is overload-class (e.g. `ModelOverloaded`); other reasons are quoted plainly ("kiro-cli logged Io"). The notice stays quiet while the silence continues, adding a line only when such a reason arrives, and closes with a line reporting how long the stall lasted: `output resumed after Ns` once real output arrives, or `turn ended after Ns without further output` if the turn ends first. When the kiro-cli log hint described below yields a short reason, the closing line ends with it in parentheses, for example `output resumed after 24s (ModelOverloaded)`. With `"off"`, nothing is streamed; the stall is only recorded in the metadata described next.
+- **`live`** (default `"reasoning"`): streams a small reasoning fragment, separate from the model's own reasoning, while the turn is stalled. It opens with a neutral notice ("still waiting for output"). It mentions overload only when kiro-cli's log gives an overload reason such as `ModelOverloaded` during this silence, and quotes other reasons plainly ("kiro-cli logged Io"). It closes with `output resumed after Ns`, or `turn ended after Ns without further output`, followed by the reason in parentheses if one is known. With `"off"`, nothing is streamed; the stall is only recorded in the metadata described next.
 
 Whenever a turn stalled (regardless of `live`), the turn's final `text-end` or `reasoning-end` part carries `providerMetadata.kiro.status` next to the credits:
 
@@ -205,11 +203,9 @@ providerMetadata.kiro.status = {
 }
 ```
 
-`hint` is best-effort and bounded to about 160 characters. v3 reads the initialized process's advertised JSONL `kiro.log`; without an absolute advertised path it omits the hint. v2 reads `kiro-log/kiro-chat.log` under an absolute Linux `$XDG_RUNTIME_DIR`, or the OS temp directory. Missing/unreadable logs omit the hint. Reads are asynchronous and do not fail the stream.
+`hint` is best-effort and bounded to about 160 characters. v3 reads the log file that kiro-cli advertises, if its path is absolute. v2 reads `kiro-log/kiro-chat.log` under an absolute Linux `$XDG_RUNTIME_DIR`, or the OS temp directory. Without a readable log there is no hint.
 
-Stall hints use bounded, shared in-flight log reads. Unix-like platforms require no-follow/nonblocking file-open support; Windows checks for a regular, non-symlink path before a read-only open. Both paths require a regular file descriptor, and different callers keep their own timestamp bounds.
-
-`reason` is derived by `stallReason` from the full ANSI-stripped, whitespace-collapsed kiro-cli ERROR log line before `hint` is truncated. It prefers the `kind:` value (`kind: ModelOverloadedError`), otherwise the first error-kind-like word (`ConverseStreamError`), and drops a trailing `Error`, giving `ModelOverloaded` and `ConverseStream`. It is omitted when no qualifying log line is available or no reason can be derived. `stallReason` is also exported for your own use, but calling `stallReason(hint)` on the displayed, truncated hint may return a different reason or `undefined`. The same captured reason is used in the closing line of the live notice; inside the notice text itself, only a reason captured during the current silence window is used, so a stale error from earlier in the turn cannot narrate a fresh stall.
+`reason` comes from the full log line, before `hint` is truncated: the `kind:` value (`kind: ModelOverloadedError`), otherwise the first error-kind-like word (`ConverseStreamError`), without a trailing `Error`. It is omitted when none is found. `stallReason` is also exported for your own use, but `stallReason(hint)` on the truncated hint may return a different reason or `undefined`.
 
 Separately from stalls, every `finish` part reports the provider's own wall-clock measurement of the turn:
 
@@ -224,15 +220,19 @@ When `kiro-cli` reports no session metadata for a turn, the `kiro` object on `fi
 
 ```typescript
 const model = kiro("claude-sonnet-4.6")     // Create a LanguageModelV3
-const model = kiro.languageModel("claude-sonnet-4.6")  // Same thing
+kiro.languageModel("claude-sonnet-4.6")     // Same thing
 
-await kiro.shutdown()                        // Stop kiro-cli; up to 10 s on v3, 30 s if it hangs
+await kiro.shutdown()                        // Stop kiro-cli; can take up to 30 s
 kiro.getClient()                             // Get underlying ACPClient
 kiro.getSessionId()                          // Get session ID for persistence
 await kiro.injectContext(summary)            // Rehydrate session context
 kiro.getTotalCredits()                       // Accumulated reported credits for the last model
 kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's open or held turn
 ```
+
+Abort running requests before `shutdown()`: a message that is still waiting can start kiro-cli again.
+
+On the client from `getClient()`, `waitForToolsReady()` rejects on v3; use `waitForSessionTools()` there. v3, and v2 with an `agent`, refuse `setMode` to another agent; v2 then also ends the kiro-cli process.
 
 ## Utilities
 
@@ -260,11 +260,11 @@ const quota = await getQuota({ client: kiro.getClient() })
 
 `verifyAuth()` determines authentication solely from `kiro-cli whoami`, which abstracts the per-OS credential store. The on-disk SSO token file and its expiry are not consulted for the auth decision, so a stale token file never misreports a logged-in user. The returned `tokenPath` is provided only as an optional refresh hint for consumers.
 
-`verifyAuthAsync()` runs the same probe and returns the same `AuthStatus`, but the two `kiro-cli` invocations (`--version` and `whoami`) run without blocking the event loop. Prefer it anywhere a stalled event loop would be visible, such as an interactive host, a login poll, or a server request handler; `verifyAuth()` remains available for callers that need a synchronous answer. Both functions share one short-TTL result cache and the same per-command timeouts, so mixing them is safe, and concurrent `verifyAuthAsync()` calls coalesce onto a single in-flight probe. `verifyAuthAsync()` never rejects: a missing `kiro-cli` resolves to `{ installed: false, authenticated: false }`, and a failing or timed-out `whoami` resolves to `authenticated: false`.
+`verifyAuthAsync()` runs the same probe and returns the same `AuthStatus` without blocking the event loop; prefer it in an interactive host, a login poll or a server request handler. Both functions share one five-second result cache and the same per-command timeouts, and concurrent `verifyAuthAsync()` calls share one probe. It never rejects: a missing `kiro-cli` resolves to `{ installed: false, authenticated: false }`, and a failing or timed-out `whoami` resolves to `authenticated: false`.
 
-`verifyAuthAsync({ fresh: true })` (since 3.3.0) skips a warm memo and runs a new probe, for callers that need to notice a logout that happened after the memo was filled. A probe already in flight is joined rather than duplicated, and the result replaces the shared memo, so a following default call on either path reads it. Without options the behavior is unchanged.
+`verifyAuthAsync({ fresh: true })` (since 3.3.0) skips the cache, for callers that need to notice a recent logout. It joins a probe already in flight, and its result replaces the cached one.
 
-Both probes accept `{ env: { HOME: "..." } }` overrides. Nonempty overrides use a bounded per-environment cache with the same five-second TTL; matching async probes coalesce, and sync probes share their cached result. Empty overrides use the default memo. Only `verifyAuthAsync` accepts `fresh`.
+Both probes accept `{ env: { HOME: "..." } }` overrides, cached separately for each environment. Only `verifyAuthAsync` accepts `fresh`.
 
 `AuthStatus.inconclusive` (since 3.3.0, always `true` when present) tells you that `authenticated: false` is a default rather than evidence: kiro-cli is installed, but the `whoami` probe timed out or could not be spawned at all (an error such as `ENOENT` or `EACCES` with no exit status). It is absent whenever kiro-cli answered, including a non-zero exit that still printed output, and on every `installed: false` result. Consumers that act on a logout (for example by removing stored credentials) should ignore inconclusive results and probe again later. The `--version` step is unaffected: a timeout there still means `installed: true` and `whoami` decides, and any other failure still means `installed: false`.
 
@@ -272,6 +272,7 @@ Both probes accept `{ env: { HOME: "..." } }` overrides. Nonempty overrides use 
 
 Available models depend on the current Kiro runtime and subscription. `listModels()`
 starts a temporary private client, returns exact runtime IDs and always stops it.
+It tries v3 first unless you pass `engine`, so pass the engine you force for the provider.
 v3 reads model/effort config options without switching through every model. v2
 queries each model's effort options and best-effort restores the original model.
 
@@ -281,12 +282,9 @@ Use an id that `listModels()` returns. v3 refuses any other id before the prompt
 `"model-not-confirmed"`. v2 checks the id only when Kiro sends a list, with the same
 `"unknown-model"` reason; without a list, the id goes to Kiro unchecked.
 
-Every `ModelWithEfforts` owns a `runtimeEfforts` array. It contains validated opaque
-values in runtime order, or `[]` when switching or option discovery is unavailable,
-invalid, incomplete, or unsupported. `baselineEffort` is present only when the same
-validated runtime response identifies one active value that belongs to that model's
-`runtimeEfforts`. Raw model fields cannot spoof either effort field; other model
-metadata is preserved.
+Every `ModelWithEfforts` has a `runtimeEfforts` array with the effort values in runtime
+order, or `[]` when none could be discovered. `baselineEffort` is present only when Kiro
+reports one active value that is in that model's `runtimeEfforts`.
 
 ## Reasoning effort
 
@@ -315,9 +313,7 @@ failures remain optional. Session-safety failures instead stop use of that sessi
 
 ## Tools
 
-Tools work through the standard AI SDK contract. The provider includes an MCP bridge that reads tool definitions from a JSON file and relays calls to your application via IPC. Pass custom tools through the AI SDK as usual; the provider handles the MCP bridge plumbing.
-
-Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
+Pass tools through the AI SDK as usual. Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
 
 On both engines, a tool result of type `error-text`, `error-json` or `execution-denied` reaches Kiro as a tool error, not as a successful result with the error inside.
 
@@ -351,18 +347,16 @@ When a tool (e.g., a file read tool) returns an image, the provider uses a follo
 
 This is necessary because kiro-cli's MCP tool result path doesn't reliably handle large images; sending them through the user-message path (`session/prompt`) ensures proper image processing.
 
-> **Note**: Image transfer adds another prompt and may add latency. Text-only results use the normal bridge path.
+> **Note**: This adds another prompt, a synthetic continuation in Kiro's history and some latency. Text-only results use the normal bridge path.
 
 ## Known Limitations
 
 - **System prompt**: Kiro's own base context is always present and can't be replaced. The host's system prompt is sent in `<system_instructions>` tags on the first prompt of a kiro session, and again only when it changes, after kiro reports that it compacted or cleared the session, after kiro-cli restarts, after a cancelled or failed send, or on every prompt once context usage reaches 70%. If kiro compacts during a long tool loop below 70% usage, the instructions can be missing for the rest of that turn and are sent again with the next prompt.
 - **Limited per-turn options**: Temperature and similar sampling parameters are controlled by kiro-cli. Reasoning effort is the exception (see Reasoning effort)
 - **Estimated token counts**: Not billing counts; v3 needs a known window to estimate input.
-- **Process model**: A main client, a separate client for isolated toolless flows, and separate child clients as needed. Concurrent sessions use owned lanes.
-- **Size limits**: One message from Kiro can be up to 8 MiB on either engine. A larger one ends that client's kiro-cli process and every session running on it; requests that are not recovered by replay fail with a `KiroACPConnectionError` whose `reason` is `acp-frame-too-large`. A stream with more than 16 MiB of unread output or 256 MiB of unread tool payloads is cancelled with `data.reason === "stream-output-overflow"`.
-- **Revert-to-message**: The host signals reset with `x-session-reset`; this SDK uses bounded replay rather than native fork/truncate.
+- **Process model**: A main client, a separate client for isolated toolless flows, and separate child clients as needed.
+- **Size limits**: One message from Kiro can be up to 8 MiB on either engine. A larger one ends that client's kiro-cli process and every session running on it; requests that are not recovered by replay fail with a `KiroACPConnectionError` whose `reason` is `acp-frame-too-large`. A stream with more than 16 MiB of unread output or 256 MiB of unread tool payloads is cancelled with `data.reason === "stream-output-overflow"`. Pending tool calls can hold 64 MiB of arguments per session and 256 MiB per client; a call beyond that gets a tool error. A turn can have 4,096 unfinished tool calls announced, with 64 MiB of arguments in total and 10 MiB for one call.
 - **Reasoning**: Depends on the model. The SDK forwards reasoning when Kiro emits it; effort values come from the runtime.
-- **Tool-returned images**: Use an extra prompt and a synthetic continuation in Kiro's history.
 
 ## Errors
 
@@ -371,6 +365,14 @@ Host function tools without an `agent` raise a `KiroACPError` with `data.reason 
 When kiro-cli returns a JSON-RPC `-32603` internal error and `kiro-cli whoami` reports you are logged out, the provider raises an actionable error asking you to re-authenticate with `kiro-cli login` (run `kiro-cli doctor` to help diagnose). Recent kiro-cli stderr is appended to the message to aid diagnosis.
 
 Logged-out errors carry a stable marker (since 3.3.0) so you can match on it instead of on the message text: `data.reason === KIRO_NOT_LOGGED_IN_REASON` (`"not-logged-in"`). It is attached when an `initialize`, `session/new` or `session/prompt` reply has code `-32000` and a recognized not-logged-in phrase, when `initialize` or `session/new` times out while `whoami` reports logged out, or when `whoami` corroborates the `-32603` error described above. Already-marked stream errors retain their code and data and show `Not logged in. Run 'kiro-cli login' to authenticate.` The timeout and `-32603` probes keep the generic error without a marker if the result is inconclusive, kiro-cli is missing, or `whoami` reports logged in.
+
+Other `data.reason` values:
+
+- `"agent-mode-not-confirmed/<cause>"`: a v3 session failed a safety check; `<cause>` names it.
+- `"session-cleared"`: the session was cleared during the request.
+- `"session-recovery-exhausted"`: the replacement session also asked for permission for a tool that is not from the bridge.
+- `"prompt-cancel-timeout"`: Kiro did not stop within five seconds for a tool-image follow-up.
+- `"tool-announcement-overflow"`, `"invalid-tool-announcement"`: Kiro announced more tool calls than the size limits allow, or a malformed one.
 
 Handle streaming errors with `onError` and consume the stream; `streamText` returns a result object, not a promise for the completed response:
 

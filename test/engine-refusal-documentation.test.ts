@@ -1,21 +1,44 @@
 import { expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { KiroACPFrameError } from "../src/acp-errors"
 import { ACP_MAX_FRAME_BYTES } from "../src/acp-frame-reader"
 import { KiroV2CompatibilityError } from "../src/engine-startup"
 import { KiroV3CompatibilityError } from "../src/kiro-engine"
 import { assertReplayProtectedSize, boundReplay, replayWindowChars } from "../src/replay-budget"
+import { TOOL_ANNOUNCEMENT_LIMITS } from "../src/tool-announcements"
 
 const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8")
 const section = (heading: string): string => readme.split(`\n${heading}\n`)[1]?.split(/\n##? /)[0] ?? ""
 const reason = (error: { data?: unknown }): string => (error.data as { reason: string }).reason
 const mebibytes = (bytes: number): string => `${bytes / 1024 / 1024} MiB`
+const source = (name: string): string => readFileSync(new URL(`../src/${name}`, import.meta.url), "utf8")
+const constant = (text: string, name: string): number => {
+  const value = text.match(new RegExp(`const ${name} = ([\\d_ *]+)`))?.[1]
+  if (!value) throw new Error(`${name} not found`)
+  return value.split("*").reduce((product, factor) => product * Number(factor.replaceAll("_", "")), 1)
+}
 
 test("the README names the reason of every engine refusal", () => {
   const engines = section("## Engines")
   expect(engines).toContain(`"${reason(new KiroV3CompatibilityError("cause"))}"`)
   expect(engines).toContain(`"${reason(new KiroV2CompatibilityError("cause"))}"`)
   for (const text of ['"engines-unavailable"', "`data.v3Cause`", "`data.v2Cause`"]) expect(engines).toContain(text)
+})
+
+test("the README names every reason the source attaches to an error", () => {
+  const names = readdirSync(new URL("../src/", import.meta.url)).filter(name => name.endsWith(".ts"))
+  const reasons = new Set(names.flatMap(name => [...source(name).matchAll(/\breason: "([a-z\d]+(?:-[a-z\d]+)+)"/g)].map(match => match[1]!)))
+  expect(reasons.size).toBeGreaterThan(10)
+  expect([...reasons].filter(value => !readme.includes(`"${value}"`))).toEqual([])
+  expect(readme).toContain('"agent-mode-not-confirmed/<cause>"')
+})
+
+test("the README gives the longest time a shutdown can take", () => {
+  const client = source("acp-client.ts")
+  const signals = 2 * constant(client, "PROCESS_CLOSE_TIMEOUT_MS")
+  const one = constant(client, "STOP_CLOSE_TIMEOUT_MS") + constant(client, "STOP_TIMEOUT_MS") + signals
+  // Subagent processes stop before the main one.
+  expect(section("## Provider Methods")).toContain(`can take up to ${2 * one / 1000} s`)
 })
 
 test("the README says what v2 with an agent reads and removes in the workspace", () => {
@@ -41,6 +64,11 @@ test("the README states the size limits and what happens beyond them", () => {
   expect(limits).toContain("every session")
   expect(limits).toContain(`\`${new KiroACPFrameError(ACP_MAX_FRAME_BYTES).reason}\``)
   expect(limits).toMatch(/16 MiB of unread output or 256 MiB of unread tool payloads.*`data\.reason === "stream-output-overflow"`/)
+  const router = source("lane-router.ts")
+  expect(limits).toContain(`${mebibytes(constant(router, "MAX_PENDING_ARGUMENT_BYTES"))} of arguments per session`)
+  expect(limits).toContain(`${mebibytes(constant(router, "MAX_SERVER_ARGUMENT_BYTES"))} per client`)
+  expect(limits).toContain(`${TOOL_ANNOUNCEMENT_LIMITS.count.toLocaleString("en-US")} unfinished tool calls`)
+  expect(limits).toContain(`${mebibytes(TOOL_ANNOUNCEMENT_LIMITS.bytes)} of arguments in total`)
   const paging = section("## Tools").split("### Large v3 tool results")[1]!
   expect(paging).toContain("over 10 MiB")
   expect(paging).toContain("the oldest results are dropped first")
