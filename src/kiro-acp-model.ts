@@ -2122,8 +2122,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               {
                 ...options,
                 abortSignal: signal,
+                [forkedContinuation]: turn.detached,
                 headers: { ...options.headers, "x-session-affinity": turn.affinityId }
-              },
+              } as InternalCallOptions,
               true
             )
           } catch (error) {

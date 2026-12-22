@@ -59,3 +59,22 @@ for (const engine of engines) for (const [name, headers, other] of [
     expect(h.prompts().at(-1).params.sessionId).toBe("explicit")
   } finally { await h.dispose(); await held.settle() }
 })
+
+test("a lost turn beside the explicit session is not replayed into it", async () => {
+  const h = sessionFixture("v3"), held = holdFirst(h)
+  try {
+    const model = h.model({ sessionId: "explicit" })
+    Reflect.get(model, "pendingTurns").set("explicit", { sessionId: "explicit", pendingToolCalls: new Map(), promptAbort: new AbortController() })
+    expect((await turn(model, { prompt: [user("side question")] })).error).toBeUndefined()
+    const side = h.prompts()[0].params.sessionId
+    expect(side).not.toBe("explicit")
+    Reflect.get(model, "pendingTurns").delete("explicit")
+    h.processes[0]!.notify("session/update", { sessionId: side, update: { sessionUpdate: "current_mode_update", currentModeId: "vibe" } })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    const call: any = { role: "assistant", content: [{ type: "tool-call", toolCallId: "call", toolName: "echo", input: {} }] }
+    const result: any = { role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "echo", output: { type: "text", value: "ok" } }] }
+    expect((await turn(model, { prompt: [user("side question"), call, result] })).error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.log()).not.toContain("prompt:explicit")
+  } finally { await h.dispose(); await held.settle() }
+})
