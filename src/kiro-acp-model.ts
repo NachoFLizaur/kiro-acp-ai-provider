@@ -64,6 +64,8 @@ import { withConversationLock } from "./conversation-lock"
 import { anyAbortSignal } from "./abort-signals"
 import {
   observeSessionRetirement,
+  refusedSession,
+  rememberRefusal,
   rememberSessionMapping,
   retireSession,
   sessionSuperseded,
@@ -1211,6 +1213,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         // Database, protocol and transport failures retain their original error.
         if (!scoped && (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation")) throw err
         replacedSessionId = explicit
+        rememberRefusal(this.client, this.config.sessionId!)
         if (scoped) {
           if (toolsFilePath) {
             toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"));
@@ -1229,7 +1232,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const persisted = loadPersistedSession(this.client.getCwd(), affinityId)
       const compatible =
         (!persisted || persisted.engine === undefined || persisted.engine === "v2") &&
-        (!agentName || persisted?.agentName === agentName)
+        (!agentName || persisted?.agentName === agentName) &&
+        !(persisted && refusedSession(this.client, persisted.kiroSessionId))
       if (!compatible) replacedSessionId = persisted?.kiroSessionId
 
       if (persisted && compatible) {
@@ -1283,7 +1287,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     if (affinityId) {
       this.persistSessionBinding(session.sessionId, affinityId)
-    }
+    } else if (!fresh && this.config.sessionId) rememberRefusal(this.client, this.config.sessionId, session.sessionId)
 
     return { session, created: true, replacedSessionId }
   }
@@ -1300,7 +1304,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     if (saved?.supersededSessionId === requested) return
     const { id: engine, scopedTools } = engineFor(this.client)
-    const id = scopedTools ? this.client.getSessionReplacement(requested) : requested
+    const refused = refusedSession(this.client, requested)
+    const current = refused ? (affinityId ? undefined : refused.replacement) : requested
+    if (!current) return
+    const id = scopedTools ? this.client.getSessionReplacement(current) : current
     if (sessionSuperseded(this.client, id)) return
     if (saved?.kiroSessionId === id) {
       if ((saved.engine ?? "v2") !== engine || scopedTools && saved.agentName !== this.storedAgentName()) return
@@ -1342,10 +1349,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     signal?.throwIfAborted()
     const persisted = !fresh && affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     const compatible = persisted?.engine === "v3" && persisted.agentName === this.storedAgentName()
+    const explicit = fresh ? undefined : this.explicitSession(affinityId)
     const persistedId = persisted ? this.client.getSessionReplacement(persisted.kiroSessionId) : undefined
     const candidate = fresh
       ? undefined
-      : preferredSessionId ?? this.explicitSession(affinityId) ?? (compatible ? persistedId : undefined)
+      : preferredSessionId ?? explicit ?? (compatible ? persistedId : undefined)
     if (candidate) this.client.assertSessionIdle(candidate)
     let path = candidate ? this.client.getSessionToolsFilePath(candidate) : undefined
     const previousPath = path
@@ -1379,6 +1387,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (affinityId) this.persistSessionBinding(session.sessionId, affinityId)
           return { session, created: false }
         } catch (error) {
+          if (candidate === explicit) rememberRefusal(this.client, this.config.sessionId!)
           await retireSession(this.client, candidate, { affinityId })
           signal?.throwIfAborted()
           replacedSessionId = candidate
@@ -1398,6 +1407,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       await this.ensureSessionMode(session)
       if (path) this.sessionToolsFiles.set(session.sessionId, { filePath: path, toolNames: names, generation })
       if (affinityId) this.persistSessionBinding(session.sessionId, affinityId)
+      else if (!fresh && !preferredSessionId && this.config.sessionId)
+        rememberRefusal(this.client, this.config.sessionId, session.sessionId)
       return { session, created: true, replacedSessionId }
     } catch (error) {
       if (provisional) await retireSession(this.client, provisional.sessionId, { affinityId, keepTurn: false })
@@ -2172,8 +2183,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         clearPersistedSession(this.client.getCwd(), affinityId)
       }
     }
-    if (reset && engineFor(this.client).scopedTools && this.config.sessionId)
-      await retireSession(this.client, this.config.sessionId, { affinityId, keepTurn: false })
+    if (reset && engineFor(this.client).scopedTools && this.config.sessionId) {
+      const current = affinityId ? undefined : this.explicitSession()
+      rememberRefusal(this.client, this.config.sessionId)
+      for (const id of new Set([this.config.sessionId, ...(current ? [current] : [])]))
+        await retireSession(this.client, id, { affinityId, keepTurn: false })
+    }
 
     return this.startFreshPrompt(options, reset)
   }

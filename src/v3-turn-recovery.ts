@@ -24,6 +24,18 @@ type RetirementListener = (sessionId: string, keepTurn: boolean) => void
 const listeners = new WeakMap<object, Set<WeakRef<RetirementListener>>>()
 const closing = new WeakMap<object, Map<string, Promise<void>>>()
 
+const refusals = new WeakMap<object, Map<string, { replacement?: string }>>()
+
+/** Remember a refused explicit id, and the session that replaced it for calls without an affinity. */
+export function rememberRefusal(owner: object, sessionId: string, replacement?: string): void {
+  const refused = refusals.get(owner) ?? new Map<string, { replacement?: string }>()
+  refused.set(sessionId, { replacement }); refusals.set(owner, refused)
+}
+
+export function refusedSession(owner: object, sessionId: string): { replacement?: string } | undefined {
+  return refusals.get(owner)?.get(sessionId)
+}
+
 function notifyRetirement(owner: object, sessionId: string, keepTurn: boolean): void {
   for (const reference of [...listeners.get(owner) ?? []]) {
     const listener = reference.deref()
