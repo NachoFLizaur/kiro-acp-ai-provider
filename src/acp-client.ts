@@ -3039,7 +3039,7 @@ export class ACPClient {
     if (!sessionId) return
 
     this.instructionDelivery.recordUsage(sessionId, params.contextUsagePercentage as number | undefined)
-    // Validate before caching so invalid windows leave the replay fallback in control.
+    // A missing or invalid window keeps the last valid one.
     this.metadata.set(sessionId, {
       sessionId,
       contextUsagePercentage: params.contextUsagePercentage as number | undefined,
@@ -3048,7 +3048,7 @@ export class ACPClient {
           Number.isSafeInteger(params.contextWindow) &&
           params.contextWindow > 0
           ? params.contextWindow
-          : undefined,
+          : this.metadata.get(sessionId)?.contextWindow,
       meteringUsage: params.meteringUsage as SessionMetadata["meteringUsage"],
       turnDurationMs: params.turnDurationMs as number | undefined,
     })
