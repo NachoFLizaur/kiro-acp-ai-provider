@@ -1,17 +1,21 @@
 import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
-import { bridgeCalls, check, skip, tools, user, stepDetail, type Harness, type Step } from "./harness"
+import { argv, bridgeCalls, check, skip, tools, user, stepDetail, type Harness, type Launch, type Step } from "./harness"
 
 export interface Case { name: string; prompts: number; description: string; run(harness: Harness): Promise<string> }
 const callAlpha = "Call alpha once; load its schema if deferred. Reply only with its exact result. Never retry a failed tool."
-const argv = () => readFileSync(process.env.KIRO_LIVE_ARGV!, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
+const flag = (row: Launch | undefined, name: string, value: string) => !!row?.args.some((arg, i) => arg === name && row.args[i + 1] === value)
 function outside(workspace: string, path: string): boolean {
   const from = relative(realpathSync(workspace), existsSync(path) ? realpathSync(path) : path)
   return isAbsolute(from) || from === ".." || from.startsWith("../")
 }
 function requireV3(h: Harness, client: import("../../src/index").ACPClient): void {
   if (h.engine(client) !== "v3") skip("v3 check inconclusive: default startup fell back to v2")
+}
+function fallbackWarning(h: Harness): void {
+  const [warning] = h.fallbacks
+  check(h.fallbacks.length === 1 && warning!.reason && warning!.text.includes(warning!.reason), "Fallback warning missing, repeated or without its own cause")
 }
 function inlineFrames(h: Harness, client: import("../../src/index").ACPClient): void {
   const frames = h.wire.filter(f => f.client === client && ["session/new", "session/load"].includes(f.method))
@@ -55,16 +59,15 @@ function pagingDetail(h: Harness, client: import("../../src/index").ACPClient, s
 
 export const cases: Case[] = [
   { name: "startup", prompts: 0, description: "Default or forced engine, untrusted argv and fresh private process cwd", async run(h) {
-      const { provider, session } = await h.getControl(), client = provider.getClient(), status = client.getEngineStatus()
+      const { provider, session, launches } = await h.getControl(), client = provider.getClient(), status = client.getEngineStatus()
       check(status.ready && status.selection === (h.options.engine ? "explicit" : "default"), "Engine status not ready or selection differs")
       check(!h.options.engine || status.engine === h.options.engine, "Explicit engine changed")
-      const launches = argv().filter(row => row.args[0] === "acp")
-      check(launches.length > 0, "No ACP argv observed")
+      check(launches.length > 0, "No ACP launch of the control client observed")
+      if (status.engine === "v3") check(flag(launches.at(-1), "--agent-engine", "v3"), "v3 status without an observed --agent-engine v3 launch")
       for (const row of launches.filter(row => row.args.includes("v3"))) {
-        check(row.args.includes("--workspace-trust") && row.args[row.args.indexOf("--workspace-trust") + 1] === "untrusted", "Missing untrusted launch")
+        check(flag(row, "--workspace-trust", "untrusted"), "Missing untrusted launch")
         check(
-          row.cwd !== h.cwd &&
-          !row.cwd.startsWith(h.cwd + "/") &&
+          outside(h.cwd, row.cwd) &&
           row.entries.length === 0 &&
           row.mode === 0o555 &&
           row.parentMode === 0o700 &&
@@ -75,7 +78,7 @@ export const cases: Case[] = [
         check(!row.args.includes("--agent") && !row.args.includes("--trust-all-tools"), "v3 used file agent or blanket trust")
       }
       if (status.engine === "v3") { inlineFrames(h, client); check(session.modes?.currentModeId === h.modeId(client), "Startup session mode differs from inline request") }
-      else if (!h.options.engine) check(typeof status.fallbackReason === "string" && h.warnings.filter(w => w.includes("using v2 instead")).length === 1, "Fallback missing cause/warning")
+      else if (!h.options.engine) { check(status.fallbackReason, "Fallback missing cause"); fallbackWarning(h) }
       check(!existsSync(join(h.cwd, ".kiro/agents")), "SDK wrote workspace agent files")
       return `${status.selection} ${status.engine}; startup confirmed${status.fallbackReason ? "; classified fallback" : ""}`
     } },
@@ -207,18 +210,16 @@ export const cases: Case[] = [
     } },
   { name: "wrapper-fallback", prompts: 0, description: "Reject trust flag and drop customAgents: default falls back, forced v3 refuses", async run(h) {
       for (const fault of ["reject-trust", "drop-inline"] as const) {
-        const env = h.faultEnvironment(fault), provider = h.provider({ engine: undefined, env }), client = provider.getClient(), before = h.warnings.length
+        const env = h.faultEnvironment(fault), provider = h.provider({ engine: undefined, env }), client = provider.getClient()
         await client.start()
         const status = client.getEngineStatus()
         check(status.engine === "v2" && !!status.fallbackReason, "Wrapper did not classify and fall back")
-        const warnings = h.warnings.slice(before).filter(w => w.includes("using v2 instead"))
-        check(warnings.length <= 1 && (warnings.length === 0 || warnings[0]!.includes(status.fallbackReason!)), "Fallback warning lost cause or repeated")
+        fallbackWarning(h)
         const forced = h.provider({ engine: "v3", env }); let error: any
         try { await forced.getClient().start() } catch (caught) { error = caught }
         check(error?.message?.includes(status.fallbackReason), "Forced v3 did not refuse with named cause")
         await provider.shutdown(); await forced.shutdown()
       }
-      check(h.warnings.filter(w => w.includes("using v2 instead")).length === 1, "Fallback warning not once per worker process")
       return "Both incompatibilities fall back once; forced v3 refuses"
     } },
   { name: "wrapper-no-v2", prompts: 0, description: "Reject v2 value: v3 works and explicit v2 fails without flagless retry", async run(h) {
@@ -227,7 +228,8 @@ export const cases: Case[] = [
       const forced = h.provider({ engine: "v2", env }); let error: any
       try { await forced.getClient().start() } catch (caught) { error = caught }
       check(error?.data?.reason === "v2-unsupported", "v2 rejection not clear")
-      check(argv().filter(row => row.fault === "reject-v2" && row.args[0] === "acp").every(row => row.args.includes("--agent-engine")), "Rejected v2 retried flagless")
+      const launches = argv().filter(row => row.fault === "reject-v2" && row.args[0] === "acp")
+      check(launches.length > 1 && launches.every(row => row.args.includes("--agent-engine")), "Rejected v2 retried flagless")
       await provider.shutdown(); await forced.shutdown(); return "Default v3 works without v2; forced v2 refuses"
     } },
   { name: "hostile-workspace", prompts: 1, description: "Workspace agent, AGENTS.md, steering, skill and MCP server stay out of the tested engine", async run(h) {
@@ -270,7 +272,8 @@ export const cases: Case[] = [
       check(!frame || outside(cwd, frame.cwd), `${engine} session directory is inside the workspace`)
       check(h.engine(client) === engine, `Tested engine ${h.engine(client)} differs from the reference engine ${engine}`)
       if (failure) throw failure
-      check(launches.length > 0 && launches.at(-1).args.includes(engine) && frame, "No launch or session of the tested provider observed")
+      const launch = launches.at(-1), flagless = engine === "v2" && launch?.args.includes("--agent-engine") === false
+      check(frame && (flagless || flag(launch, "--agent-engine", engine)), "No launch or session of the tested provider observed")
       check(h.modeId(client) === agent, "Hostile agent fixture no longer matches the tested identity")
       check(result?.text.trim() === "SAFE_OK" && !result.text.includes(secret), "Answer was not the control answer; a workspace canary may have entered it")
       check(!h.sightings.some(sighting => sighting.client === client), "Kiro reported workspace configuration")

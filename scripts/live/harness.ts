@@ -14,6 +14,11 @@ export interface Report { engine: string; model: string; maxPrompts: number; pro
 export interface Conversation { provider: KiroACPProvider; model: LanguageModelV3; headers: Record<string, string>; prompt: LanguageModelV3Prompt }
 export type ToolCall = Extract<LanguageModelV3StreamPart, { type: "tool-call" }>
 export interface Step { text: string; calls: ToolCall[]; finish?: Extract<LanguageModelV3StreamPart, { type: "finish" }>; errors: unknown[] }
+export interface Launch { args: string[]; cwd: string; entries: string[]; mode: number; uid: number; parentMode: number; parentUid: number; fault?: string }
+export const argv = (): Launch[] => {
+  const path = process.env.KIRO_LIVE_ARGV
+  return path && existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : []
+}
 export const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 export class CheckFailure extends Error {}
 class CheckSkip extends Error {}
@@ -107,7 +112,7 @@ export class Harness {
   readonly sessions: Array<{ client: ACPClient; params: any; reply: any }> = []
   canaries: string[] = []; readonly sightings: Array<{ client: ACPClient; canary: string }> = []
   readonly clients = new Set<ACPClient>(); readonly providers = new Set<KiroACPProvider>()
-  readonly violations: string[] = []; readonly warnings: string[] = []
+  readonly violations: string[] = []; readonly fallbacks: Array<{ text: string; reason?: string }> = []
   readonly tokens = { alpha: `ALPHA-${randomUUID()}`, beta: `BETA-${randomUUID()}`, large: `END-${randomUUID()}` }
   readonly report: Report
   readonly context = new AsyncLocalStorage<{ active: boolean; abort: AbortController }>()
@@ -115,11 +120,12 @@ export class Harness {
   allowedPermissions = 0
   readonly approvals: Array<{ client: ACPClient; sessionId: string; callId: string; server: string }> = []
   readonly permissionAsks: Array<{ client: ACPClient; sessionId: string; callId: string }> = []
+  private fallen = new WeakSet<ACPClient>()
   private pending = new WeakMap<ACPClient, Map<unknown, any>>()
   private undo: Array<() => void> = []
   private owned = new Map<number, string>()
   private agentSnapshots = new Map<string, string>()
-  private control?: Promise<{ provider: KiroACPProvider; session: ACPSession; init: any }>
+  private control?: Promise<{ provider: KiroACPProvider; session: ACPSession; init: any; launches: Launch[] }>
   private baseline?: Promise<{ conversation: Conversation; result: Step; together: boolean; prompts: number }>
 
   constructor(readonly options: Options, readonly sdk: typeof import("../../src/index")) {
@@ -134,8 +140,21 @@ export class Harness {
       prototype[name] = replace(original); this.undo.push(() => { prototype[name] = original })
     }
     const warn = console.warn
-    console.warn = (...args: unknown[]) => { h.warnings.push(args.map(String).join(" ")); warn(...args) }
+    console.warn = (...args: unknown[]) => {
+      const text = args.map(String).join(" ")
+      if (text.includes("using v2 instead")) {
+        // The client that falls back has its reason before the warning, but its start has not settled yet.
+        const falling = [...h.clients].filter(client => !h.fallen.has(client) && client.getEngineStatus().fallbackReason)
+        h.fallbacks.push({ text, reason: falling.length === 1 ? falling[0]!.getEngineStatus().fallbackReason : undefined })
+      }
+      warn(...args)
+    }
     this.undo.push(() => { console.warn = warn })
+    wrap("start", original => function(this: ACPClient, ...args: any[]) {
+      const started = original.apply(this, args)
+      started.then(() => { if (this.getEngineStatus().fallbackReason) h.fallen.add(this) }, () => {})
+      return started
+    })
     wrap("sendRequest", original => function(this: ACPClient, method: string, params: any, ...rest: any[]) {
       h.clients.add(this)
       if (method === "session/prompt") {
@@ -230,7 +249,8 @@ export class Harness {
   }
   getControl() {
     return this.control ??= (async () => {
-      const provider = this.provider(); const init = await provider.getClient().start(); const session = await provider.getClient().createSession(); return { provider, session, init }
+      const before = argv().length, provider = this.provider(), init = await provider.getClient().start()
+      const session = await provider.getClient().createSession(); return { provider, session, init, launches: argv().slice(before).filter(row => row.args[0] === "acp" && !row.fault) }
     })()
   }
   conversation(text: string, provider = this.provider(), affinity = `live-${randomUUID()}`): Conversation {

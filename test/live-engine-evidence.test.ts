@@ -125,3 +125,52 @@ test("a finished turn keeps the engine that ran it", async () => {
   await h.context.run({ active: true, abort: h.signal }, () => h.turn(h.conversation("Reply only SAFE_OK.")))
   expect(h.finished?.engine).toBe("v2")
 })
+
+for (const [name, change] of [
+  ["no engine flags", (args: string[]) => args.slice(0, 1)],
+  ["the engine value without its flag", (args: string[]) => args.filter(arg => arg !== "--agent-engine")]
+] as const)
+  test(`startup refuses a ready v3 status whose launch had ${name}`, async () => {
+    const { h } = fixture(["--engine", "v3"], undefined, args => change(args))
+    await expect(run(h, "startup")).rejects.toThrow("--agent-engine v3")
+  })
+
+test("startup judges the control client's own launch, not another client's", async () => {
+  const { h } = fixture(["--engine", "v3"], undefined, args => args.slice(0, 1))
+  await h.getControl()
+  const rows = readFileSync(process.env.KIRO_LIVE_ARGV!, "utf8").trim()
+  appendFileSync(process.env.KIRO_LIVE_ARGV!, JSON.stringify({ ...JSON.parse(rows), args: ["acp", "--agent-engine", "v3", "--workspace-trust", "untrusted"] }) + "\n")
+  await expect(run(h, "startup")).rejects.toThrow("--agent-engine v3")
+})
+
+test("startup accepts the default and a named fallback", async () => {
+  expect(await run(fixture().h, "startup")).toBe("default v3; startup confirmed")
+})
+test("startup accepts a default fallback whose warning names its cause", async () => {
+  expect(await run(fixture([], rejectV3).h, "startup")).toBe("default v2; startup confirmed; classified fallback")
+})
+
+async function fallbacks(rewrite?: (text: string) => string) {
+  const { h, f } = fixture([], (message, proc) => {
+    if (message.method !== "initialize" || !proc.argv.includes("v3")) return
+    const path = (f.spawn.mock.calls.at(-1)![2]!.env as any).PATH as string
+    if (path.includes("reject-trust")) proc.reply(message.id, { protocolVersion: 1, agentCapabilities: { loadSession: true } })
+    else if (path.includes("drop-inline")) proc.error(message.id, -32601, "Method not found")
+    else proc.reply(message.id, { protocolVersion: 1, agentCapabilities: {} })
+    return true
+  })
+  if (rewrite) { const observed = console.warn; console.warn = text => observed(rewrite(String(text))) }
+  const earlier = h.provider(); await earlier.getClient().start()
+  expect(earlier.getClient().getEngineStatus().fallbackReason).toContain("loadSession missing")
+  return run(h, "wrapper-fallback")
+}
+test("wrapper-fallback accepts the one warning an earlier fallback with another cause printed", async () => {
+  expect(await fallbacks()).toContain("fall back once")
+})
+for (const [name, rewrite] of [
+  ["no cause", () => "using v2 instead"],
+  ["the cause of a later fallback", (text: string) => text.replace("loadSession missing", "strictSessionLoad missing")]
+] as const)
+  test(`wrapper-fallback refuses an earlier warning with ${name}`, async () => {
+    await expect(fallbacks(rewrite)).rejects.toThrow("Fallback warning")
+  })
