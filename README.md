@@ -101,7 +101,7 @@ const kiro = createKiroAcp({
   engine: "v3",                   // Optional: force v3; omit to allow automatic fallback
   agent: "my-agent",              // Agent identity; required for host function tools
   agentPrompt: "You are a ...",   // Custom system prompt
-  contextWindow: 200_000,         // Known window; v3 leaves input tokens unknown without one
+  contextWindow: 200_000,         // Known window; without one, v3 uses the window Kiro reports, if any
   contextWindows: {               // Per-model context windows keyed by model ID;
     "claude-sonnet-4.6": 200_000, // takes precedence over contextWindow for that model
   },
@@ -127,7 +127,7 @@ const kiro = createKiroAcp({
 
 On v3, only the ready session's exact bridge can be approved with an offered `allow_once`. `onPermission` may narrow that choice by rejecting it, but cannot authorize another server, a built-in tool or an always option. On v2, own-bridge calls use the SDK's offered one-time choice before the custom handler. Other v2 requests use `onPermission` when supplied; without it they reject with an agent, or allow once for agentless v2. Missing options cancel the request.
 
-`trustAllTools` is ignored on v3 and on configured-agent v2. It only adds Kiro's `--trust-all-tools` flag to agentless v2. It cannot widen the SDK's permission choices. Automatically resumed mappings need a matching engine and agent, except that agentless v2 resumes a v2 mapping saved with any agent. With an `agent`, an explicit v2 ID is checked by the private-origin guard when loaded.
+`trustAllTools` is ignored on v3, with one warning per process, and on configured-agent v2. It only adds Kiro's `--trust-all-tools` flag to agentless v2. It cannot widen the SDK's permission choices. Automatically resumed mappings need a matching engine and agent, except that agentless v2 resumes a v2 mapping saved with any agent. With an `agent`, an explicit v2 ID is checked by the private-origin guard when loaded.
 
 ## Session Management
 
@@ -143,7 +143,7 @@ Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-op
 
 This cancels held bridge calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. A healthy session can be reused; an unusable v3 session is retired and continued on a new confirmed session with bounded replay. Late results are not sent to the old session.
 
-Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled(callId => { /* stop matching host work */ })`; it returns an unsubscribe function. On both engines, the SDK settles its cancelled bridge exchange and reports the id. The host must bind that notification to its own tool cancellation; notification alone does not prove a running host tool stopped.
+Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled?.(callId => { /* stop matching host work */ })`. The method is optional in the type, so the unsubscribe function it returns can be `undefined`. On both engines, the SDK settles its cancelled bridge exchange and reports the id. The host must bind that notification to its own tool cancellation; notification alone does not prove a running host tool stopped.
 
 ### Session Reset (Revert / Fork)
 
@@ -311,6 +311,8 @@ Tools work through the standard AI SDK contract. The provider includes an MCP br
 
 Host function tools require an `agent`, for example `createKiroAcp({ agent: "my-agent" })`; toolless calls and provider-defined tools do not.
 
+On both engines, a tool result of type `error-text`, `error-json` or `execution-denied` reaches Kiro as a tool error, not as a successful result with the error inside.
+
 ### Large v3 tool results
 
 Text over 20,000 characters is paged by a bridge-local `read_tool_result_*` tool. The first page is returned with its opaque id; read later pages through that tool, not a file path. Each page has up to 20,000 characters plus a navigation footer. Images in successful structured results stay on the first response.
@@ -319,7 +321,7 @@ Storage is bounded to 500,000 characters per result, 2,000,000 characters in tot
 
 ### Credits and token estimates
 
-v3 uses turn completion for per-turn credits, session usage for retained-session quota snapshots, and context usage for the context percentage. Text-end, reasoning-end and finish may mirror the **same** turn total; deduplicate per assistant message instead of adding the copies. `getQuota` is not an account balance or a lifetime total. Isolated toolless clients report their own finish metadata; the main client's totals do not aggregate them.
+v3 uses turn completion for per-turn credits, session usage for retained-session quota snapshots, and context usage for the context percentage. Text-end, reasoning-end and finish may mirror the **same** turn total; deduplicate per assistant message instead of adding the copies. `getQuota` is not an account balance or a lifetime total. Until Kiro first reports a v3 session's usage, it counts that session's latest turn credits, or 0 if there are none. Isolated toolless clients report their own finish metadata; the main client's totals do not aggregate them.
 
 Output tokens are estimated from character count. v3 input stays unknown unless a configured window or a full-capacity runtime total is known; rounded category shares are not used to guess a window. Estimated output is subtracted from that context total, not counted twice. Known input is also reported in `noCache`; the cache split remains unknown. v2 keeps its 1M fallback estimate.
 

@@ -70,3 +70,11 @@ test("compact and clear are documented per engine with their busy refusals", () 
   const security = readFileSync(new URL("../SECURITY.md", import.meta.url), "utf8")
   expect(security).toContain("On v3, clear creates an empty replacement")
 })
+
+test("the README documents tool errors and the optional cancellation hook", () => {
+  const tools = section("## Tools")
+  for (const type of ["error-text", "error-json", "execution-denied"]) expect(tools).toContain(`\`${type}\``)
+  expect(tools).toContain("reaches Kiro as a tool error")
+  expect(readme).toContain("kiro.onToolCallCancelled?.(")
+  expect(readme).not.toContain("kiro.onToolCallCancelled(")
+})
