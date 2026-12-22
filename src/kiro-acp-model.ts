@@ -2915,7 +2915,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       userAbortHandler = () => {
         promptAbort.abort()
         // An open stream cleans up when its prompt settles; a closed one with unread calls does not.
-        if (streamClosed) releaseTurn(promptAbort.signal.reason)
+        if (!streamClosed) return
+        releaseTurn(promptAbort.signal.reason)
+        // The session may already be lost, and the host never saw these calls.
+        if (this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) this.pendingTurns.delete(sessionId)
+        this.config.turns?.release(promptAbort)
+        cancelLostTurns(this.client, sessionId)
       }
       options.abortSignal.addEventListener("abort", userAbortHandler, { once: true })
     }
