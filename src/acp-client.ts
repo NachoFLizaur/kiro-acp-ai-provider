@@ -2923,13 +2923,13 @@ export class ACPClient {
     let decision = accept
     if (this.options.onPermission) {
       decision = cancelled
-      try {
-        const policy = this.options.onPermission(request as unknown as PermissionRequest)
+      this.callHost("onPermission", () => {
+        const policy = this.options.onPermission!(request as unknown as PermissionRequest)
         const outcome = isRecord(policy) && isRecord(policy.outcome) ? policy.outcome : undefined
         const option = outcome?.outcome === "selected" && typeof outcome.optionId === "string"
           ? options.find(option => option.optionId === outcome.optionId) : undefined
         if (option && allowed(option)) decision = { outcome: { outcome: "selected", optionId: option.optionId! } }
-      } catch {}
+      })
     }
     this.sendResponse(id, own() ? decision : deny)
   }

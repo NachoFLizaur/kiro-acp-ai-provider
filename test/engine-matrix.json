@@ -120,6 +120,7 @@
     "test/bridge-version-retention.test.ts": "Bridge extraction checks run in the full suite.",
     "test/bridge-workspace-config.test.ts": "Bridge runtime configuration checks run in the full suite.",
     "test/client-tools.test.ts": "Tools-file ownership checks run in the full suite.",
+    "test/permission-callback-failure.test.ts": "Pins both engines itself; full-suite coverage.",
     "test/explicit-session.test.ts": "Explicit v2 session/profile fixtures run in the pinned full suite.",
     "test/kiro-command.test.ts": "Executable lookup and Windows launch checks run in the full suite.",
     "test/native-workspace-path.test.ts": "Native path/case controls run in the full suite.",
