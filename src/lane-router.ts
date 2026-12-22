@@ -342,7 +342,6 @@ export class LaneRouter {
       const bytes = this.argumentBytes.get(admitted.key)! - admitted.bytes
       if (bytes) this.argumentBytes.set(admitted.key, bytes)
       else this.argumentBytes.delete(admitted.key)
-      admitted.call.args = {}
     }
     for (const lane of this.lanes.values()) {
       for (const [id, correlation] of lane.pendingCorrelations)
