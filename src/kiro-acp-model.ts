@@ -1253,7 +1253,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const persisted = loadPersistedSession(this.client.getCwd(), affinityId)
       const compatible =
         (!persisted || persisted.engine === undefined || persisted.engine === "v2") &&
-        (!agentName || persisted?.agentName === agentName) &&
+        persisted?.agentName === agentName &&
         !(persisted && refusedSession(this.client, persisted.kiroSessionId))
       if (!compatible) replacedSessionId = persisted?.kiroSessionId
 
