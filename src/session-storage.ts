@@ -185,7 +185,7 @@ export function replacePersistedSessions(
           cleared: true, supersededSessionId: data.supersededSessionId ?? previous }), { mode: 0o600 })
       renameSync(temporary, path)
       persistPromptHashes(cwd, key, [])
-      persistClearPrefix(cwd, key, replacement, {})
+      persistClearPrefix(cwd, key, replacement, {}, [previous, data.supersededSessionId ?? previous])
       changed.push(key)
     } catch {}
   }
@@ -193,7 +193,13 @@ export function replacePersistedSessions(
 }
 
 /** Check clear ownership before saving hashes so unrelated mappings stay untouched. */
-export function persistClearPrefix(cwd: string, affinity: string, sessionId: string, boundary: ClearBoundary): void {
+export function persistClearPrefix(
+  cwd: string,
+  affinity: string,
+  sessionId: string,
+  boundary: ClearBoundary,
+  replaced: string[] = []
+): void {
   const data = loadPersistedSession(cwd, affinity)
   const owned = data?.kiroSessionId === sessionId && data.engine === "v3"
   try {
@@ -226,7 +232,8 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
         clearStart: boundary.start,
         clearOwners: owned
           ? [sessionId, data.supersededSessionId].filter(id => id !== undefined).map(sessionHash)
-          : previous?.clearOwners
+          : previous?.clearOwners,
+        clearReplaced: [...new Set([...clearedIds(previous), ...replaced.map(sessionHash)])].slice(-32)
       }),
       { mode: 0o600 }
     )
@@ -253,6 +260,15 @@ export function loadClearBoundary(cwd: string, affinity: string, explicit?: stri
   } catch { return }
 }
 
+function clearedIds(record: PersistedPromptHashes | undefined): string[] {
+  return record?.cleared && Array.isArray(record.clearReplaced) ? record.clearReplaced : []
+}
+
+/** True only when a saved clear names this session as one it replaced, however old the clear is. */
+export function replacedByClear(cwd: string, affinityId: string, sessionId: string): boolean {
+  return clearedIds(loadPromptRecord(cwd, affinityId)).includes(sessionHash(sessionId))
+}
+
 /**
  * Remove a persisted session mapping. Best-effort — silently ignores missing files.
  */
@@ -273,6 +289,7 @@ interface PersistedPromptHashes {
   clearPrefix?: string[]
   clearStart?: string
   clearOwners?: string[]
+  clearReplaced?: string[]
   cancelledSession?: string
 }
 
@@ -304,7 +321,7 @@ export function persistPromptHashes(
     if (previous?.cleared)
       Object.assign(data, {
         cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart,
-        clearOwners: previous.clearOwners
+        clearOwners: previous.clearOwners, clearReplaced: previous.clearReplaced
       })
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
@@ -361,7 +378,9 @@ export function dropClearBoundary(cwd: string, affinityId: string): void {
   try {
     const path = getPromptHashesFilePath(cwd, affinityId), record = loadPromptRecord(cwd, affinityId)
     if (!record?.cleared) return
-    const { cleared: _cleared, clearPrefix: _prefix, clearStart: _start, clearOwners: _owners, ...rest } = record
+    const {
+      cleared: _cleared, clearPrefix: _prefix, clearStart: _start, clearOwners: _owners, clearReplaced: _replaced, ...rest
+    } = record
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(temporary, JSON.stringify(rest), { mode: 0o600 })
     renameSync(temporary, path)

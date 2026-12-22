@@ -36,6 +36,7 @@ import {
   persistClearPrefix,
   loadClearBoundary,
   dropClearBoundary,
+  replacedByClear,
   type ClearBoundary
 } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
@@ -1350,6 +1351,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (!current) return
     const id = scopedTools ? this.client.getSessionReplacement(current) : current
     if (sessionSuperseded(this.client, id)) return
+    if (scopedTools && affinityId && replacedByClear(this.client.getCwd(), affinityId, id)) return
     if (saved?.kiroSessionId === id) {
       if ((saved.engine ?? "v2") !== engine || scopedTools && saved.agentName !== this.storedAgentName()) return
     }
