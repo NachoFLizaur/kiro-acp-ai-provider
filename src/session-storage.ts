@@ -91,6 +91,15 @@ function storedName(path: string): string {
   try { return basename(realpathSync.native(path)) } catch { return basename(path) }
 }
 
+// Only a recent file of this user can still restore its session; no other may block clear for ever.
+function mayRestore(path: string): boolean {
+  try {
+    const info = lstatSync(path)
+    return info.isFile() && hasFreshTimestamp(Math.floor(info.mtimeMs)) &&
+      (process.platform === "win32" || info.uid === process.getuid!())
+  } catch { return false }
+}
+
 // Records without an owner predate hashed names, where "_" could stand for any character.
 function ownsRecord(data: { affinityId?: unknown } | null, affinityId?: string): boolean {
   if (!data) return false
@@ -200,10 +209,7 @@ export function replacePersistedSessions(
       const data = readSessionRecord(join(directory, name))
       const key = data.affinityId ?? name.slice(0, -5)
       if (data.kiroSessionId === previous && data.engine === "v3" && ownsRecord(data, key)) records.set(key, data)
-    } catch {
-      // An expired record cannot restore its session, so it must not block clear for ever.
-      try { if (hasFreshTimestamp(Math.floor(lstatSync(join(directory, name)).mtimeMs))) damaged.add(name) } catch {}
-    }
+    } catch { if (mayRestore(join(directory, name))) damaged.add(name) }
   }
   for (const key of known) {
     const path = getSessionFilePath(cwd, key)
