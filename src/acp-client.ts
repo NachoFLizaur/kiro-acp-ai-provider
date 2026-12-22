@@ -2782,7 +2782,8 @@ export class ACPClient {
     this.pending.delete(msg.id)
 
     if (msg.error) {
-      let errorMessage = msg.error.message || `JSON-RPC error (code: ${msg.error.code ?? "unknown"})`
+      let errorMessage = typeof msg.error.message === "string" && msg.error.message
+        ? msg.error.message : `JSON-RPC error (code: ${msg.error.code ?? "unknown"})`
       // -32603 is the generic JSON-RPC "Internal error"; the real cause is in
       // kiro-cli's stderr, which is otherwise only surfaced on timeouts/exits.
       // formatRecentStderr() returns "" when the buffer is empty and never throws.
