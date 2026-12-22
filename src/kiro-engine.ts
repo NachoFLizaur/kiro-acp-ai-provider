@@ -177,7 +177,8 @@ export function mergeSessionConfig(
   incoming: SessionConfigOption[]
 ): SessionConfigOption[] {
   const options = new Map(consumedConfig(previous).map(option => [option.id, option]))
-  if (incoming.some(option => option.id === "model")) options.delete("effortLevel")
+  const model = incoming.find(option => option.id === "model")
+  if (model && model.currentValue !== options.get("model")?.currentValue) options.delete("effortLevel")
   for (const option of consumedConfig(incoming)) options.set(option.id, { ...options.get(option.id), ...option })
   const result = [...options.values()]
   if (
