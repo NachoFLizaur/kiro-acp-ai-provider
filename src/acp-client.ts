@@ -593,6 +593,7 @@ export class ACPClient {
         this.assertNotStopped(signal)
         initialized ??= await this.startV3Process(toolsFilePath, signal)
         this.assertNotStopped(signal)
+        if (!this.running) throw new KiroACPConnectionError("Process exited during startup")
         this.engineCommitted = true
         this.v3StartupReady = true
         this.startupReady = true

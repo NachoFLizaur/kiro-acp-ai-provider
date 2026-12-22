@@ -213,6 +213,23 @@ test("a waiting client checks v3 itself after another client's check failed with
   expect(alive(h)).toHaveLength(1)
 })
 
+test("a v3 process that exits as its check completes is not published as ready", async () => {
+  const h = harness()
+  let exited = false
+  h.handle((m, p) => {
+    if (m.method !== "session/close" || exited) return
+    exited = true
+    p.reply(m.id, {})
+    p.exit(1)
+    return true
+  })
+  expect(await deadline(failure(h.client.start()))).toBeInstanceOf(KiroACPConnectionError)
+  expect(h.client.getEngineStatus().ready).toBe(false)
+  expect(h.client.getIPCServer()).toBeNull()
+  await deadline(h.client.start())
+  await deadline(h.client.createSession())
+})
+
 test("concurrent starts fall back to v2 once", async () => {
   engineDefaults.value = "v3"
   const h = harness({ engine: undefined })
