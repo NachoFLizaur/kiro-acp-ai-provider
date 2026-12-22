@@ -504,7 +504,7 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
-    let entry!: PendingCallEntry
+    let entry!: PendingCallEntry, timedOut = false
     const limit = this.callMs % 60_000 === 0
       ? `${this.callMs / 60_000}-minute`
       : this.callMs < 1_000 ? `${this.callMs}-millisecond` : `${this.callMs / 1_000}-second`
@@ -514,6 +514,7 @@ class IPCServerImpl implements IPCServer {
         this.pendingCalls.delete(callId)
         this.laneRouter.withdraw(callId)
         this.retireCall(callId)
+        timedOut = true
         resolve({
           status: "error",
           error: `Tool "${toolName}" did not finish within the ${limit} tool time limit (mcpTimeout)`,
@@ -545,7 +546,7 @@ class IPCServerImpl implements IPCServer {
     const result = await resultPromise
     res.off("close", release)
     if (res.destroyed || req.socket.destroyed) { entry.settleWritten?.(false); return }
-    const response = this.admitResult(callId, entry, result)
+    const response = timedOut ? result : this.admitResult(callId, entry, result)
     // A write that fails on a closed connection also emits "finish".
     const intact = () => !req.socket.destroyed && !req.socket.errored
     res.once("finish", () => entry.settleWritten?.(response === entry.hostResult && intact()))

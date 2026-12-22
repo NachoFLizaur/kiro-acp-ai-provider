@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { createIPCServer } from "../src/ipc-server"
 
-async function held(allowed: () => boolean = () => true) {
-  const server = createIPCServer({ canDeliverResult: allowed })
+async function held(allowed: () => boolean = () => true, callMs?: number) {
+  const server = createIPCServer({ canDeliverResult: allowed, ...(callMs ? { callMs } : {}) })
   await server.start()
   let admitted!: () => void
   const admission = new Promise<void>(resolve => { admitted = resolve })
@@ -36,6 +36,14 @@ test("a refused host result is not reported as written although a response was s
     allowed = false
     expect(await written).toBe(false)
     expect((await h.response as any).code).toBe("TOOL_CANCELLED")
+  } finally { await h.server.stop() }
+})
+
+test("the answer to a timed-out call is not reported as written", async () => {
+  const h = await held(undefined, 50)
+  try {
+    expect(await h.server.resultWritten!("call")).toBe(false)
+    expect((await h.response as any).error).toContain("tool time limit")
   } finally { await h.server.stop() }
 })
 
