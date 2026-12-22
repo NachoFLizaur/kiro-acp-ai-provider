@@ -234,7 +234,7 @@ export const cases: Case[] = [
     } },
   { name: "wrapper-fallback", prompts: 0, description: "Reject trust flag and drop customAgents: default falls back, forced v3 refuses", async run(h) {
       await needV3(h)
-      for (const [fault, cause] of [["reject-trust", /^launch flags rejected: workspace trust rejected$/], ["drop-inline", /^inline agent ignored: /]] as const) {
+      for (const [fault, cause] of [["reject-trust", /^launch flags rejected: workspace trust rejected$/], ["drop-inline", /^(?:inline agent ignored: .+|unsupported session operation: inline agent parameters rejected)$/]] as const) {
         const env = h.faultEnvironment(fault), provider = h.provider({ engine: undefined, env }), client = provider.getClient()
         await client.start()
         const status = client.getEngineStatus()

@@ -227,6 +227,11 @@ for (const fault of ["reject-trust", "drop-inline"])
     await expect(run(faulty({ [fault]: missing }), "wrapper-fallback")).rejects.toThrow("another cause")
   })
 
+test("wrapper-fallback accepts a dropped inline agent whose session request was refused", async () => {
+  const refuse: Answer = (message, proc) => { if (message.method === "session/new") { proc.error(message.id, -32602, "Invalid params"); return true } }
+  expect(await run(faulty({ "drop-inline": refuse }), "wrapper-fallback")).toContain("fall back once")
+})
+
 const crash: Answer = (message, proc) => { if (message.method === "initialize") { proc.exit(1); return true } }
 const claim: Answer = (message, proc) => {
   if (message.method !== "initialize") return
