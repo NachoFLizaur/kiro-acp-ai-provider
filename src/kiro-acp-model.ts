@@ -781,7 +781,7 @@ export function formatConversationReplay(
           const label = completed.length > 1 ? ` (call ${completed.indexOf(part) + 1})` : ""
           for (const item of result.parts) callLabels.set(item, label)
           parts.push({
-            head: `${speaker && `${speaker} `}Earlier tool call: ${escapeMarkupText(part.toolName)}${label}`,
+            head: `${speaker && `${speaker} `}Earlier tool call: ${escapeMarkupText(part.toolName.replace(/\s+/g, " "))}${label}`,
             body: ` ${escapeMarkupText(JSON.stringify(part.input) ?? "")}`,
             args: true
           })
