@@ -180,12 +180,11 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
   } catch {}
 }
 
-/** Read clear intent independently so native retirement cannot erase a pending history reset. */
+/** Read clear intent independently: neither native retirement nor session expiry may erase it. */
 export function loadClearBoundary(cwd: string, affinity: string): ClearBoundary | undefined {
   try {
     const data = JSON.parse(readFileSync(getPromptHashesFilePath(cwd, affinity), "utf8")) as PersistedPromptHashes
     if (data.cleared !== true) return
-    if (!hasFreshTimestamp(data.lastUsed)) return {}
     return {
       prefix:
         Array.isArray(data.clearPrefix) &&
@@ -239,10 +238,7 @@ export function persistPromptHashes(
       const previous = JSON.parse(readFileSync(filePath, "utf8")) as PersistedPromptHashes
       if (previous.cleared)
         Object.assign(data, {
-          cleared: true,
-          ...(hasFreshTimestamp(previous.lastUsed)
-            ? { clearPrefix: previous.clearPrefix, clearStart: previous.clearStart }
-            : {})
+          cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart
         })
     } catch {}
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
