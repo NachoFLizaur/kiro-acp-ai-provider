@@ -259,6 +259,11 @@ export class V3SessionRegistry {
     if (entry) this.changed(entry)
   }
 
+  /** Drop a closed session without forgetting its id, so it can load again. */
+  release(entry: V3SessionEntry): void {
+    if (this.sessions.get(entry.sessionId) === entry) this.sessions.delete(entry.sessionId)
+  }
+
   get(sessionId: string): V3SessionEntry | undefined { return this.sessions.get(sessionId) }
 
   isReady(sessionId: string): boolean { return this.sessions.get(sessionId)?.status.kind === "ready" }

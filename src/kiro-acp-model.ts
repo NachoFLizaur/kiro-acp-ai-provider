@@ -1386,7 +1386,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       let replacedSessionId = !compatible && persisted ? persisted.kiroSessionId : undefined
       if (candidate && !sessionSuperseded(this.client, candidate)) {
         try {
-          const session = this.client.getResidentSession(candidate) ?? await this.client.loadSession(candidate, path)
+          // A resident session without a bridge must load again before it can serve host tools.
+          const bridged = !tools?.length || !!previousPath || !this.client.getAgentName()
+          const session =
+            (bridged ? this.client.getResidentSession(candidate) : undefined) ??
+            await this.client.loadSession(candidate, path)
           signal?.throwIfAborted()
           await this.ensureSessionMode(session)
           if (path)
@@ -2030,8 +2034,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // ephemeral kiro-cli process so they can't be killed by a tooled call's
     // restart on the main client. Only active when the provider supplied a
     // getEphemeralClient (test paths constructing the model directly fall
-    // through to legacy behavior on the main client).
-    if (!hasTools && this.config.getEphemeralClient) {
+    // through to legacy behavior on the main client). An explicit session is
+    // resumed on the main client unless the call names another conversation.
+    const resumesExplicit = !!this.config.sessionId && !affinityId && !isChild
+    if (!hasTools && this.config.getEphemeralClient && !resumesExplicit) {
       return this.doStreamEphemeral(options)
     }
 

@@ -104,6 +104,17 @@ export function sessionNeedsRecovery(owner: object, sessionId: string, error: un
     error.code === -32000 && error.message.includes(sessionId) && /not found/i.test(error.message)
 }
 
+/** Close a loaded session but keep its id and saved state: Kiro ignores a new bridge until it is closed. */
+export async function unloadSession(owner: object, sessionId: string): Promise<void> {
+  const context = owners.get(owner), entry = context?.registry.get(sessionId)
+  if (!context?.enabled() || !entry || !context.registry.close(sessionId)) return
+  try { await context.request("session/close", { sessionId }) } catch (error) {
+    await retireSession(owner, sessionId)
+    throw error
+  }
+  context.registry.release(entry)
+}
+
 /** Forget even after native close fails so replacement cannot reuse a retired v3 session. */
 export async function retireSession(
   owner: object,

@@ -31,6 +31,8 @@ export class FakeACPProcess extends EventEmitter {
   stderr = new PassThrough()
   messages: any[] = []
   mode?: { id: string; name: string; description?: string }
+  /** The MCP servers of each session this process holds; Kiro ignores new ones until the session is closed. */
+  loaded = new Map<string, any[]>()
   constructor(handler: (message: any, proc: FakeACPProcess) => void, readonly argv: readonly string[] = []) {
     super()
     this.stdin.on("data", (chunk: Buffer) => {
@@ -74,14 +76,16 @@ export function v3Harness(options: Partial<ACPClientOptions> = {}, resetCompatib
         case "session/load": {
           const sessionId = message.params.sessionId ?? `session-${++sessions}`
           const mode = message.params._meta?.kiro?.modeId ?? (legacy ? (argv.includes("--agent") ? argv[argv.indexOf("--agent") + 1] : "kiro_default") : "vibe")
-          proc.notify("_kiro/tools/didChange", { sessionId, tags: (message.params.mcpServers ?? []).map((s: any) => ({ tag: `@${s.name}/echo`, source: "mcp" })) })
+          const servers = (!legacy && proc.loaded.get(sessionId)) || (message.params.mcpServers ?? [])
+          proc.loaded.set(sessionId, servers)
+          proc.notify("_kiro/tools/didChange", { sessionId, tags: servers.map((s: any) => ({ tag: `@${s.name}/echo`, source: "mcp" })) })
           proc.reply(message.id, { sessionId,
             modes: { currentModeId: mode, availableModes: legacy ? [{ id: mode, name: "Agent" }] : [] },
             models: { currentModelId: "model", availableModels: [] },
             configOptions: [{ id: "mode", currentValue: mode, options: [] }, ...v3ConfigOptions()],
           }); break
         }
-        case "session/close": proc.reply(message.id, {}); break
+        case "session/close": proc.loaded.delete(message.params.sessionId); proc.reply(message.id, {}); break
         case "session/prompt": proc.reply(message.id, { stopReason: "end_turn" }); break
         case "_kiro.dev/commands/execute": proc.reply(message.id, { success: true, message: "selected" }); break
       }

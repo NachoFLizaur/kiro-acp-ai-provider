@@ -13,7 +13,13 @@ import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry } from ".
 import { createPrivateAgent, type PrivateAgent } from "./private-agent"
 import { createSessionDirectory, type SessionDirectory } from "./session-directory"
 import { createPrivateProcessDirectory, type PrivateProcessDirectory } from "./private-process-directory"
-import { registerRetirementOwner, retireSession, sessionMappingKeys, rememberSessionMapping } from "./v3-turn-recovery"
+import {
+  registerRetirementOwner,
+  retireSession,
+  sessionMappingKeys,
+  rememberSessionMapping,
+  unloadSession
+} from "./v3-turn-recovery"
 import { replacePersistedSessions, type ClearBoundary } from "./session-storage"
 import type { MCPToolDefinition } from "./mcp-bridge-tools"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
@@ -1216,6 +1222,8 @@ export class ACPClient {
     if (engineFor(this).scopedTools && this.v3Sessions.isForgotten(sessionId)) throw new KiroModeError("closed-session")
     this.assertSessionIdle(sessionId)
     const previousPath = engineFor(this).scopedTools ? this.sessionBridgePaths.get(sessionId) : undefined
+    if (toolsFilePath && !previousPath && this.sessionUsable(sessionId, "prompt") && engineFor(this).scopedTools)
+      await unloadSession(this, sessionId)
     const effectivePath = previousPath ?? toolsFilePath
     if (previousPath && toolsFilePath && previousPath !== toolsFilePath) {
       const bytes = readFileSync(toolsFilePath, "utf8")
