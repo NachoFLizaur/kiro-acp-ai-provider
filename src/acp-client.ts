@@ -2719,6 +2719,11 @@ export class ACPClient {
         this.rpcFailures.set(error, { method: pending.method, process: new WeakRef(this.process), message })
       pending.reject(error)
     } else {
+      if (["session/new", "session/load"].includes(pending.method) && !engineFor(this).scopedTools) {
+        // Known from here on, so a mode change in the same read is checked too.
+        const id = (msg.result as ACPSession | null)?.sessionId ?? pending.sessionId
+        if (typeof id === "string" && !this.sessionMcpEntries.has(id)) this.sessionMcpEntries.set(id, [])
+      }
       pending.resolve(msg.result)
     }
   }

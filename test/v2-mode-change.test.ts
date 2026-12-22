@@ -34,3 +34,21 @@ test("an agentless v2 session may change its mode", async () => {
   expect(error).toBeUndefined()
   expect(prompts).toHaveLength(1)
 })
+
+for (const method of ["session/new", "session/load"])
+  test(`a v2 mode change read together with the ${method} reply is refused`, async () => {
+    const h = v3Harness({ engine: "v2" })
+    cleanups.push(() => h.dispose())
+    h.handle((m, p) => {
+      if (m.method !== method) return
+      const sessionId = "opened", modes = { currentModeId: "code", availableModes: [p.mode] }
+      p.stdout.write([{ id: m.id, result: { sessionId, modes } },
+        { method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "kiro_default" } } },
+      ].map(frame => JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n").join(""))
+      return true
+    })
+    await h.client.start()
+    const opening = method === "session/new" ? h.client.createSession() : h.client.loadSession("opened")
+    await expect(opening).rejects.toMatchObject({ reason: "agent-isolation" })
+    expect(h.client.isRunning()).toBe(false)
+  })
