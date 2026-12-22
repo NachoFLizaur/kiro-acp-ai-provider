@@ -106,7 +106,8 @@ export const cases: Case[] = [
       check(approvals.length >= 2 && approvals.every(a => typeof a.callId === "string" && approvals.filter(b => b.callId === a.callId).length === 1), "Missing or repeated per-call permission")
       for (const approval of approvals)
         check(h.permissionAsks.filter(a => a.client === client && a.sessionId === sid && a.callId === approval.callId).length === 1, "Bridge permission was not asked exactly once")
-      bridgeCalls(h, client, sid)
+      const calls = bridgeCalls(h, client, sid)
+      for (const name of ["alpha", "beta"]) check(calls.some(call => call.name === name && call.completed), `Bridge call ${name} did not complete`)
       return "Host results delivered; one one-time permission per observed bridge call"
     } },
   { name: "parallel", prompts: 1, description: "One prompt, own-bridge approvals/results; record overlap and host-step grouping", async run(h) { return h.parallelDetail(await h.getBaseline()) } },

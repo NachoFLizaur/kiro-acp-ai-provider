@@ -126,3 +126,18 @@ for (const during of [false, true])
     ])
     expect(report.cases.map((row: any) => row.result)).toEqual(["FAIL", during ? "FAIL" : "PASS"])
   })
+
+test("host-tool requires the completed alpha and beta calls, not only their approvals", async () => {
+  const host = async (change: (h: any) => void) => {
+    const { h } = fixture(false, false, true); change(h)
+    return cases.find(c => c.name === "host-tool")!.run(h)
+  }
+  expect(await host(() => {})).toContain("Host results delivered")
+  for (const change of [
+    (h: any) => { h.updates = [] },
+    (h: any) => { h.updates.splice(2) },
+    (h: any) => { h.updates[1].update.status = "failed" }
+  ])
+    await expect(host(change)).rejects.toThrow("did not complete")
+})
+
