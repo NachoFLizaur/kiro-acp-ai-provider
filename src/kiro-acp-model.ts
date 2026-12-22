@@ -2918,7 +2918,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           input: argsJson,
         }, true)
         await writeChain
-        if (outputFailed || promptAbort.signal.aborted) return
+        if (outputFailed) return
+        if (promptAbort.signal.aborted) {
+          removeAbortListener()
+          writePart({ type: "error", error: new Error("Request was cancelled by user") }, true)
+          await writeChain
+          await writer.close().catch(error => abortOutput(error))
+          return
+        }
       }
 
       const metadata = this.client.getMetadata(sessionId)
