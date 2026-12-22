@@ -1893,7 +1893,8 @@ export class ACPClient {
       this.assertSessionAction(sessionId, generation)
       const session = this.v3Sessions.get(sessionId)!.session!
       const effort = session.configOptions?.find(option => option.id === "effortLevel")
-      if (!effort) return config.supportsEffort(session) === false ? { success: true, message: "" }
+      if (!effort) return config.supportsEffort(session) === false
+        ? { success: false, message: "The selected model has no effort levels" }
         : { success: false, message: "Effort options did not become available within 2000ms" }
       if (!effort.options?.some(option => option.value === level))
         return { success: false, message: `Unknown effort level: ${JSON.stringify(level)}` }

@@ -1608,7 +1608,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     try {
       const result = await this.client.setEffort(session.sessionId, requested)
-      if (engineFor(this.client).config && !result.success)
+      const { config } = engineFor(this.client)
+      if (config && !result.success && config.supportsEffort(session) !== false)
         debugLogEffortFailure(this.modelId, session.sessionId, requested, new Error(result.message))
     } catch (err) {
       if (engineFor(this.client).scopedTools && err instanceof KiroModeError) throw err
