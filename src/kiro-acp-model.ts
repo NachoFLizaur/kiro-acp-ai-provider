@@ -2454,6 +2454,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     initialSettled?: PendingTurnState["settled"]
     recoverPrompt?: (error: unknown, partial?: string) => Promise<LanguageModelV3StreamResult | undefined>
     recoverAfterOutput?: boolean
+    /** Calls whose results the caller already sent before this prompt. */
+    handedOver?: string[]
     /** Called when tool calls are flushed to save/update pending turn state. */
     savePendingTurn: (state: {
       pendingToolCalls: Map<string, PendingToolCall>
@@ -2906,7 +2908,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const hostSessionId = options.headers?.["x-opencode-session-id"]
     const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
     const laneGeneration = this.sessionToolsFiles.get(sessionId)?.generation
-    const trackedTurn =
+    const trackedTurn: { calls: Set<string> } | undefined =
       !this.sideSessions.has(sessionId) && typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
         this.markCancelledTurn(sessionId, affinityId, promptAbort)
@@ -2953,6 +2955,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
       })
       : undefined
+
+    for (const callId of params.handedOver ?? []) trackedTurn?.calls.add(callId)
 
     const flushToolCalls = async (): Promise<void> => {
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
@@ -4069,6 +4073,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       recoverPrompt: engineFor(this.client).scopedTools
         ? (error, partial) => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, imageBlocks, partial)
         : undefined,
+      handedOver: toolResults.map(result => result.toolCallId),
       recoverAfterOutput: engineFor(this.client).scopedTools,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
