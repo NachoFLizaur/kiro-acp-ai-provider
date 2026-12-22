@@ -58,3 +58,13 @@ for (const ending of ["cancelled", "closed", "stopped"]) test(`a ${ending} call 
     await h.response
   } finally { await h.server.stop() }
 })
+
+test("a text result cut to the bridge limit is still reported as written", async () => {
+  const h = await held()
+  try {
+    const written = h.server.resultWritten!("call")
+    h.server.resolveToolResult({ callId: "call", result: "x".repeat(600_000) })
+    expect(await written).toBe(true)
+    expect((await h.response as any).result.length).toBeLessThan(600_000)
+  } finally { await h.server.stop() }
+})

@@ -85,7 +85,7 @@ for (const ending of ["closes", "stalls"]) test(`an image follow-up is still sen
     socket = rawCall(h, "good")
     expect((await first).parts.filter(part => part.type === "tool-call")).toHaveLength(2)
     const second = h.send([user("task"), calls("good", "image"),
-      results({ good: { type: "text", value: `GOOD OUTPUT ${"x".repeat(32 * 1024 * 1024)}` }, image: outputs.image })])
+      results({ good: { type: "text", value: `GOOD OUTPUT ${"\u0001".repeat(1024 * 1024)}` }, image: outputs.image })])
     while (h.client.getIPCServer()!.hasPendingCall("good")) await Bun.sleep(1)
     if (ending === "closes") socket.destroy()
     expect((await deadline(second, 4000)).parts.some(part => part.type === "error")).toBe(false)

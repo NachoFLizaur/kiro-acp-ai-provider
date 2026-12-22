@@ -31,7 +31,7 @@ test("a late result still reaches the model when its bridge connection closes du
     await deadline(opening, 4000)
     h.settle(); await tick()
     const written = ipc.resultWritten!("one")
-    const second = h.send([user("task"), calls("one"), results({ one: { type: "text", value: `HOST OUTPUT ${"x".repeat(32 * 1024 * 1024)}` } })])
+    const second = h.send([user("task"), calls("one"), results({ one: { type: "text", value: `HOST OUTPUT ${"\u0001".repeat(1024 * 1024)}` } })])
     while (ipc.hasPendingCall("one")) await Bun.sleep(1)
     socket.destroy()
     expect(await deadline(written)).toBe(false)

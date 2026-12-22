@@ -13,6 +13,7 @@ import * as http from "node:http"
 import type * as net from "node:net"
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { LaneRouter } from "./lane-router"
+import { RESULT_CHARS } from "./tool-result-pager"
 import { deriveToolTimeLimits } from "./tool-time-limit"
 
 // ---------------------------------------------------------------------------
@@ -165,6 +166,18 @@ function respond(res: http.ServerResponse, statusCode: number, body: unknown): v
     "Content-Length": Buffer.byteLength(json),
   })
   res.end(json)
+}
+
+// Keep one character more than the bridge stores, so its pager still reports the truncation.
+function limitResultText(request: ToolResultRequest): ToolResultRequest {
+  if (request.content?.some(block => block.type !== "text")) return request
+  let remaining = RESULT_CHARS + 1
+  const content = request.content?.map(block => {
+    const text = block.text?.slice(0, remaining)
+    remaining -= text?.length ?? 0
+    return { ...block, text }
+  })
+  return { ...request, result: request.result?.slice(0, RESULT_CHARS + 1), ...(content ? { content } : {}) }
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +352,7 @@ class IPCServerImpl implements IPCServer {
   }
 
   resolveToolResult(request: ToolResultRequest): void {
-    const { callId, result, isError, content } = request
+    const { callId, result, isError, content } = this.canDeliverResult ? limitResultText(request) : request
     const pending = this.pendingCalls.get(callId)
     if (!pending) return
 
