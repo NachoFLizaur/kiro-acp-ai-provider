@@ -1,6 +1,7 @@
 {
   "files": [
     "test/generate-failed-prompt.test.ts",
+    "test/v2-fallback-tools-file.test.ts",
     "test/aborted-stream-end.test.ts",
     "test/stream-error-types.test.ts",
     "test/ipc-request-size-limit.test.ts",

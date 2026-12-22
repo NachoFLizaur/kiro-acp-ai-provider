@@ -1429,7 +1429,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (legacy) this.client.startedToolless = !path
       signal?.throwIfAborted()
       // Reselect after startup because default fallback can change the acquisition engine.
-      if (legacy) return this.acquireSession(tools, affinityId, signal, preferredSessionId, path, fresh)
+      if (legacy) return await this.acquireSession(tools, affinityId, signal, preferredSessionId, path, fresh)
       if (path) this.ensureIpcPortInToolsFile(path)
       let replacedSessionId = !compatible && persisted ? persisted.kiroSessionId : undefined
       if (candidate && !sessionSuperseded(this.client, candidate)) {
