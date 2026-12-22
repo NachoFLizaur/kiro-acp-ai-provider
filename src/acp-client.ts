@@ -1293,24 +1293,23 @@ export class ACPClient {
     }
   }
 
-  // Restate this session's recorded bridge unless a new tools file replaces it.
+  // Rebuild this session's bridge from its recorded tools file unless a new one replaces it.
   async loadSession(sessionId: string, toolsFilePath?: string): Promise<ACPSession> {
     this.assertV3Started()
     if (engineFor(this).scopedTools && this.v3Sessions.isForgotten(sessionId)) throw new KiroModeError("closed-session")
     this.assertSessionIdle(sessionId)
     const previousPath = engineFor(this).scopedTools ? this.sessionBridgePaths.get(sessionId) : undefined
+    const recorded = this.sessionMcpEntries.get(sessionId)?.[0]?.args
+    const effectivePath = previousPath ?? toolsFilePath ?? recorded?.[recorded.indexOf("--tools") + 1]
+    const mcpServers = effectivePath ? this.mcpEntriesForToolsFile(effectivePath) : []
     if (toolsFilePath && !previousPath && this.sessionUsable(sessionId, "prompt") && engineFor(this).scopedTools)
       await unloadSession(this, sessionId)
-    const effectivePath = previousPath ?? toolsFilePath
     const current = this.v3Sessions.get(sessionId)
     if (current && current.status.kind !== "ready") throw new KiroModeError("registration-conflict")
     if (previousPath && toolsFilePath && previousPath !== toolsFilePath) {
       const bytes = readFileSync(toolsFilePath, "utf8")
       writeTrackedToolsFile(this, previousPath, bytes, this.sessionToolsFiles.has(previousPath))
     }
-    const mcpServers: AcpStdioMcpServer[] = previousPath ? (this.sessionMcpEntries.get(sessionId) ?? []) : toolsFilePath
-      ? this.mcpEntriesForToolsFile(toolsFilePath)
-      : (this.sessionMcpEntries.get(sessionId) ?? [])
     const scoped = engineFor(this).scopedTools
     const entry = scoped
       ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, true)
