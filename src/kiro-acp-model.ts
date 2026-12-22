@@ -2250,8 +2250,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const trailingResults = this.extractToolResults(options.prompt.slice(trailingStart))
       const lost = trailingResults
         .map(result => lostTurn(this.client, result.toolCallId))
+        .flatMap(call => call?.state === "waiting" ? [call.turn] : [])
         .find(turn =>
-          turn?.state === "waiting" &&
           turn.hostSessionId === hostSessionFromOptions(options) &&
           ((turn.conversationAffinity ?? turn.affinityId) || undefined) === (affinityId || undefined))
       if (lost && options.headers?.["x-session-reset"] !== "true") {

@@ -7,49 +7,72 @@ export interface LostTurn {
   conversationAffinity?: string
   hostSessionId?: string
   detached?: boolean
-  state: "waiting" | "replayed" | "cancelled"
   signal?: AbortSignal
 }
 
-const MAX_LOST_CALLS = 1_000
-const turns = new WeakMap<object, Map<string, LostTurn>>()
-const releases = new WeakMap<LostTurn, () => void>()
+export interface LostCall {
+  turn: LostTurn
+  state: "waiting" | "replayed" | "cancelled"
+}
 
-function wait(turn: LostTurn, registry: TurnRegistry | undefined): void {
-  turn.state = "waiting"
-  if (!registry || !turn.hostSessionId) return
-  const abort = new AbortController()
-  turn.signal = abort.signal
-  registry.track(abort, turn.hostSessionId, () => { turn.state = "cancelled" })
-  releases.set(turn, () => registry.release(abort))
+const MAX_LOST_CALLS = 1_000
+const lostCalls = new WeakMap<object, Map<string, LostCall>>()
+const batches = new WeakMap<LostTurn, { calls: Set<LostCall>; release?: () => void }>()
+
+function wait(calls: LostCall[], registry: TurnRegistry | undefined): void {
+  for (const call of calls) {
+    call.state = "waiting"
+    const { turn } = call, batch = batches.get(turn) ?? { calls: new Set<LostCall>() }
+    batches.set(turn, batch)
+    batch.calls.add(call)
+    if (batch.release || !registry || !turn.hostSessionId) continue
+    const abort = new AbortController()
+    turn.signal = abort.signal
+    registry.track(abort, turn.hostSessionId, () => { for (const waiting of [...batch.calls]) settle(waiting, "cancelled") })
+    batch.release = () => registry.release(abort)
+  }
+}
+
+/** The turn stays cancellable while any of its calls waits. */
+function settle(call: LostCall, state: LostCall["state"]): void {
+  call.state = state
+  const batch = batches.get(call.turn)
+  batch?.calls.delete(call)
+  if (!batch || batch.calls.size > 0) return
+  batch.release?.()
+  batch.release = undefined
 }
 
 /** Remember the calls of a lost turn and keep it cancellable until a replay carries their results. */
 export function rememberLostTurn(
   owner: object,
   callIds: Iterable<string>,
-  turn: Omit<LostTurn, "state" | "signal">,
+  turn: Omit<LostTurn, "signal">,
   registry?: TurnRegistry
 ): void {
-  const calls = turns.get(owner) ?? new Map<string, LostTurn>()
-  turns.set(owner, calls)
+  const calls = lostCalls.get(owner) ?? new Map<string, LostCall>()
+  lostCalls.set(owner, calls)
   const ids = [...callIds].filter(id => !calls.has(id))
   if (!ids.length) return
-  const lost: LostTurn = { ...turn, state: "waiting" }
-  wait(lost, registry)
-  for (const id of ids) calls.set(id, lost)
+  const lost: LostTurn = { ...turn }
+  const added = ids.map((id): LostCall => {
+    const call: LostCall = { turn: lost, state: "waiting" }
+    calls.set(id, call)
+    return call
+  })
+  wait(added, registry)
   while (calls.size > MAX_LOST_CALLS) {
     const [id, oldest] = calls.entries().next().value!
     calls.delete(id)
-    releases.get(oldest)?.()
+    settle(oldest, oldest.state)
   }
 }
 
-export function lostTurn(owner: object, callId: string): LostTurn | undefined {
-  return turns.get(owner)?.get(callId)
+export function lostTurn(owner: object, callId: string): LostCall | undefined {
+  return lostCalls.get(owner)?.get(callId)
 }
 
-/** Mark the waiting turns behind these results as replayed; a failed prompt makes them wait again. */
+/** Mark the waiting calls behind these results as replayed; a failed prompt makes them wait again. */
 export function replayLostTurns(
   owner: object,
   callIds: Iterable<string>,
@@ -57,24 +80,18 @@ export function replayLostTurns(
   signal: AbortSignal,
   registry?: TurnRegistry
 ): LostTurn[] {
-  const calls = turns.get(owner)
+  const calls = lostCalls.get(owner)
   if (!calls?.size) return []
-  const replayed = [...new Set([...callIds].flatMap(id => calls.get(id) ?? []))].filter(turn => turn.state === "waiting")
-  for (const turn of replayed) {
-    turn.state = "replayed"
-    releases.get(turn)?.()
-  }
+  const replayed = [...callIds].flatMap(id => calls.get(id) ?? []).filter(call => call.state === "waiting")
+  for (const call of replayed) settle(call, "replayed")
   if (replayed.length) void prompt.catch(() => {
-    if (!signal.aborted) for (const turn of replayed) if (turn.state === "replayed") wait(turn, registry)
+    if (!signal.aborted) wait(replayed.filter(call => call.state === "replayed"), registry)
   })
-  return replayed
+  return [...new Set(replayed.map(call => call.turn))]
 }
 
 /** A cleared or closed session must not come back through a late tool result. */
 export function cancelLostTurns(owner: object, sessionId: string): void {
-  for (const turn of turns.get(owner)?.values() ?? []) {
-    if (turn.sessionId !== sessionId || turn.state !== "waiting") continue
-    turn.state = "cancelled"
-    releases.get(turn)?.()
-  }
+  for (const call of lostCalls.get(owner)?.values() ?? [])
+    if (call.turn.sessionId === sessionId && call.state === "waiting") settle(call, "cancelled")
 }
