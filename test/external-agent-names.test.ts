@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
-import { mkdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs"
 import * as os from "node:os"
 import { join } from "node:path"
 import { failureFixture } from "./failure-fixtures"
@@ -34,3 +34,13 @@ test("a built-in id does not hide a listed external agent name", async () => {
   writeFileSync(join(h.agents, "foreign.json"), "{}")
   await expect(h.client.createSession()).rejects.toThrow("unexpected mode ids: kiro_default")
 })
+
+for (const where of ["workspace", "global"]) for (const target of ["present", "missing"]) {
+  test(`a listed mode from a linked ${where} profile is refused, target ${target}`, async () => {
+    const h = await fixture(where, [{ id: "linked", name: "linked" }])
+    if (target === "present") writeFileSync(join(h.cwd, "outside.json"), '{"name":"linked"}')
+    symlinkSync(join(h.cwd, "outside.json"), join(h.agents, "linked.json"))
+    await expect(h.client.createSession()).rejects.toThrow("unexpected mode ids: linked")
+    expect(h.client.isRunning()).toBe(false)
+  })
+}

@@ -16,12 +16,12 @@ export function externalAgentNames(workspace: string): Set<string> {
     }
     for (const entry of entries) {
       if (!entry.endsWith(".json")) continue
+      // The filename still identifies linked, unreadable and malformed profiles.
+      names.add(entry.slice(0, -5))
       let fd: number
       try { fd = openRegularFile(join(directory, entry), { owned: false }).fd } catch { continue }
-      names.add(entry.slice(0, -5))
       try {
         let config: unknown
-        // The filename still identifies malformed profiles.
         try { config = JSON.parse(readFileSync(fd, "utf8")) } catch { continue }
         if (config && typeof config === "object" && "name" in config && typeof config.name === "string")
           names.add(config.name)
