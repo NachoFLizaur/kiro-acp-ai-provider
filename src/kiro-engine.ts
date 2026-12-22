@@ -54,9 +54,8 @@ type KiroUsageEvent =
 // Validate before summing so invalid or overflowing reports leave credits unknown.
 function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
   if (!Array.isArray(value)) return
-  const entries = value.filter(entry => record(entry) && entry.unit === "credit" &&
-    typeof entry.usage === "number" && Number.isFinite(entry.usage) && entry.usage >= 0)
-  if (!entries.length) return
+  const entries = value.filter(entry => record(entry) && entry.unit === "credit")
+  if (!entries.length || !entries.every(entry => Number.isFinite(entry.usage) && entry.usage >= 0)) return
   const total = entries.reduce((sum, entry) => sum + entry.usage, 0)
   return Number.isFinite(total) ? [{ unit: "credit", unitPlural: "credits", value: total }] : undefined
 }
