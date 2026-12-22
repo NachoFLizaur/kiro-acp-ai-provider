@@ -7,6 +7,7 @@
     "test/v2-replacement-bridge-retirement.test.ts",
     "test/anonymous-history-compatibility.test.ts",
     "test/continuation-pruning.test.ts",
+    "test/continuation-history-shape.test.ts",
     "test/refused-continuation.test.ts",
     "test/published-api.test.ts",
     "test/v3-ignored-trust-warning.test.ts",

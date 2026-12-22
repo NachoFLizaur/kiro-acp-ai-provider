@@ -215,15 +215,13 @@ function checkContinuation(
     const exact = retained.length === history.size && digest(retained) === history.digest
     if (!overlap && !exact) return allowEmpty && retained.length === 0
     // Check retained overlap before skipping so an evicted prefix cannot authorize replacement.
-    let cursor = 0, leading = 0
+    let cursor = 0
     if (!exact) for (const hash of retained) {
       const next = nextPosition(hash, cursor)
       if (next < 0 && hash === history.query && !known.has(hash) && cursor === 0) continue
-      if (next < 0 && cursor === 0 && history.size <= MAX_MESSAGES) { leading++; continue }
       if (next < 0) return false
-      if (cursor === 0 && leading > 0 && leading >= next) return false
       cursor = next + 1
     }
-    return leading === 0 || cursor > 0
+    return true
   } catch { return false }
 }
