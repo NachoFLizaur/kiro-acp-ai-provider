@@ -11,7 +11,7 @@ for (const engine of ["v2", "v3"] as const) {
     const h = await heldCallsFixture(engine, ["image"])
     try {
       await h.send([user("task")])
-      h.next(() => { void h.hold("next") })
+      h.next((_, process) => { h.announce(["next"], process); void h.hold("next") })
       const followUp = await deadline(h.send(history), 4000)
       expect(followUp.parts.filter(part => part.type === "tool-call").map(part => part.toolCallId)).toEqual(["next"])
       void h.responses.get("next")!.then(() => h.settle())
@@ -29,7 +29,7 @@ for (const engine of ["v2", "v3"] as const) {
         await h.send([user("task")])
         let prompt = history, held = "image"
         if (stage === "image follow-up") {
-          h.next(() => { void h.hold("next") })
+          h.next((_, process) => { h.announce(["next"], process); void h.hold("next") })
           await deadline(h.send(history), 4000)
           prompt = [...history, calls("next"), results({ next: { type: "text", value: "LATE OUTPUT" } })]
           held = "next"

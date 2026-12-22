@@ -2320,6 +2320,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     for (const oldest of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_TURNS))) {
       this.config.turns?.release(oldest.promptAbort)
       this.pendingTurns.delete(oldest.sessionId)
+      for (const callId of oldest.pendingToolCalls.keys()) this.client.getIPCServer()?.cancelToolCall(callId)
+      this.cleanupAfterStream(oldest.sessionId, oldest.affinityId)
     }
   }
 

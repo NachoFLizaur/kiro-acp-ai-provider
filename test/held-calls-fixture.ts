@@ -35,19 +35,21 @@ export async function heldCallsFixture(engine: "v2" | "v3", ids: string[], setti
     responses.set(callId, response)
     return response
   }
+  const announce = (ids: string[], process: FakeACPProcess) => {
+    if (engine !== "v3") return
+    const serverName = Reflect.get(h.client, "sessionMcpEntries").get(sessionId)[0].name
+    for (const id of ids) process.notify("session/update", { sessionId, update: {
+      sessionUpdate: "tool_call", toolCallId: `kiro-${id}`, toolName: "echo", rawInput: {}, _meta: { kiro: { serverName } }
+    } })
+    process.notify("session/update", { sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
+  }
   h.handle((message, process) => {
     if (message.method === "session/cancel") { onCancel(process); return true }
     if (message.method !== "session/prompt") return
     prompts.push(message.params)
     sessionId = message.params.sessionId; promptId = message.id
     if (prompts.length > 1) { next(message, process); return true }
-    if (engine === "v3") {
-      const serverName = Reflect.get(h.client, "sessionMcpEntries").get(sessionId)[0].name
-      for (const id of ids) process.notify("session/update", { sessionId, update: {
-        sessionUpdate: "tool_call", toolCallId: `kiro-${id}`, toolName: "echo", rawInput: {}, _meta: { kiro: { serverName } }
-      } })
-      process.notify("session/update", { sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } } })
-    }
+    announce(ids, process)
     if (settings.requests !== false) for (const id of ids) void hold(id)
     return true
   })
@@ -59,7 +61,7 @@ export async function heldCallsFixture(engine: "v2" | "v3", ids: string[], setti
     for await (const part of result.stream) parts.push(part)
     return { parts, body: String((result.request as any)?.body ?? "") }
   }
-  return { ...h, model, turns, cancelled, prompts, responses, send, hold, lane, body,
+  return { ...h, model, turns, cancelled, prompts, responses, send, hold, announce, lane, body,
     settle: (stopReason = "end_turn") => h.processes[0]!.reply(promptId, { stopReason }),
     next(fn: typeof next) { next = fn },
     onCancel(fn: typeof onCancel) { onCancel = fn },
