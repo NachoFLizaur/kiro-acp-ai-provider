@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import * as fs from "node:fs"
+import { dirname } from "node:path"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { getSessionFilePath, loadPersistedSession, persistSession } from "../src/session-storage"
 import { rememberSessionMapping, sessionMappingKeys } from "../src/v3-turn-recovery"
@@ -45,6 +46,7 @@ test("a clear that cannot be saved fails and keeps the old session in use", asyn
     const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
     for await (const _ of (await model.doStream({ tools, headers, prompt: [old[0]] })).stream) {}
     const previous = loadPersistedSession(h.cwd, "conversation")!.kiroSessionId
+    const directory = dirname(h.client.createSessionToolsFilePath("directory")), files = fs.readdirSync(directory)
     writes = failWrites(getSessionFilePath(h.cwd, "conversation"))
     const result = await h.client.executeCommand(previous, "clear")
     writes.mockRestore()
@@ -53,7 +55,11 @@ test("a clear that cannot be saved fails and keeps the old session in use", asyn
     expect(replaced).toEqual([])
     expect(h.client.getSessionReplacement(previous)).toBe(previous)
     expect(sessionMappingKeys(h.client, previous)).toEqual(["conversation"])
-    expect(h.processes[0]!.messages.some(m => m.method === "session/close" && m.params.sessionId === previous)).toBe(false)
+    const messages = h.processes[0]!.messages, replacement = messages.filter(m => m.method === "session/new").length
+    const closed = messages.filter(m => m.method === "session/close").map(m => m.params.sessionId)
+    expect(closed).not.toContain(previous)
+    expect(closed).toContain(`session-${replacement}`)
+    expect(fs.readdirSync(directory)).toEqual(files)
     expect(await h.client.prompt({ sessionId: previous, prompt: [], onUpdate() {} })).toEqual({ stopReason: "end_turn" })
     expect((await h.client.executeCommand(previous, "clear")).success).toBe(true)
     expect(loadPersistedSession(h.cwd, "conversation")?.kiroSessionId).not.toBe(previous)
