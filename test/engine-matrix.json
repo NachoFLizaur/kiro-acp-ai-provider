@@ -6,6 +6,7 @@
     "test/settled-buffered-call.test.ts",
     "test/v2-replacement-bridge-retirement.test.ts",
     "test/anonymous-history-compatibility.test.ts",
+    "test/anonymous-owner-identity.test.ts",
     "test/continuation-pruning.test.ts",
     "test/continuation-history-shape.test.ts",
     "test/continuation-repeated-message.test.ts",

@@ -2199,17 +2199,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             !turn.hostSessionId &&
             !turn.conversationAffinity &&
             !turn.affinityId &&
-            resumable.some(result => turn.pendingToolCalls.has(result.toolCallId))
+            resumable.some(result => turn.pendingToolCalls.has(result.toolCallId)) &&
+            continuationIdentityMatches(
+              turn.continuationHistory ?? undefined,
+              options.prompt,
+              turn.pendingToolCalls,
+              resumable.map(result => result.toolCallId)
+            )
         )
-        if (
-          owners.length === 1 &&
-          continuationIdentityMatches(
-            owners[0].continuationHistory ?? undefined,
-            options.prompt,
-            owners[0].pendingToolCalls,
-            resumable.map(result => result.toolCallId)
-          )
-        ) {
+        if (owners.length === 1) {
           const owner = owners[0]
           owner.promptAbort.abort()
           this.pendingTurns.delete(owner.sessionId)
