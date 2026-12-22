@@ -70,7 +70,7 @@ export function boundReplay(
     knownWindow(window) === undefined
       ? fullLimit
       : Math.min(fullLimit, protectedText.length + Math.floor(fullLimit / 2))
-  const groups: Array<{ entries: ReplayEntry[]; end: number; text: string }> = []
+  let groups: Array<{ entries: ReplayEntry[]; end: number; text: string; dropped?: boolean }> = []
   for (const entry of entries) {
     let group = groups.at(-1)
     if (!group || entry.index > group.end) {
@@ -79,20 +79,22 @@ export function boundReplay(
     }
     group.entries.push(entry)
     group.end = Math.max(group.end, entry.end)
-    group.text = group.entries.map(item => item.text).join("\n\n")
   }
+  for (const group of groups) group.text = group.entries.map(item => item.text).join("\n\n")
   let text = render(groups.map(group => group.text))
   if (text.length <= limit) return text
 
-  let removable = groups.filter(group => !group.entries.some(entry => entry.protected))
-  while (text.length > limit && removable.length > 1) {
-    groups.splice(groups.indexOf(removable[0]), 1)
-    removable = removable.slice(1)
-    text = render(groups.map(group => group.text), true)
+  const removable = groups.filter(group => !group.entries.some(entry => entry.protected))
+  let size = text.length + HISTORY_MARKER.length + 2
+  for (const group of removable.slice(0, -1)) {
+    if (size <= limit) break
+    group.dropped = true
+    size -= group.text.length + 2
   }
-  if (text.length <= limit) return text
+  groups = groups.filter(group => !group.dropped)
 
   text = render(groups.map(group => group.text), true)
+  if (text.length <= limit) return text
   for (const group of groups) {
     const names = group.entries.flatMap(entry => entry.callNames)
     const protectedParts = group.entries.filter(entry => entry.protected).map(entry => entry.text)
