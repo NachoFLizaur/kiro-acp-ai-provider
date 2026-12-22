@@ -56,7 +56,7 @@ import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
 import { subClientsChanged } from "./subclient-lifecycle"
 import { writeTrackedToolsFile } from "./client-tools"
-import { consumeLostPrompt, hasLostProcess, hasLostPrompt } from "./client-failure"
+import { consumeLostPrompt, hasLostProcess, hasLostPrompt, watchPromptSend } from "./client-failure"
 import {
   callOwner, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
 } from "./lost-turns"
@@ -3979,18 +3979,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const deliveryToken = deliversInstructions
         ? this.client.openInstructionDelivery(sessionId, systemPrompt!)
         : undefined
+      const wasSent = watchPromptSend(this.client, sessionId)
       const promptPromise = this.client.prompt({
         sessionId,
         prompt: promptBlocks,
         onUpdate,
         signal: promptAbort.signal,
       })
+      const sent = wasSent()
       const replayed = replayLostTurns(
         this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
       // The client clears the marker of the session it prompts; one that was replaced is cleared here.
-      if (this.client.isRunning())
+      const clearReplaced = (): void => {
         for (const id of [replacedSessionId, ...replayed.map(turn => turn.sessionId)])
           if (id && id !== sessionId) consumeLostPrompt(this.client, id)
+      }
+      if (sent) clearReplaced()
+      else void promptPromise.then(clearReplaced, async () => {
+        // On v3 the stream's recovery already retires a session that could not be prompted.
+        if (created && !engineFor(this.client).scopedTools) await this.discardUnsentSession(sessionId, sessionAffinity)
+      })
 
       if (carried.length) {
         void promptPromise.then(result => {
