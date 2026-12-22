@@ -1110,10 +1110,22 @@ export class ACPClient {
     const teardown = this.agentTeardown = (async () => {
       await previous
       const proc = this.process
-      if (proc && !await this.terminateProcess(proc, graceful)) return
+      if (proc && !await this.terminateProcess(proc, graceful)) { this.rejectStoppedRequests(); return }
       await this.releaseResources()
     })()
     await teardown
+  }
+
+  private rejectStoppedRequests(): void {
+    for (const [, pending] of this.pending) {
+      try {
+        clearTimeout(pending.timer ?? undefined)
+        pending.reject(new KiroACPConnectionError("Client stopped"))
+      } catch {
+        // A rejection handler that throws must not block the rest of teardown
+      }
+    }
+    this.pending.clear()
   }
 
   // Wait for close rather than exit so unread pipes cannot outlive their owned resources.
@@ -1161,15 +1173,7 @@ export class ACPClient {
     this.readline = null
     this.process = null
 
-    for (const [, pending] of this.pending) {
-      try {
-        clearTimeout(pending.timer ?? undefined)
-        pending.reject(new KiroACPConnectionError("Client stopped"))
-      } catch {
-        // A rejection handler that throws must not block the rest of teardown
-      }
-    }
-    this.pending.clear()
+    this.rejectStoppedRequests()
     forgetLostPrompts(this)
     this.metadata.clear()
     this.sessionUsage.clear()

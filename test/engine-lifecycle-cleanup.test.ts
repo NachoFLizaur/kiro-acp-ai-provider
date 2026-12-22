@@ -50,3 +50,19 @@ for (const engine of ["v2", "v3"] as const) {
       expect(Reflect.get(h.client, name)).toBeUndefined()
   })
 }
+
+for (const engine of ["v2", "v3"] as const) {
+  test(`${engine}: stop settles pending requests when the child never closes`, async () => {
+    const h = harness({ engine })
+    await h.client.start()
+    const { sessionId } = await h.client.createSession(), child = h.processes[0]!
+    h.handle(m => m.method === "session/prompt")
+    const prompt = h.client.prompt({ sessionId, prompt: [], onUpdate() {} }).then(() => undefined, (error: Error) => error)
+    child.stdin.removeAllListeners("finish")
+    child.kill = () => { child.emit("exit", null, "SIGTERM"); return true }
+    const restore = shortWaits()
+    await h.client.stop(); restore()
+    expect((await deadline(prompt))?.message).toBe("Client stopped")
+    child.exit(0)
+  })
+}
