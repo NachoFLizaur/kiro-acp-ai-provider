@@ -146,7 +146,8 @@ export interface PermissionDecision {
 }
 
 export interface InitializeResult {
-  agentInfo: { name: string; version: string }
+  /** Always present on v2; v3 may omit it. */
+  agentInfo?: { name: string; version: string }
   agentCapabilities: Record<string, unknown>
 }
 
