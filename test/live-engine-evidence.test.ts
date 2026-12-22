@@ -263,9 +263,9 @@ for (const engine of ["v3", "v2"] as const)
       await expect(run(h, "cross-engine")).rejects.toThrow(`${engine} mapping was not saved`)
     })
 
-const compacted = (engine: string, proc: any, sessionId: string, state: string) => engine === "v2"
-  ? proc.notify("_kiro.dev/compaction/status", { sessionId, status: { type: state }, summary: null })
-  : proc.notify("session/update", { sessionId, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "summarization_completed", summarization: { status: state } } } } })
+const compacted = (engine: string, proc: any, sessionId: string, state?: string, plain = false, sessionUpdate = "session_info_update") => engine === "v2"
+  ? proc.notify("_kiro.dev/compaction/status", { sessionId, status: plain ? state : { type: state }, summary: null })
+  : proc.notify("session/update", { sessionId, update: { sessionUpdate, _meta: { kiro: { kind: "summarization_completed", ...(plain ? {} : { summarization: { status: state } }) } } } })
 const compaction = (engine: "v2" | "v3", report?: (proc: any, sessionId: string) => void) => fixture(["--engine", engine], (message, proc) => {
   const { method, params, id } = message
   if (method !== "_kiro/session/compact" && params?.command?.command !== "compact") return
@@ -275,14 +275,16 @@ const compaction = (engine: "v2" | "v3", report?: (proc: any, sessionId: string)
   return true
 }).h
 for (const [engine, done] of [["v2", "completed"], ["v3", "success"]] as const) {
-  test(`compact accepts a compaction that ${engine} reported as completed`, async () => {
-    expect(await run(compaction(engine, (proc, sid) => compacted(engine, proc, sid, done)), "compact")).toBe("Session compacted")
-  })
+  for (const plain of [false, true])
+    test(`compact accepts a compaction that ${engine} reported as completed ${plain ? "without" : "with"} a nested status`, async () => {
+      expect(await run(compaction(engine, (proc, sid) => compacted(engine, proc, sid, done, plain)), "compact")).toBe("Session compacted")
+    })
   for (const [name, report] of [
     ["only a successful reply", undefined],
     ["an unfinished compaction", (proc: any, sid: string) => compacted(engine, proc, sid, "started")],
     ["a failed compaction", (proc: any, sid: string) => compacted(engine, proc, sid, "failed")],
-    ["another session's compaction", (proc: any) => compacted(engine, proc, "other", done)]
+    ["another session's compaction", (proc: any) => compacted(engine, proc, "other", done)],
+    ...(engine === "v3" ? [["another kind of update", (proc: any, sid: string) => compacted(engine, proc, sid, done, false, "agent_message_chunk")] as const] : [])
   ] as const)
     test(`compact refuses ${name} on ${engine}`, async () => {
       const h = compaction(engine, report)

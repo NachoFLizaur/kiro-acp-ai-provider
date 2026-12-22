@@ -201,8 +201,8 @@ export class Harness {
         if (h.permissionAsks.some(ask => ask.client === this && ask.sessionId === sessionId && ask.callId === callId)) h.violations.push("Bridge call asked permission more than once")
         h.permissionAsks.push({ client: this, sessionId, callId })
       }
-      const kiro = message.params?.update?._meta?.kiro
-      if (message.method === "_kiro.dev/compaction/status" ? message.params?.status?.type === "completed" : kiro?.kind === "summarization_completed" && kiro.summarization?.status === "success")
+      const { status, update } = message.params ?? {}, kiro = update?.sessionUpdate === "session_info_update" ? update._meta?.kiro : undefined
+      if (message.method === "_kiro.dev/compaction/status" ? (status?.type ?? status) === "completed" : kiro?.kind === "summarization_completed" && (kiro.summarization?.status ?? "success") === "success")
         h.compacted.push({ client: this, sessionId: message.params.sessionId })
       if (["session/update", "_kiro.dev/session/update"].includes(message.method) && message.params?.update) {
         h.updates.push({ client: this, sessionId: message.params.sessionId, update: message.params.update })
