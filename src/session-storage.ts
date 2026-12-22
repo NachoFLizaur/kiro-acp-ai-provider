@@ -150,8 +150,9 @@ export function replacePersistedSessions(
 /** Check clear ownership before saving hashes so unrelated mappings stay untouched. */
 export function persistClearPrefix(cwd: string, affinity: string, sessionId: string, boundary: ClearBoundary): void {
   const data = loadPersistedSession(cwd, affinity)
+  const owned = data?.kiroSessionId === sessionId && data.engine === "v3"
   try {
-    if (data?.kiroSessionId === sessionId && data.engine === "v3") {
+    if (owned) {
       const path = getSessionFilePath(cwd, affinity),
         temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
       writeFileSync(
@@ -162,12 +163,14 @@ export function persistClearPrefix(cwd: string, affinity: string, sessionId: str
       renameSync(temporary, path)
     }
     const path = getPromptHashesFilePath(cwd, affinity)
-    const previous = JSON.parse(readFileSync(path, "utf8")) as PersistedPromptHashes
-    if (!(data?.kiroSessionId === sessionId && data.engine === "v3") && !previous.cleared) return
+    let previous: PersistedPromptHashes | undefined
+    try { previous = JSON.parse(readFileSync(path, "utf8")) } catch {}
+    if (!owned && !previous?.cleared) return
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(
       temporary,
       JSON.stringify({
+        hashes: [],
         ...previous,
         lastUsed: Date.now(),
         cleared: true,
