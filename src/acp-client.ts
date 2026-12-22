@@ -575,6 +575,12 @@ export class ACPClient {
         "Previous kiro-cli did not close after SIGKILL; refusing to start another process"
       )
     }
+    const reader = this.draining && !this.readlineClosed ? this.readline : undefined
+    if (reader) {
+      const timer = setTimeout(() => reader.close(), PROCESS_CLOSE_TIMEOUT_MS)
+      await new Promise<void>(resolve => { reader.once("close", () => resolve()) })
+      clearTimeout(timer)
+    }
     this.assertNotStopped(signal)
     this.agentFailure = undefined
     await this.ipcServer?.stop()
