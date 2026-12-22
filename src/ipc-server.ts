@@ -172,7 +172,8 @@ function respond(res: http.ServerResponse, statusCode: number, body: unknown): v
 function limitResultText(request: ToolResultRequest): ToolResultRequest {
   if (request.content?.some(block => block.type !== "text")) return request
   let remaining = RESULT_CHARS + 1
-  const content = request.content?.map(block => {
+  const content = request.content?.flatMap(block => {
+    if (!remaining) return []
     const text = block.text?.slice(0, remaining)
     remaining -= text?.length ?? 0
     return { ...block, text }
