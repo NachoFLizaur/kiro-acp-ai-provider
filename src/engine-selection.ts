@@ -1,6 +1,6 @@
 import { statSync } from "node:fs"
 import { delimiter, isAbsolute } from "node:path"
-import { resolveKiroExecutable } from "./kiro-command"
+import { excludedDirectories, resolveKiroExecutable } from "./kiro-command"
 import type { ACPClientOptions } from "./acp-client"
 import { KiroV3CompatibilityError } from "./kiro-engine"
 
@@ -16,7 +16,7 @@ export function kiroCliIdentity(options: ACPClientOptions): string | undefined {
   const paths = (env.PATH ?? "").split(delimiter)
   if (paths.some(path => !isAbsolute(path))) return
   try {
-    const path = resolveKiroExecutable(env, options.cwd)
+    const path = resolveKiroExecutable(env, excludedDirectories(options.cwd))
     const stat = statSync(path, { bigint: true })
     return JSON.stringify([path, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String))
   } catch {}

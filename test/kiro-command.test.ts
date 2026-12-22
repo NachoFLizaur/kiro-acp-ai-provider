@@ -3,10 +3,13 @@ import * as cp from "node:child_process"
 import * as fs from "node:fs"
 import { delimiter, join, isAbsolute } from "node:path"
 import { tmpdir } from "node:os"
+import { KiroACPError } from "../src/acp-client"
 import { failureFixture } from "./failure-fixtures"
-import { verifyAuth, verifyAuthAsync, resetAuthCache } from "../src/kiro-auth"
+import { verifyAuth, verifyAuthAsync, verifyWorkspaceAuth, resetAuthCache } from "../src/kiro-auth"
+import { kiroCliIdentity } from "../src/engine-selection"
+import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { listModels } from "../src/kiro-models"
-import { kiroLaunch, resolveKiroExecutable } from "../src/kiro-command"
+import { excludedDirectories, kiroLaunch, resolveKiroExecutable } from "../src/kiro-command"
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); resetAuthCache() })
@@ -117,4 +120,32 @@ test.skipIf(process.platform === "win32")("POSIX resolution also ignores cwd and
   const executable = resolveKiroExecutable({ PATH: `${h.cwd}${delimiter}relative${delimiter}${bin}` }, h.cwd)
   expect(executable).toBe(fs.realpathSync.native(join(bin, "kiro-cli")))
   expect(kiroLaunch(executable).shell).toBe(false)
+})
+
+function script(directory: string, name: string, log: string) {
+  fs.mkdirSync(directory, { recursive: true })
+  const path = join(directory, "kiro-cli")
+  fs.writeFileSync(path, `#!/bin/sh\necho ${name} >> "${log}"\necho '{"accountType":"test"}'\n`); fs.chmodSync(path, 0o700)
+  return path
+}
+
+test.skipIf(process.platform === "win32")("neither the workspace nor the host's directory supplies kiro-cli to a client or its login probes", async () => {
+  const h = failureFixture(); cleanups.push(() => h.dispose())
+  const cwd = process.cwd(), path = process.env.PATH, log = join(h.cwd, "ran")
+  const workspace = join(h.cwd, "workspace"), host = join(h.cwd, "host"), bin = join(h.cwd, "bin")
+  script(workspace, "workspace", log); script(host, "host", log)
+  const trusted = script(bin, "trusted", log), env = { PATH: [workspace, host, bin].join(delimiter) }
+  process.chdir(host); process.env.PATH = env.PATH + delimiter + path
+  cleanups.push(() => { process.chdir(cwd); process.env.PATH = path })
+  expect(resolveKiroExecutable(env, excludedDirectories(workspace))).toBe(fs.realpathSync.native(trusted))
+  expect(resolveKiroExecutable(env, [workspace, join(h.cwd, "missing"), host])).toBe(fs.realpathSync.native(trusted))
+  expect(kiroCliIdentity({ cwd: workspace, env })).toContain(fs.realpathSync.native(trusted))
+  expect(verifyWorkspaceAuth(workspace, env).authenticated).toBe(true)
+  expect(verifyWorkspaceAuth(workspace).authenticated).toBe(true)
+  spyOn(h.client, "getCwd").mockReturnValue(workspace)
+  spyOn(h.client, "prompt").mockRejectedValue(new KiroACPError("Internal error", -32603))
+  resetAuthCache()
+  const { stream } = await new KiroACPLanguageModel("model", { client: h.client }).doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] })
+  for await (const _ of stream) { /* the failed prompt probes the login */ }
+  expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual(Array(6).fill("trusted"))
 })

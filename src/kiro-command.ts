@@ -7,11 +7,19 @@ function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
   return Object.entries(env).findLast(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
 }
 
-/** Resolve outside cwd before spawn so implicit or relative PATH cannot run workspace code. */
-export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excludedCwd: string): string {
+/** A client's workspace and the host's current directory; neither may supply kiro-cli. */
+export function excludedDirectories(workspace: string): string[] {
+  try { return [workspace, process.cwd()] } catch { return [workspace] }
+}
+
+/** Resolve outside `excluded` before spawn so PATH cannot run workspace code. Only its first directory must exist. */
+export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excluded: string | readonly string[]): string {
   const windows = process.platform === "win32"
-  const excluded = realpathSync.native(excludedCwd)
-  const same = (path: string) => windows ? path.toLowerCase() === excluded.toLowerCase() : path === excluded
+  const folded = (path: string) => windows ? path.toLowerCase() : path
+  const directories = [excluded].flat().flatMap((path, index) => {
+    try { return [folded(realpathSync.native(path))] } catch (error) { if (index === 0) throw error; return [] }
+  })
+  const same = (path: string) => directories.includes(folded(path))
   const extensions = windows
     ? (variable(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(ext => /^\.(?:com|exe|bat|cmd)$/i.test(ext))
     : [""]

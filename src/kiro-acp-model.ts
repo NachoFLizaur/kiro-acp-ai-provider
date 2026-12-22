@@ -29,7 +29,7 @@ import {
   type SessionMetadata
 } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
-import { verifyAuth } from "./kiro-auth"
+import { verifyWorkspaceAuth } from "./kiro-auth"
 import {
   persistSession,
   loadPersistedSession,
@@ -510,7 +510,7 @@ function formatReasonSuffix(reason: string | undefined): string {
 // Stream error construction
 // ---------------------------------------------------------------------------
 
-function buildStreamError(err: unknown, env?: Record<string, string>): Error {
+function buildStreamError(err: unknown, workspace: string, env?: Record<string, string>): Error {
   if (
     err instanceof KiroACPError &&
     (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON
@@ -531,7 +531,7 @@ function buildStreamError(err: unknown, env?: Record<string, string>): Error {
      * installed, logged-out result permits logout wording and the marker;
      * authenticated, inconclusive or missing-CLI results keep the generic error.
      */
-    const auth = verifyAuth({ env })
+    const auth = verifyWorkspaceAuth(workspace, env)
     if (auth.installed && !auth.authenticated && !auth.inconclusive) {
       const originalData = typeof err.data === "object" && err.data !== null ? err.data : {}
       return new KiroACPError(
@@ -3968,7 +3968,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             })
           }
 
-          writePart({ type: "error", error: buildStreamError(err, clientEnvironment(this.client)) })
+          writePart({ type: "error", error: buildStreamError(err, this.client.getCwd(), clientEnvironment(this.client)) })
 
           removeAbortListener()
 

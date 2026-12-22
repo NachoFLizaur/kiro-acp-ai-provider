@@ -53,9 +53,9 @@ interface EnvMemo { value?: AuthStatus; expiresAt: number; inflight?: Promise<Au
 const envMemos = new Map<string, EnvMemo>()
 const MAX_ENV_MEMOS = 32
 
-function envMemo(env: Record<string, string>): EnvMemo {
+function envMemo(env: Record<string, string>, workspace?: string): EnvMemo {
   const key = createHash("sha256")
-    .update(JSON.stringify(Object.entries(env).sort(([a], [b]) => a.localeCompare(b))))
+    .update(JSON.stringify([workspace, Object.entries(env).sort(([a], [b]) => a.localeCompare(b))]))
     .digest("hex")
   const entry = envMemos.get(key) ?? { expiresAt: 0 }
   envMemos.delete(key)
@@ -210,10 +210,15 @@ function deriveTokenPath(env?: Record<string, string>): string | undefined {
  * throw path execFileSync attaches captured stdout/stderr to the error, so
  * they are read from the error object and coerced into the outcome.
  */
-function execSyncOutcome(args: readonly string[], timeoutMs: number, env?: Record<string, string>): ExecOutcome {
+function execSyncOutcome(
+  args: readonly string[],
+  timeoutMs: number,
+  env?: Record<string, string>,
+  workspace?: string
+): ExecOutcome {
   try {
     const environment = { ...process.env, ...env }
-    const launch = kiroLaunch(resolveKiroExecutable(environment, process.cwd()), environment)
+    const launch = kiroLaunch(resolveKiroExecutable(environment, [process.cwd(), workspace ?? []].flat()), environment)
     const { command, ...options } = launch
     const stdout = execFileSync(command, args as string[], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -277,12 +282,12 @@ function execAsyncOutcome(
  * AuthStatus. Factored out of verifyAuth so the cache covers every return path.
  * Thin sync driver over the shared derive* decision helpers.
  */
-function probeAuth(env?: Record<string, string>): AuthStatus {
-  const versionStep = deriveVersionStep(execSyncOutcome(["--version"], VERSION_TIMEOUT_MS, env))
+function probeAuth(env?: Record<string, string>, workspace?: string): AuthStatus {
+  const versionStep = deriveVersionStep(execSyncOutcome(["--version"], VERSION_TIMEOUT_MS, env, workspace))
   if (!versionStep.installed) return { installed: false, authenticated: false }
 
   const whoamiStep = deriveWhoamiStep(
-    execSyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS, env),
+    execSyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS, env, workspace),
   )
 
   return assembleStatus(versionStep, whoamiStep, env)
@@ -322,11 +327,16 @@ function assembleStatus(
  * Synchronous and never throws; shares a 5s memo with async probes, with separate bounded memos for nonempty overrides.
  * @since 3.4.0 `options.env` */
 export function verifyAuth(options?: Pick<VerifyAuthOptions, "env">): AuthStatus {
-  if (options?.env && Object.keys(options.env).length) {
-    const env = { ...options.env }
-    const entry = envMemo(env)
+  return verifyWorkspaceAuth(undefined, options?.env)
+}
+
+/** `verifyAuth()` for a client, whose workspace must not supply the probed kiro-cli either. */
+export function verifyWorkspaceAuth(workspace?: string, overrides: Record<string, string> = {}): AuthStatus {
+  if (workspace !== undefined || Object.keys(overrides).length) {
+    const env = { ...overrides }
+    const entry = envMemo(env, workspace)
     if (entry.value && Date.now() < entry.expiresAt) return entry.value
-    entry.value = probeAuth(env)
+    entry.value = probeAuth(env, workspace)
     entry.expiresAt = Date.now() + AUTH_CACHE_TTL_MS
     return entry.value
   }
