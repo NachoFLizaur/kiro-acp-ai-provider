@@ -59,7 +59,11 @@ function pagingDetail(h: Harness, client: import("../../src/index").ACPClient, s
 
 export const cases: Case[] = [
   { name: "startup", prompts: 0, description: "Default or forced engine, untrusted argv and fresh private process cwd", async run(h) {
-      const { provider, session, launches } = await h.getControl(), client = provider.getClient(), status = client.getEngineStatus()
+      const launched = argv().length, control = await h.getControl().catch(error => {
+        check(argv().slice(launched).find(row => row.args[0] === "acp")?.args.includes("--agent-engine") !== false, "Kiro was launched without --agent-engine and did not start")
+        throw error
+      })
+      const { provider, session, launches } = control, client = provider.getClient(), status = client.getEngineStatus()
       check(status.ready && status.selection === (h.options.engine ? "explicit" : "default"), "Engine status not ready or selection differs")
       check(!h.options.engine || status.engine === h.options.engine, "Explicit engine changed")
       check(launches.length > 0, "No ACP launch of the control client observed")

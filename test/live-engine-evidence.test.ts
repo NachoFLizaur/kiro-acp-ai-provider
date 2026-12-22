@@ -135,6 +135,13 @@ for (const [name, change] of [
     await expect(run(h, "startup")).rejects.toThrow("--agent-engine v3")
   })
 
+test("startup names missing engine flags even when Kiro then fails to start", async () => {
+  const { h } = fixture(["--engine", "v3"], (message, proc) => {
+    if (message.method === "initialize") { proc.reply(message.id, { protocolVersion: 1, agentCapabilities: {} }); return true }
+  }, args => args.slice(0, 1))
+  await expect(run(h, "startup")).rejects.toThrow("without --agent-engine")
+})
+
 test("startup judges the control client's own launch, not another client's", async () => {
   const { h } = fixture(["--engine", "v3"], undefined, args => args.slice(0, 1))
   await h.getControl()
