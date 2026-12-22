@@ -69,7 +69,8 @@ import {
   rememberSessionMapping,
   retireSession,
   sessionSuperseded,
-  sessionNeedsRecovery
+  sessionNeedsRecovery,
+  shareSessionLoad
 } from "./v3-turn-recovery"
 
 // ---------------------------------------------------------------------------
@@ -877,6 +878,15 @@ function escapeMarkupText(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
 }
 
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener("abort", abort, { once: true })
+    void work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort))
+  })
+}
+
 // kiro-cli reports an unknown id as an internal error whose data names the session.
 function sessionMissing(error: unknown, sessionId: string): boolean {
   if (!(error instanceof KiroACPError)) return false
@@ -1158,7 +1168,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     preferredSessionId?: string,
     preparedToolsPath?: string,
     fresh: boolean | "reset" = false,
-  ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
+  ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string; restore?: () => void }> {
     if (engineFor(this.client).scopedTools)
       return this.acquireV3Session(tools, affinityId, signal, preferredSessionId, !!fresh)
     // Write tools BEFORE creating the session so the MCP bridge
@@ -1356,7 +1366,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     signal?: AbortSignal,
     preferredSessionId?: string,
     fresh = false
-  ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
+  ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string; restore?: () => void }> {
     signal?.throwIfAborted()
     const persisted = !fresh && affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     const compatible = persisted?.engine === "v3" && persisted.agentName === this.storedAgentName()
@@ -1371,7 +1381,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let provisional: ACPSession | undefined
     const generation = randomBytes(16).toString("hex")
     let names = ""
+    let restore: (() => void) | undefined
+    let lent = false // A load that outlives its cancelled caller keeps the bridge file it was given.
     try {
+      if (candidate && path) restore = this.keepToolsFile(candidate, path)
       if (tools?.length || path) {
         path ??= this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"))
         names = this.writeToolsToFile(path, tools ?? [], generation)
@@ -1379,7 +1392,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       await this.ensureClient(path)
       const legacy = !engineFor(this.client).scopedTools
       if (legacy) this.client.startedToolless = !path
-      if (signal?.aborted) { if (path) this.client.removeSessionToolsFile(path); signal.throwIfAborted() }
+      signal?.throwIfAborted()
       // Reselect after startup because default fallback can change the acquisition engine.
       if (legacy) return this.acquireSession(tools, affinityId, signal, preferredSessionId, path, fresh)
       if (path) this.ensureIpcPortInToolsFile(path)
@@ -1388,10 +1401,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         try {
           // A resident session without a bridge must load again before it can serve host tools.
           const bridged = !tools?.length || !!previousPath || !this.client.getAgentName()
-          const session =
-            (bridged ? this.client.getResidentSession(candidate) : undefined) ??
-            await this.client.loadSession(candidate, path)
-          signal?.throwIfAborted()
+          let session = bridged ? this.client.getResidentSession(candidate) : undefined
+          while (!session) {
+            const load = shareSessionLoad(this.client, candidate, path, () => this.client.loadSession(candidate, path))
+            lent = load.path === path
+            session = await untilAborted(load.session, signal)
+            signal?.throwIfAborted()
+            if (lent) break
+            const bound = this.client.getSessionToolsFilePath(candidate)
+            if (bound) {
+              if (path) this.client.removeSessionToolsFile(path)
+              path = bound
+              restore = this.keepToolsFile(candidate, bound)
+              names = this.writeToolsToFile(bound, tools ?? [], generation)
+            } else if (path) session = undefined
+          }
           await this.ensureSessionMode(session)
           if (path)
             this.sessionToolsFiles.set(session.sessionId, {
@@ -1400,12 +1424,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               generation
             })
           if (affinityId) this.persistSessionBinding(session.sessionId, affinityId)
-          return { session, created: false }
+          return { session, created: false, restore }
         } catch (error) {
+          signal?.throwIfAborted()
           if (candidate === explicit) rememberRefusal(this.client, this.config.sessionId!)
           await retireSession(this.client, candidate, { affinityId })
-          signal?.throwIfAborted()
           replacedSessionId = candidate
+          restore = undefined
+          lent = false
           if (!this.client.isRunning()) await this.ensureClient()
           if (path) {
             this.client.removeSessionToolsFile(path)
@@ -1427,8 +1453,24 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return { session, created: true, replacedSessionId }
     } catch (error) {
       if (provisional) await retireSession(this.client, provisional.sessionId, { affinityId, keepTurn: false })
-      if (path && path !== previousPath) this.client.removeSessionToolsFile(path)
+      if (signal?.aborted && restore) restore()
+      else if (path && path !== previousPath && !(signal?.aborted && lent)) this.client.removeSessionToolsFile(path)
       throw error
+    }
+  }
+
+  // Undo a refresh of a reused bridge when the caller cancels before its prompt is sent.
+  private keepToolsFile(sessionId: string, path: string): (() => void) | undefined {
+    const entry = this.sessionToolsFiles.get(sessionId)
+    let contents: string, file: MCPToolsFile
+    try { contents = readFileSync(path, "utf-8"); file = JSON.parse(contents) as MCPToolsFile } catch { return }
+    return () => {
+      if (this.client.getSessionToolsFilePath(sessionId) !== path) return
+      writeTrackedToolsFile(this.client, path, contents)
+      this.client.cacheToolsFile(path, file.tools ?? [])
+      if (file.laneGeneration) this.client.bindBridgeGeneration(sessionId, file.laneGeneration)
+      if (entry) this.sessionToolsFiles.set(sessionId, entry)
+      else this.sessionToolsFiles.delete(sessionId)
     }
   }
 
@@ -3639,17 +3681,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           return this.startFreshPrompt(options, true, undefined, recoveryBudget - 1, recoveryImages)
       }
       if (acquired?.created) await this.discardUnsentSession(acquired.session.sessionId, sessionAffinity)
+      else if (options.abortSignal?.aborted) acquired?.restore?.()
       throw error
     }
-    const { session, created, replacedSessionId } = acquired
+    const { session, created, replacedSessionId, restore } = acquired
     // The refused session's own conversation had no clear; its replacement inherits this conversation's.
     if (replacedSessionId && replacedSessionId === this.config.sessionId) options = this.applyClearBoundary(options)
     // A replay already shows these results after their calls.
     if (created || reset) options = { ...options, prompt: options.prompt.filter(message => !lateResults.has(message)) }
     const resultImages = recoveryImages.length ? recoveryImages : this.unansweredResultImages(options.prompt)
     const cancelled = async (): Promise<LanguageModelV3StreamResult> => {
-      if (created || engineFor(this.client).scopedTools)
-        await this.discardUnsentSession(session.sessionId, sessionAffinity)
+      if (created) await this.discardUnsentSession(session.sessionId, sessionAffinity)
+      else if (engineFor(this.client).scopedTools) restore?.()
       else this.cleanupAfterStream(session.sessionId, sessionAffinity)
       return this.cancelledStreamResult()
     }

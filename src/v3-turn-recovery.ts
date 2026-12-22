@@ -1,5 +1,6 @@
 import { KiroACPConnectionError, KiroACPError, KiroModeError } from "./acp-errors"
 import { clearPersistedSession, loadPersistedSession } from "./session-storage"
+import type { ACPSession } from "./acp-client"
 import type { IPCServer } from "./ipc-server"
 import { V3_FORGOTTEN_SESSION_LIMIT, type V3SessionRegistry } from "./v3-session-registry"
 
@@ -25,6 +26,27 @@ const listeners = new WeakMap<object, Set<WeakRef<RetirementListener>>>()
 const closing = new WeakMap<object, Map<string, Promise<void>>>()
 
 const refusals = new WeakMap<object, Map<string, { replacement?: string }>>()
+
+const loads = new WeakMap<object, Map<string, SessionLoad>>()
+
+export interface SessionLoad { path?: string; session: Promise<ACPSession> }
+
+/** Share one native load per session so a cancelled caller leaves it usable for the next request. */
+export function shareSessionLoad(
+  owner: object,
+  sessionId: string,
+  path: string | undefined,
+  load: () => Promise<ACPSession>
+): SessionLoad {
+  const pending = loads.get(owner) ?? new Map<string, SessionLoad>()
+  const active = pending.get(sessionId)
+  if (active) return active
+  const started = { path, session: load() }
+  pending.set(sessionId, started); loads.set(owner, pending)
+  const settled = () => { pending.delete(sessionId) }
+  started.session.then(settled, settled)
+  return started
+}
 
 /** Remember a refused explicit id, and the session that replaced it for calls without an affinity. */
 export function rememberRefusal(owner: object, sessionId: string, replacement?: string): void {
