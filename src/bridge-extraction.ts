@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readSync,
   realpathSync,
   renameSync,
@@ -17,6 +18,7 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkAncestors, checkDirectory, prepareDirectory } from "./private-directory"
+import { ownerTag, sweepAbandoned } from "./private-owner"
 import { getXdgDataHome } from "./session-storage"
 import type { EmbeddedBridge } from "./bridge-launch"
 
@@ -78,6 +80,15 @@ function ensureBridge(path: string, source: Buffer, written?: () => void): void 
   if (!verifyFile(path, source)) throw new Error(`${path}: content mismatch after extraction`)
 }
 
+function removeAbandonedBridge(directory: string): void {
+  const names = readdirSync(directory)
+  for (const name of names) {
+    const info = lstatSync(join(directory, name))
+    if (!/^mcp-bridge-[a-f0-9]{64}\.mjs$/.test(name) || !info.isFile() || info.uid !== process.getuid!()) return
+  }
+  cleanupPaths(names.map(name => join(directory, name)), [directory])
+}
+
 /** Recheck directories before repair so unsafe cache paths cannot be overwritten. */
 export function extractBridge(source: EmbeddedBridge): {
   path: string; verify: () => boolean; temporaryDirectory?: string; cleanup?: () => void
@@ -118,14 +129,16 @@ export function extractBridge(source: EmbeddedBridge): {
   if (preferredResult) return preferredResult
   const roots = new Set<string>()
   for (const root of process.platform === "win32" ? [tmpdir()] : [tmpdir(), "/tmp"]) {
-    let prefix = join(root, "kiro-acp-ai-provider-bridge-")
+    const name = "kiro-acp-ai-provider-bridge-"
+    let prefix = join(root, name)
     try {
       const canonical = realpathSync(root)
       if (roots.has(canonical)) continue
       roots.add(canonical)
-      prefix = join(canonical, "kiro-acp-ai-provider-bridge-")
+      prefix = join(canonical, name)
       checkAncestors(canonical)
-      const directory = mkdtempSync(prefix)
+      sweepAbandoned(canonical, name, removeAbandonedBridge)
+      const directory = mkdtempSync(`${prefix}${ownerTag()}-`)
       const result = attempt(directory, true, [directory])
       if (result) return result
     } catch (error) { recordFailure(prefix, error) }

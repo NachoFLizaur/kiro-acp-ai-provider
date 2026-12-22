@@ -1,7 +1,9 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
+import { createHash } from "node:crypto"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import { basename, dirname, join } from "node:path"
+import { extractBridge } from "../src/bridge-extraction"
 import { createPrivateProcessDirectory } from "../src/private-process-directory"
 
 const DEAD = "987654321"
@@ -52,4 +54,25 @@ for (const kind of ["dead", "alive", "other-scope", "non-empty", "untagged", "li
   expect(fs.readdirSync(second.directory)).toEqual([])
   second.cleanup()
   expect(fs.existsSync(second.directory)).toBe(false)
+})
+
+for (const kind of ["dead", "alive", "extra-file", "linked-file", "other-name"]) test.skipIf(process.platform === "win32")(`a new temporary bridge sweeps only provably abandoned ones: ${kind}`, () => {
+  const h = fixture(), temporary = join(h.root, "temporary")
+  fs.mkdirSync(temporary, { mode: 0o700 })
+  fs.writeFileSync(join(h.root, "data"), "not a directory")
+  const tmp = spyOn(os, "tmpdir").mockReturnValue(temporary)
+  cleanups.push(() => tmp.mockRestore())
+  const bytes = Buffer.from("export {}"), source = { bytes, sha256: createHash("sha256").update(bytes).digest("hex"), stub: "" }
+  const first = extractBridge(source)
+  const directory = kind === "alive" ? dirname(first.path) : abandon(dirname(first.path)), file = join(directory, basename(first.path))
+  if (kind === "extra-file") fs.writeFileSync(join(directory, "keep"), "keep")
+  if (kind === "linked-file") { fs.renameSync(file, join(h.root, "target")); fs.symlinkSync(join(h.root, "target"), file) }
+  if (kind === "other-name") fs.renameSync(file, join(directory, "mcp-bridge-old.mjs"))
+  const before = fs.readdirSync(directory)
+  const second = extractBridge(source)
+  if (kind === "dead") expect(fs.existsSync(directory)).toBe(false)
+  else expect(fs.readdirSync(directory)).toEqual(before)
+  expect(fs.readFileSync(second.path, "utf8")).toBe("export {}")
+  second.cleanup!()
+  expect(fs.existsSync(dirname(second.path))).toBe(false)
 })
