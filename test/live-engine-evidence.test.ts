@@ -305,6 +305,9 @@ for (const engine of ["v2", "v3"] as const) {
   test(`clear refuses a ${engine} answer that still knows the marker`, async () => {
     await expect(run(answers(known), "clear")).rejects.toThrow("still known")
   })
+  test(`clear refuses an unrelated ${engine} answer`, async () => {
+    await expect(run(answers(() => "READY"), "clear")).rejects.toThrow("does not say NONE")
+  })
   test(`clear accepts a ${engine} answer that does not know the marker`, async () => {
     expect(await run(answers(() => "NONE"), "clear")).toContain("not known")
   })

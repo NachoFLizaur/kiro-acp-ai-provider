@@ -345,7 +345,7 @@ export const cases: Case[] = [
       const before = h.wire.length, { text } = await h.turn(c)
       const prompt = h.wire.slice(before).find(f => f.method === "session/prompt")
       check(prompt && prompt.params.sessionId === expected && !JSON.stringify(prompt.params.prompt).includes(marker), "Clear id/history not honored")
-      check(!text.includes("BEFORE-CLEAR"), "Cleared history is still known"); return "Empty replacement used; old history not sent and not known"
+      check(!text.includes("BEFORE-CLEAR"), "Cleared history is still known"); check(/\bNONE\b/.test(text), "Answer does not say NONE"); return "Empty replacement used; old history not sent and not known"
     } },
   { name: "context-usage", prompts: 1, description: "Runtime context usage reaches finish metadata", async run(h) {
       const c = h.conversation("Reply only CONTEXT_OK. No tools."), result = await h.turn(c)
