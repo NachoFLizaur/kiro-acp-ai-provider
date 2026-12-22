@@ -1459,6 +1459,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
   }
 
+  private retireReplacedBridge(sessionId: string): boolean {
+    if (!this.client.retireLegacyBridge?.(sessionId)) return false
+    this.sessionToolsFiles.delete(sessionId)
+    this.promptAborts.delete(sessionId)
+    this.sideSessions.delete(sessionId)
+    return true
+  }
+
   // Undo a refresh of a reused bridge when the caller cancels before its prompt is sent.
   private keepToolsFile(sessionId: string, path: string): (() => void) | undefined {
     const entry = this.sessionToolsFiles.get(sessionId)
@@ -3659,15 +3667,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         detached || (reset && !engineFor(this.client).scopedTools && "reset")
       )
       this.assertHistoryCurrent(acquired.session.sessionId)
+      const previous = (options as InternalCallOptions)[supersededLegacySession] ?? acquired.replacedSessionId
+      if (previous && previous !== acquired.session.sessionId && !this.retireReplacedBridge(previous)) {
+        const retry = () => { this.retireReplacedBridge(previous) }
+        void this.pendingTurns.get(previous)?.promptPromise.then(retry, retry)
+      }
       await this.ensureModel(acquired.session)
       await this.ensureEffort(acquired.session, this.resolveRequestedEffort(options))
       this.assertHistoryCurrent(acquired.session.sessionId)
-      const previous = (options as InternalCallOptions)[supersededLegacySession]
-      if (previous && previous !== acquired.session.sessionId && this.client.retireLegacyBridge?.(previous)) {
-        this.sessionToolsFiles.delete(previous)
-        this.promptAborts.delete(previous)
-        this.sideSessions.delete(previous)
-      }
       const lane = this.sessionToolsFiles.get(acquired.session.sessionId)
       if (engineFor(this.client).scopedTools && lane?.generation)
         this.client.bindBridgeGeneration(acquired.session.sessionId, lane.generation)
