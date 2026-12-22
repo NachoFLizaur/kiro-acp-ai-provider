@@ -135,7 +135,7 @@ export const cases: Case[] = [
       check(text.includes(h.tokens.alpha), "Tool result lost"); check(text.includes("STEERED-CHECK"), "Steering lost")
       const injected = h.updates.some(({ client: from, sessionId, update }) => {
         const kiro = update._meta?.kiro ?? {}
-        return from === client && sessionId === sid && (update.sessionUpdate === "AgentExecutionSteeringInjected" ? update.content : kiro.kind === "steering_injected" && kiro.content) === message
+        return from === client && sessionId === sid && (update.sessionUpdate === "AgentExecutionSteeringInjected" ? update.content : update.sessionUpdate === "session_info_update" && kiro.kind === "steering_injected" && kiro.content) === message
       })
       const prompted = h.wire.some(f => f.client === client && f.method === "session/prompt" && JSON.stringify(f.params.prompt).includes("STEERED-CHECK"))
       check(injected && !prompted, "Message was not steered into the running turn"); return "Steering injected into the running turn and reached the answer"
