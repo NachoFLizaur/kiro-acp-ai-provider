@@ -162,6 +162,11 @@ export async function retireSession(
     (entry?.status.kind === "failed" ? context.registry.error(sessionId) : new KiroModeError("closed-session"))
   const native = entry !== undefined && context.registry.close(sessionId) || options.probe === true
   const hadPrompt = context.hasPrompt(sessionId)
+  // Register before callbacks run, so a close made from inside one waits for this close.
+  let settle!: (work: Promise<void>) => void
+  const work = new Promise<void>(resolve => { settle = resolve })
+  const sessions = closing.get(owner) ?? new Map<string, Promise<void>>()
+  sessions.set(sessionId, work); closing.set(owner, sessions)
   context.reject(sessionId, error)
   const ipc = context.ipc()
   if (path) ipc?.cancelLane?.(path, entry?.bridgeGeneration)
@@ -173,16 +178,14 @@ export async function retireSession(
   const hints = mappings.get(owner)
   if (hints && hints.size > V3_FORGOTTEN_SESSION_LIMIT) {
     for (const id of hints.keys()) {
-      if (context.registry.isForgotten(id)) hints.delete(id)
+      if (!context.registry.get(id)) hints.delete(id)
       if (hints.size <= V3_FORGOTTEN_SESSION_LIMIT) break
     }
   }
   context.forget(sessionId)
-  const work = (async () => { if (native && context.running()) {
+  settle((async () => { if (native && context.running()) {
       try { await context.request("session/close", { sessionId }) } catch (error) { if (options.probe) throw error }
-    } })()
-  const sessions = closing.get(owner) ?? new Map<string, Promise<void>>()
-  sessions.set(sessionId, work); closing.set(owner, sessions)
+    } })())
   try { await work } finally {
     if (sessions.get(sessionId) === work) sessions.delete(sessionId)
     if (!sessions.size) closing.delete(owner)
