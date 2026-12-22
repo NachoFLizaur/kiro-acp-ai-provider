@@ -34,6 +34,11 @@ test.skipIf(process.platform === "win32")("the matrix legs get only absolute PAT
   expect(legEnvironment("v2", "/scratch", {})).not.toHaveProperty("PATH")
 })
 
+test("CI runs the matrix after the pinned suite", () => {
+  const steps = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").match(/(?<=^      - run: ).+$/gm)!
+  expect(steps.slice(steps.indexOf("bun test")).slice(0, 2)).toEqual(["bun test", "bun run test:engines"])
+})
+
 test("every test file is explicitly selected or has a recorded exclusion", () => {
   const manifest = JSON.parse(readFileSync(new URL("./engine-matrix.json", import.meta.url), "utf8"))
   const walk = (directory: string): string[] => readdirSync(new URL(`../${directory}/`, import.meta.url), { withFileTypes: true }).flatMap(entry =>
