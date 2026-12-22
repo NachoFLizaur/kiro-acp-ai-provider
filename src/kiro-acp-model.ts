@@ -1040,6 +1040,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private readonly sideSessions = new Set<string>()
   private readonly promptAborts = new Map<string, AbortController>()
   private readonly discardedTurns = new WeakSet<AbortController>()
+  /** Lost parallel turns were cancellable while they waited, so their replays stay so. */
+  private readonly cancellableReplays = new WeakSet<AbortController>()
 
   /**
    * Isolated ACP clients for subagent sessions (separate kiro-cli processes).
@@ -3108,7 +3110,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
     const laneGeneration = this.sessionToolsFiles.get(sessionId)?.generation
     const trackedTurn: { calls: Set<string> } | undefined =
-      !this.sideSessions.has(sessionId) && typeof hostSessionId === "string" && hostSessionId.length > 0
+      (!this.sideSessions.has(sessionId) || this.cancellableReplays.has(promptAbort)) &&
+        typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
         this.markCancelledTurn(sessionId, affinityId, promptAbort)
         this.discardedTurns.add(promptAbort)
@@ -3921,6 +3924,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // Prompt-level abort controller that persists across doStream cycles.
       // Only explicit user cancels fire this — NOT stream-close-for-tool-calls.
       const promptAbort = new AbortController()
+      if (hasHistory && lostResults.length > 0) this.cancellableReplays.add(promptAbort)
 
       const { readable, onUpdate, onToolCall, attachPromise } = this.createPromptStream({
         sessionId,
