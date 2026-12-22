@@ -4141,12 +4141,22 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // Results that were never sent need the continuation of a settled turn, not the end of its prompt.
   private async continueEndedTurn(
     options: LanguageModelV3CallOptions,
-    abort: AbortController
+    turn: PendingTurnState
   ): Promise<LanguageModelV3StreamResult> {
-    const signal = anyAbortSignal(options.abortSignal, abort.signal)
+    const signal = anyAbortSignal(options.abortSignal, turn.promptAbort.signal)
+    // A request that waited for the locks may have gone on with the session, without these results.
+    const separate: InternalCallOptions = {
+      ...options,
+      abortSignal: signal,
+      [forkedContinuation]: true,
+      [conversationOwner]: turn.conversationAffinity,
+      headers: { ...options.headers, "x-session-affinity": undefined }
+    }
     try {
-      return await withConversationLocks(
-        this.client, this.conversationKeys(options), () => this.doStreamUnlocked(options), signal)
+      return await withConversationLocks(this.client, this.conversationKeys(options), () =>
+        this.pendingTurns.get(turn.sessionId) === turn
+          ? this.doStreamUnlocked(options)
+          : this.startFreshPrompt(separate, true), signal)
     } catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
   }
 
@@ -4196,7 +4206,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         initialSettled: turn.settled,
         recoverPrompt: engineFor(this.client).scopedTools
           ? (error, partial) => error === endedEarly
-            ? this.continueEndedTurn(request, turn.promptAbort)
+            ? this.continueEndedTurn(request, turn)
             : this.recoverPromptStream(sessionId, options, turn.promptAbort, error, 1, [], partial)
           : undefined,
         recoverAfterOutput: engineFor(this.client).scopedTools,
