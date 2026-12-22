@@ -1,4 +1,5 @@
 // Fake kiro-cli for both engines. DYING selects how it ends; the marker file makes only the first prompt fail.
+import { spawn } from "node:child_process"
 import { closeSync, existsSync, readSync, writeFileSync, writeSync } from "node:fs"
 const { DYING, DYING_MARKER } = process.env, v3 = process.argv.includes("v3")
 const out = message => writeSync(1, JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
@@ -15,6 +16,7 @@ for (;;) {
     // Most of the prompt is still in the pipe here.
     if (DYING === "hang") { writeSync(2, "prompt started\n"); hang() }
     if (DYING === "deaf") { closeSync(0); hang() }
+    if (DYING === "orphan") writeFileSync(DYING_MARKER, String(spawn("sleep", ["60"], { stdio: ["ignore", "inherit", "inherit"] }).pid))
     say(sessionId, "partial")
     process.kill(process.pid, "SIGKILL")
   }

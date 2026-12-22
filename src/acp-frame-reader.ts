@@ -19,6 +19,7 @@ export class ACPFrameReader extends EventEmitter {
   private offset = 0
   private consuming = false
   private queuedBytes = 0
+  private received = false
 
   constructor(private readonly input: Readable, private readonly onLine: (line: string) => void,
     private readonly onFailure: (error: KiroACPFrameError) => void, private readonly limit = ACP_MAX_FRAME_BYTES,
@@ -32,6 +33,8 @@ export class ACPFrameReader extends EventEmitter {
 
   get bufferedBytes(): number { return this.length }
   get capacity(): number { return this.buffer.length }
+  /** Whether anything arrived since the last call or still waits to be delivered. */
+  busy(): boolean { const busy = this.received || this.chunks.length > 0; this.received = false; return busy }
 
   private readonly read = (value: Buffer | string): void => {
     if (this.closed) return
@@ -39,6 +42,7 @@ export class ACPFrameReader extends EventEmitter {
     if (this.queuedBytes + chunk.length > MAX_QUEUED_BYTES) {
       this.finish(new KiroACPFrameError(MAX_QUEUED_BYTES)); return
     }
+    this.received = true
     this.queuedBytes += chunk.length
     this.chunks.push(chunk)
     this.consume()

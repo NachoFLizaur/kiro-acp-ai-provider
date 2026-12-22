@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { deadline } from "./v3-call-fixture"
 import { v3Harness } from "./v3-fixtures"
@@ -93,4 +93,55 @@ test("a closed session stays closed for frames read after the exit", async () =>
   })
   await expect(deadline(h.client.prompt({ sessionId, prompt: [], onUpdate: update => { updates.push(update) } }))).rejects.toThrow("agent mode changed")
   expect(updates.map(update => update.content.text).join("")).toBe(".".repeat(100))
+})
+
+/** Collects the waits of one second; the test decides when each of them ends. */
+function heldSeconds() {
+  const original = globalThis.setTimeout, waits: Array<() => void> = []
+  const spy = spyOn(globalThis, "setTimeout").mockImplementation(((run: any, ms = 0, ...rest: any[]) =>
+    ms === 1_000 ? (waits.push(run), original(() => {}, 0)) : original(run, ms, ...rest)) as any)
+  cleanups.push(() => spy.mockRestore())
+  return waits
+}
+const tick = () => new Promise<void>(resolve => { setImmediate(resolve) })
+
+test("an open pipe after the exit is read to its end before it is closed", async () => {
+  const h = harness({ engine: "v2" })
+  let id = -1
+  h.handle(m => m.method === "session/prompt" && (id = m.id, true))
+  await h.client.start()
+  const { sessionId } = await h.client.createSession(), p = h.processes[0]!, waits = heldSeconds()
+  let count = 0
+  const prompt = h.client.prompt({ sessionId, prompt: [], onUpdate() { count++ } })
+  // The first write makes the reader pause; the others and the reply wait in the pipe behind it.
+  p.stdout.write(Array.from({ length: 500 }, () => JSON.stringify({ jsonrpc: "2.0", ...chunk(sessionId, ".") }) + "\n").join(""))
+  for (let i = 0; i < 500; i++) p.notify("session/update", chunk(sessionId, ".").params)
+  p.reply(id, { stopReason: "end_turn" })
+  p.emit("exit", 1, null)
+  while (!count) await tick()
+  expect(count).toBeLessThan(500)
+  waits.shift()!()
+  expect((await deadline(prompt)).stopReason).toBe("end_turn")
+  expect(count).toBe(1_000)
+  while (!p.stdout.destroyed) { waits.shift()?.(); await tick() }
+  p.emit("close", 1, null)
+})
+
+test("a child that keeps writing to the pipe delays the end of the open requests by ten rounds at most", async () => {
+  const h = harness({ engine: "v2" })
+  h.handle(m => m.method === "session/prompt")
+  await h.client.start()
+  const { sessionId } = await h.client.createSession(), p = h.processes[0]!, waits = heldSeconds()
+  const failure = h.client.prompt({ sessionId, prompt: [], onUpdate() {} }).catch(error => error)
+  p.emit("exit", 1, null)
+  let rounds = 0
+  while (!p.stdout.destroyed) {
+    p.stdout.write("noise\n")
+    await tick()
+    if (waits.length) { rounds++; waits.shift()!() }
+    await tick()
+  }
+  expect(rounds).toBe(10)
+  expect((await deadline(failure)).message).toContain("Process exited")
+  p.emit("close", 1, null)
 })

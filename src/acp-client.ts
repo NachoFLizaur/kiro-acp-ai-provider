@@ -958,6 +958,15 @@ export class ACPClient {
 
       if (!readerClosed) {
         reader.once("close", rejectPending)
+        // A child of kiro-cli can keep these pipes open. Stop when nothing more arrives, at most ten rounds later.
+        let rounds = 10
+        const wait = () => setTimeout(() => setImmediate(() => {
+          if (reader.busy() && --rounds) timer = wait()
+          else { proc.stdout?.destroy(); proc.stderr?.destroy() }
+        }), PROCESS_CLOSE_TIMEOUT_MS)
+        reader.busy()
+        let timer = wait()
+        proc.once("close", () => clearTimeout(timer))
       } else {
         rejectPending()
       }

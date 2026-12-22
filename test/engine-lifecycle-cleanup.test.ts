@@ -59,7 +59,7 @@ for (const engine of ["v2", "v3"] as const) {
     h.handle(m => m.method === "session/prompt")
     const prompt = h.client.prompt({ sessionId, prompt: [], onUpdate() {} }).then(() => undefined, (error: Error) => error)
     child.stdin.removeAllListeners("finish")
-    child.kill = () => { child.emit("exit", null, "SIGTERM"); return true }
+    child.kill = () => true
     const restore = shortWaits()
     await h.client.stop(); restore()
     expect((await deadline(prompt))?.message).toBe("Client stopped")

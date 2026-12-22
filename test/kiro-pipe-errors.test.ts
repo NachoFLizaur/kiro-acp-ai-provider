@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
 import { build } from "esbuild"
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -32,6 +32,7 @@ async function host(runtime: string, scenario: string, engine: string, dying: st
   child.stdout.on("data", chunk => { stdout += chunk })
   child.stderr.on("data", chunk => { stderr += chunk })
   const code = await new Promise(resolve => child.once("close", resolve))
+  if (dying === "orphan") process.kill(Number(readFileSync(join(directory, "died"), "utf8")))
   expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
   return JSON.parse(stdout)
 }
@@ -47,6 +48,11 @@ for (const [name, runtime] of [["Node", "node"], ["Bun", process.execPath]] as c
       const seen = await host(runtime, "stop", engine, "hang")
       expect(seen.error).toStartWith("KiroACPConnectionError: ")
       expect(seen.stopped).toBe(true)
+    }, 20_000)
+    test(`${name}, ${engine}: a child that keeps the output of a dead kiro-cli open holds up neither the turn nor the next start`, async () => {
+      const seen = await host(runtime, "turn", engine, "orphan")
+      expect(seen.error).toContain("Process exited (code=null, signal=SIGKILL) while waiting for session/prompt")
+      expect(seen).toMatchObject({ partial: "partial", next: "recovered" })
     }, 20_000)
     // Bun reports no error for a small write to a closed pipe, so there only the large prompt is checked.
     for (const dying of name === "Node" ? ["deaf-start", "deaf"] : ["deaf"])
