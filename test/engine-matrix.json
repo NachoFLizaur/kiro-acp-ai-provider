@@ -19,6 +19,7 @@
     "test/image-shared-process.test.ts",
     "test/steering-reconcile-cancel.test.ts",
     "test/abort-signals.test.ts",
+    "test/cancelled-prompts.test.ts",
     "test/image-follow-up-errors.test.ts",
     "test/image-follow-up-tools.test.ts",
     "test/image-result-delivery.test.ts",

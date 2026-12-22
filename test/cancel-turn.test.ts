@@ -155,12 +155,14 @@ test.each([false, true])("cancelled tool results plus new text start a fresh pro
     { role: "tool", content: [{ type: "tool-result", toolCallId: "call-1", toolName: "read", output: { type: "error-text", value: "Interrupted" } }] },
     { role: "user", content: [{ type: "text", text: "Say hello instead" }] },
   ]
-  const next = await model.doStream(nextOptions)
+  const sending = model.doStream(nextOptions)
+  await Bun.sleep(5)
+  expect(fake.prompts()).toHaveLength(1)
+  fake.reply(0, rejected)
+  const next = await sending
   const nextParts = collect(next.stream)
   expect(fake.prompts()).toHaveLength(2)
   expect(fake.prompts()[1]!.params).toMatchObject({ sessionId: "kiro-main", prompt: [{ type: "text", text: "Say hello instead" }] })
-  fake.reply(0, rejected)
-  await Bun.sleep(0)
   expect(cleanupStream).toHaveBeenCalledTimes(1)
   expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(1)
   fake.update("hello")
@@ -200,12 +202,11 @@ test("a late rejection cannot clear the successor's held turn or lane", async ()
   await firstParts
   provider.cancelTurn({ sessionId: "host" })
   await held
+  fake.reply(0, true)
   const next = await model.doStream(options("host"))
   const nextParts = collect(next.stream)
   const nextHeld = fake.hold("next")
   await nextParts
-  fake.reply(0, true)
-  await Bun.sleep(0)
   expect(model.getSessionId()).toBe("kiro-main")
   expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(1)
   expect(fake.ipc.getPendingCount()).toBe(1)
@@ -246,6 +247,7 @@ test("an old bridge cannot deliver a tool call to a successor on the same Kiro s
   const oldPath = fake.paths.get("kiro-main")!
   provider.cancelTurn({ sessionId: "host" })
   await firstParts
+  fake.reply(0, false)
   const next = await provider.languageModel("test-model").doStream(options("host"))
   const nextParts = collect(next.stream)
   expect(fake.paths.get("kiro-main")).not.toBe(oldPath)
@@ -539,12 +541,12 @@ test("cancellation sends new text once as a fresh query instead of steering an i
     } }] },
     { role: "user", content: [{ type: "text", text: "new request after interrupt" }] },
   )
+  fake.reply(0, false)
   const next = collect((await model.doStream(request)).stream)
   expect(fake.prompts()).toHaveLength(2)
   expect(fake.prompts()[1]!.params).toMatchObject({ sessionId: "kiro-main",
     prompt: [{ type: "text", text: "new request after interrupt" }],
   })
-  fake.reply(0, false)
   fake.reply(1, false, "end_turn")
   await next
   request.prompt.push(

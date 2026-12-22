@@ -64,6 +64,7 @@ import { clientEnvironment } from "./client-environment"
 import { boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLocks } from "./conversation-lock"
+import { cancelledPromptEnd, trackPrompt } from "./cancelled-prompts"
 import { anyAbortSignal } from "./abort-signals"
 import {
   observeSessionRetirement,
@@ -3775,12 +3776,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const saved = explicit || !affinityId ? undefined : loadPersistedSession(this.client.getCwd(), affinityId)
       const target = explicit ?? (saved && (engineFor(this.client).scopedTools
         ? this.client.getSessionReplacement(saved.kiroSessionId) : saved.kiroSessionId))
-      // Another model may own the open prompt; one this model has cancelled is only finishing.
-      if (target && sessionPrompting(this.client, target) && !this.promptAborts.get(target)?.signal.aborted)
-        beside = true
       for (const turn of this.pendingTurns.values()) {
         if (turn.settled) continue
         if (affinityId && turn.affinityId === affinityId || turn.sessionId === explicit) beside = true
+      }
+      if (target && !beside) {
+        const waiting = cancelledPromptEnd(this.client, target, options.abortSignal), end = waiting && await waiting
+        if (end === "aborted") return this.cancelledStreamResult()
+        if (end === "timeout") {
+          if (explicit) rememberRefusal(this.client, this.config.sessionId!)
+          if (!engineFor(this.client).scopedTools) this.client.discardCancelledPrompt(target)
+          // Not awaited: a Kiro that ignored the cancel may ignore the close too.
+          void this.discardUnsentSession(target, affinityId).catch(() => {})
+        }
+        // Another model may own the open prompt.
+        beside = sessionPrompting(this.client, target)
       }
     }
     if (beside) {
@@ -4019,6 +4029,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         onUpdate,
         signal: promptAbort.signal,
       })
+      trackPrompt(this.client, sessionId, promptPromise, promptAbort.signal)
       const sent = wasSent()
       const replayed = replayLostTurns(
         this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
@@ -4434,6 +4445,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       onUpdate,
       signal: promptAbort.signal,
     })
+    trackPrompt(this.client, sessionId, followUpPromise, promptAbort.signal)
 
     const followedUp = midRun.map(message =>
       this.steeringLedger.record(steeringKey, message, this.client, sessionId, "carried")
