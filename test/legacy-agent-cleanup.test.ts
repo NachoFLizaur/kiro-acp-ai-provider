@@ -2,6 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import * as cp from "node:child_process"
 import * as fs from "node:fs"
 import { delimiter, dirname, isAbsolute, join } from "node:path"
+import * as os from "node:os"
 import { tmpdir } from "node:os"
 import { cleanupLegacyAgentConfigs, removalRuntime } from "../src/legacy-agent-cleanup"
 import { generateAgentConfig, generateToollessAgentConfig, getMcpServerName } from "../src/agent-config"
@@ -16,7 +17,9 @@ function fixture() {
   const data = process.env.XDG_DATA_HOME
   process.env.XDG_DATA_HOME = join(cwd, "data")
   cleanups.push(() => { if (data === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = data })
-  const run = cp.execFileSync
+  const run = cp.execFileSync, temporary = fs.mkdtempSync(join(tmpdir(), "legacy-agent-temp-"))
+  const tmp = spyOn(os, "tmpdir").mockReturnValue(temporary)
+  cleanups.push(() => { tmp.mockRestore(); fs.rmSync(temporary, { recursive: true, force: true }) })
   const ps = mock((..._args: any[]) => "kiro-cli acp --agent another-agent\n")
   const helperCalls: any[][] = []
   let helperFailure = false
