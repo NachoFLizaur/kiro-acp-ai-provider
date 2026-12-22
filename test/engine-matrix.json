@@ -92,6 +92,7 @@
     "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
+    "test/windows-single-path.test.ts": "Windows launch checks run in the full suite.",
     "test/legacy-cleanup-background.test.ts": "The workspace profile cleanup runs only on v2; full-suite coverage.",
     "test/external-agent-names.test.ts": "The mode inventory check is v2 behavior; full-suite coverage.",
     "test/agent-config-bridge-environment.test.ts": "Agent config generation does not depend on the engine; full-suite coverage.",

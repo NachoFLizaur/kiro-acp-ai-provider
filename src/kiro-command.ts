@@ -51,7 +51,10 @@ export function kiroLaunch(executable: string, environment: NodeJS.ProcessEnv = 
   const env: NodeJS.ProcessEnv = { ...environment }
   const windows = process.platform === "win32"
   if (windows) {
-    for (const key of Object.keys(env)) if (key.toLowerCase() === "nodefaultcurrentdirectoryinexepath") delete env[key]
+    const path = variable(env, "PATH")
+    for (const key of Object.keys(env))
+      if (["path", "nodefaultcurrentdirectoryinexepath"].includes(key.toLowerCase())) delete env[key]
+    if (path !== undefined) env.PATH = path
     env.NoDefaultCurrentDirectoryInExePath = "1"
   }
   const script = windows && /\.(?:cmd|bat)$/i.test(executable)
