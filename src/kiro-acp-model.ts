@@ -164,6 +164,7 @@ type CarriedEvent = { type: "update"; update: SessionUpdate } | { type: "tool"; 
 const MAX_CARRIED_CHARS = 262_144
 const MAX_SETTLED_TURNS = 64
 const RESULT_WRITE_TIMEOUT_MS = 2_000
+const CANCEL_ANSWER_LIMIT_MS = 2_000
 const MAX_RETIRED_CALL_IDS = 1_000
 interface ModelDelivery {
   /** False when only this call settled; throws when the turn lost its owner. */
@@ -2912,11 +2913,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
     let userAbortHandler: (() => void) | undefined
+    let abortTimer: ReturnType<typeof setTimeout> | undefined
+    let endedUnanswered = false
     if (options.abortSignal) {
       userAbortHandler = () => {
         promptAbort.abort()
         // An open stream cleans up when its prompt settles; a closed one with unread calls does not.
-        if (!streamClosed) return
+        if (!streamClosed) {
+          abortTimer = setTimeout(endUnanswered, CANCEL_ANSWER_LIMIT_MS)
+          return
+        }
         releaseTurn(promptAbort.signal.reason)
         // The session may already be lost, and the host never saw these calls.
         if (this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) this.pendingTurns.delete(sessionId)
@@ -2926,7 +2932,26 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       options.abortSignal.addEventListener("abort", userAbortHandler, { once: true })
     }
 
+    // Only the stream ends here: the session is cleaned up when Kiro ends the prompt.
+    const endUnanswered = (): void => {
+      if (streamClosed) return
+      endedUnanswered = true
+      removeAbortListener()
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = null
+      bufferedToolCalls = []
+      const metadata = finishStallTracking(status => partProviderMetadata(undefined, status))
+      const providerMetadata = metadata ? { providerMetadata: metadata } : {}
+      if (reasoningStarted) writePart({ type: "reasoning-end", id: reasoningId, ...providerMetadata })
+      if (textStarted) writePart({ type: "text-end", id: textId, ...providerMetadata })
+      writePart({ type: "error", error: new Error("Request was cancelled by user") })
+      streamClosed = true
+      if (this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) this.pendingTurns.delete(sessionId)
+      void writeChain.then(() => writer.close()).catch(() => {})
+    }
+
     const removeAbortListener = (): void => {
+      clearTimeout(abortTimer)
       if (options.abortSignal && userAbortHandler) {
         options.abortSignal.removeEventListener("abort", userAbortHandler)
       }
@@ -3442,6 +3467,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       promptPromise
         .then(async (result) => {
           if (result.stopReason === "cancelled") this.markCancelledTurn(sessionId, affinityId, promptAbort)
+          if (endedUnanswered) {
+            this.config.turns?.release(promptAbort)
+            laneRouter?.unregister(sessionId, onToolCall)
+            this.cleanupAfterStream(sessionId, affinityId)
+            return
+          }
           if (streamClosed) {
             const turn = this.pendingTurns.get(sessionId)
             let retained = false
@@ -3660,7 +3691,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             } catch (recoveryError) { err = recoveryError }
           }
           this.config.turns?.release(promptAbort)
-          if (!streamClosed || this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) {
+          if (!streamClosed || endedUnanswered || this.pendingTurns.get(sessionId)?.promptAbort === promptAbort) {
             this.pendingTurns.delete(sessionId)
             laneRouter?.unregister(sessionId, onToolCall)
             this.cleanupAfterStream(sessionId, affinityId)
