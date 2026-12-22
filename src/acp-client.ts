@@ -882,14 +882,7 @@ export class ACPClient {
 
       const rejectPending = () => {
         if (this.process !== proc) return
-        if (unexpected)
-          processFailed(
-            this,
-            true,
-            [...this.pending.values()].flatMap(request =>
-              request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []
-            )
-          )
+        if (unexpected) processFailed(this, true, this.pendingPrompts())
         for (const [id, pending] of this.pending) {
           const detail = (pending.method === "initialize" || pending.method === "session/new")
             ? this.formatRecentStderr()
@@ -916,13 +909,7 @@ export class ACPClient {
       processDirectory?.cleanup()
       if (this.privateProcessDirectory === processDirectory) this.privateProcessDirectory = undefined
       if (this.process !== proc) return
-      processFailed(
-        this,
-        true,
-        [...this.pending.values()].flatMap(request =>
-          request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []
-        )
-      )
+      processFailed(this, true, this.pendingPrompts())
       this.running = false
       for (const sessionId of new Set([...this.sessionBridgePaths.keys(), ...this.sessionMcpEntries.keys()]))
         this.cancelSessionCalls(sessionId)
@@ -1340,8 +1327,15 @@ export class ACPClient {
     }
   }
 
+  private pendingPrompts(): string[] {
+    return [...this.pending.values()].flatMap(request =>
+      request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []
+    )
+  }
+
   private failAgent(message: string): KiroACPConnectionError {
     const error = this.agentFailure ??= new KiroACPConnectionError(message, "agent-isolation")
+    processFailed(this, true, this.pendingPrompts())
     this.running = false
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer ?? undefined); pending.reject(error)
@@ -1351,7 +1345,8 @@ export class ACPClient {
     const previous = this.agentTeardown
     this.agentTeardown = (async () => {
       await previous
-      if (!proc || await this.terminateProcess(proc, false)) await this.releaseResources()
+      if (!proc || await this.terminateProcess(proc, false))
+        await preserveLostPrompts(this, () => this.releaseResources())
     })()
     return error
   }
@@ -2526,13 +2521,7 @@ export class ACPClient {
   }
 
   private failInputTransport(error: KiroACPConnectionError): void {
-    processFailed(
-      this,
-      true,
-      [...this.pending.values()].flatMap(request =>
-        request.method === "session/prompt" && request.sessionId ? [request.sessionId] : []
-      )
-    )
+    processFailed(this, true, this.pendingPrompts())
     this.running = false
     this.v3StartupReady = false
     for (const pending of this.pending.values()) {
