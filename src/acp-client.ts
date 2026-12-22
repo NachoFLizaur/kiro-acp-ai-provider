@@ -1878,7 +1878,9 @@ export class ACPClient {
       // A value notified after the request is newer than the reply; effort belongs to its model.
       const newer = new Set(current.map(option => option.id).filter(id =>
         value(current, id) !== value(previous, id) && value(current, id) !== value(reply, id)))
+      const model = value(reply, "model")
       if (newer.has("model")) newer.add("effortLevel")
+      else if (model !== undefined && model !== value(current, "model")) newer.delete("effortLevel")
       const configOptions = [
         ...reply.filter(option => !newer.has(option.id)),
         ...current.filter(option => newer.has(option.id))

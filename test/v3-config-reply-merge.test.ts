@@ -58,3 +58,12 @@ test("an effort that is not in force is not reported as selected", async () => {
     expect(await h.effort()).toBe("low")
   } finally { await h.dispose() }
 })
+
+test("a setter reply that selects another model drops the effort notified for the old one", async () => {
+  const h = await setterFixture(() => [effort("low")], [...v3ConfigOptions("other"), effort("high")])
+  try {
+    await h.client.setModel(h.sessionId, "other")
+    expect(h.session().models.currentModelId).toBe("other")
+    expect(await h.effort()).toBe("high")
+  } finally { await h.dispose() }
+})
