@@ -3185,7 +3185,10 @@ export class ACPClient {
         if (failureReason === "cancelled") this.ipcServer?.cancelToolCall(callId)
         else this.ipcServer?.resolveToolResult({ callId, result: "Kiro reported tool failure", isError: true })
       }
-      if (callId && (update.status === "failed" || update.status === "completed"))
+      // A failed call that never reached the host must not be matched with a later one.
+      if (callId ? update.status === "failed" || update.status === "completed" : update.status === "failed" &&
+        (!identity.present || router?.hasToolCall(sessionId, update.toolCallId, identity.value as string))
+      )
         router?.forgetToolCall(sessionId, update.toolCallId)
     }
     if (engineFor(this).isInternalToolCall?.(update)) return

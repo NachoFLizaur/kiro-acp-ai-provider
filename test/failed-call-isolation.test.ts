@@ -151,3 +151,50 @@ test("a failed update cannot use correlation from a superseded lane generation",
     expect(cancelled).toEqual([])
   } finally { await h.dispose(); await held.catch(() => {}) }
 })
+
+for (const identity of ["own", "absent", "foreign"]) test(`an announcement that failed before any host call, with ${identity} identity`, async () => {
+  const h = await activeCallFixture(), router = h.server.getLaneRouter(), sessionId = h.session.sessionId
+  const own = Reflect.get(h.client, "sessionMcpEntries").get(sessionId)[0].name
+  const end = (toolCallId: string, ended: string) => h.processes[0]!.notify("session/update", { sessionId, update: {
+      sessionUpdate: "tool_call_update", toolCallId, status: ended, ...(identity === "absent" ? {} : { _meta: { kiro: { serverName: identity === "own" ? own : "other" } } })
+    } })
+  let retry: Promise<Response> | undefined
+  try {
+    router.correlate(sessionId, "denied", "echo", { path: "a" }, own)
+    end("denied", "failed")
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(router.hasToolCall(sessionId, "denied", own)).toBe(identity === "foreign")
+    if (identity === "foreign") return
+    router.correlate(sessionId, "retry", "echo", { path: "a" }, own)
+    retry = h.post("/tool/pending", { callId: "host", toolName: "echo", args: { path: "a" }, laneId: h.path, laneGeneration: "turn" })
+    await h.waitForCalls()
+    expect(router.getHostCallId(sessionId, "retry")).toBe("host")
+    end("retry", "failed")
+    expect(await (await deadline(retry)).json()).toEqual({ status: "error", error: "Kiro reported tool failure" })
+  } finally { await h.dispose(); await retry?.catch(() => {}) }
+})
+
+test("the late host call of a completed announcement does not take a later identical one", async () => {
+  const h = await activeCallFixture(), router = h.server.getLaneRouter(), sessionId = h.session.sessionId
+  const own = Reflect.get(h.client, "sessionMcpEntries").get(sessionId)[0].name, held: Promise<Response>[] = []
+  const update = (toolCallId: string, status: string) => h.processes[0]!.notify("session/update", { sessionId, update: {
+    sessionUpdate: "tool_call_update", toolCallId, status, _meta: { kiro: { serverName: own } } } })
+  const call = async (callId: string) => {
+    held.push(h.post("/tool/pending", { callId, toolName: "echo", args: { path: "a" }, laneId: h.path, laneGeneration: "turn" }))
+    await h.waitForCalls(held.length)
+  }
+  try {
+    router.correlate(sessionId, "first", "echo", { path: "a" }, own)
+    update("first", "completed")
+    await new Promise<void>(resolve => setImmediate(resolve))
+    router.correlate(sessionId, "second", "echo", { path: "a" }, own)
+    await call("host-first")
+    expect(router.getHostCallId(sessionId, "first")).toBe("host-first")
+    expect(router.getHostCallId(sessionId, "second")).toBeUndefined()
+    await call("host-second")
+    expect(router.getHostCallId(sessionId, "second")).toBe("host-second")
+    update("second", "failed")
+    expect(await (await deadline(held[1]!)).json()).toEqual({ status: "error", error: "Kiro reported tool failure" })
+    expect(h.server.hasPendingCall("host-first")).toBe(true)
+  } finally { await h.dispose(); await Promise.allSettled(held) }
+})
