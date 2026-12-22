@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { cases } from "../scripts/live/cases"
@@ -98,4 +98,14 @@ for (const failure of ["stream", "setup"] as const) test(`crash-next exposes saf
   expect(error?.message).toContain("next.finish=")
   expect(error?.message).toContain("unknown-model")
   expect(error?.message).not.toContain("PRIVATE_ERROR_TOKEN")
+})
+
+test("a worker report is replaced as a whole, never rewritten in place", () => {
+  const root = mkdtempSync(join(tmpdir(), "live-report-")), before = process.env.KIRO_LIVE_REPORT, path = process.env.KIRO_LIVE_REPORT = join(root, "report.json")
+  const save = (cases: string[]) => Harness.prototype.save.call({ report: { cases } } as any)
+  try {
+    save([]); const earlier = openSync(path, "r")
+    try { save(["case"]); expect(JSON.parse(readFileSync(earlier, "utf8")).cases).toEqual([]) } finally { closeSync(earlier) }
+    expect(JSON.parse(readFileSync(path, "utf8")).cases).toEqual(["case"])
+  } finally { if (before === undefined) delete process.env.KIRO_LIVE_REPORT; else process.env.KIRO_LIVE_REPORT = before; rmSync(root, { recursive: true, force: true }) }
 })

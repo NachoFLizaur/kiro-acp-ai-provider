@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { createHash, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { ACPClient, KiroACPProvider, ACPSession, KiroACPProviderSettings } from "../../src/index"
 import type { LanguageModelV3, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -132,7 +132,10 @@ export class Harness {
     this.report = { engine: options.engine ?? "default", model: options.model, maxPrompts: options.maxPrompts, prompts: 0, cases: [], version: process.env.KIRO_LIVE_VERSION }
     this.observe()
   }
-  save(): void { writeFileSync(process.env.KIRO_LIVE_REPORT!, JSON.stringify(this.report), { mode: 0o600 }) }
+  save(): void {
+    const path = process.env.KIRO_LIVE_REPORT!
+    writeFileSync(`${path}.tmp`, JSON.stringify(this.report), { mode: 0o600 }); renameSync(`${path}.tmp`, path)
+  }
   private observe(): void {
     const h = this, prototype = this.sdk.ACPClient.prototype as any
     const wrap = (name: string, replace: (original: Function) => Function) => {
