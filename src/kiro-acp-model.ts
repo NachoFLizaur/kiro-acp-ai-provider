@@ -1492,6 +1492,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.persistSessionBinding(sessionId, affinityId)
     } else {
       this.cleanupSessionToolsFile(sessionId)
+      // Without a saved mapping no later request can find this session.
+      if (engineFor(this.client).scopedTools && affinityId && this.explicitSession(affinityId) !== sessionId)
+        void retireSession(this.client, sessionId, { keepTurn: false }).catch(() => {})
     }
   }
 
