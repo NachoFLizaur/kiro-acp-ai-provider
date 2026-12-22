@@ -141,11 +141,16 @@ for (const engine of ["v2", "v3"]) test(`${engine}: a retry cancelled after it w
   } finally { await h.dispose() }
 })
 
-test("v3: a turn cleared after a refusal is not replayed", async () => {
-  const h = await held("v3")
+for (const engine of ["v2", "v3"]) test(`${engine}: a turn cleared after a refusal is not replayed`, async () => {
+  const h = await held(engine)
   try {
     const request = { tools: h.tools, headers: h.headers, prompt: h.history }
     expect(await attempt(h.model, request)).toBe(REFUSED)
+    if (engine === "v2") h.handle((m: any, p: any) => {
+      if (m.method !== "_kiro.dev/commands/execute") return loads(h, m, p)
+      p.reply(m.id, { success: true, message: "" })
+      return true
+    })
     expect((await h.client.executeCommand(h.previous, "clear")).success).toBe(true)
     expect(await attempt(h.model, { ...request, prompt: [user("short task"), ...h.history.slice(1)] })).toBe("[late tool result]")
     expect(prompts(h)).toHaveLength(h.sent)

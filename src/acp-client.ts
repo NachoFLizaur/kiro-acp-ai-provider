@@ -32,6 +32,7 @@ import {
   processFailed,
   preserveLostPrompts
 } from "./client-failure"
+import { cancelLostTurns } from "./lost-turns"
 import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./client-tools"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
@@ -1812,6 +1813,10 @@ export class ACPClient {
     const commandResult = result as CommandResult
     if (!commandResult || typeof commandResult !== "object" || typeof commandResult.success !== "boolean") {
       throw new KiroACPError("Invalid response from commands/execute: missing success field", -1)
+    }
+    if (command === "clear" && commandResult.success) {
+      cancelLostTurns(this, sessionId)
+      consumeLostPrompt(this, sessionId)
     }
     return commandResult
   }
