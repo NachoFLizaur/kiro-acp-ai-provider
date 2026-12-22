@@ -125,7 +125,7 @@ function checkContinuation(
   allowEmpty: boolean,
   identityOnly: boolean
 ): boolean {
-  if (!history) return false
+  if (!history && !identityOnly) return false
   try {
     const wanted = new Set(resultIds.filter(id => calls.has(id))),
       announced = new Map<string, number>(),
@@ -134,7 +134,7 @@ function checkContinuation(
     for (const index of mediaMessages)
       for (let previous = index - 1; previous >= 0 && prompt[previous].role === "tool"; previous--)
         mediaResults.add(previous)
-    const recordedParts = new Map(history.parts), resultNames = new Map(history.resultNames)
+    const recordedParts = new Map(history?.parts), resultNames = new Map(history?.resultNames)
     let boundary = prompt.length
     for (const [index, message] of prompt.entries()) {
       if (message.role !== "assistant" && message.role !== "tool") continue
@@ -178,7 +178,7 @@ function checkContinuation(
       [...results].some(([id, index]) => announced.has(id) && announced.get(id)! >= index)
     )
       return false
-    if (identityOnly) return true
+    if (identityOnly || !history) return identityOnly
     const retained = hashes(prompt.slice(0, boundary).filter((message, index) => {
       if (mediaMessages.has(index)) return false
       if (message.role !== "assistant" && message.role !== "tool") return true
