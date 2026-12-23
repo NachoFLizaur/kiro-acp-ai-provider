@@ -123,3 +123,30 @@ test("a marker still reports a call whose connection died while its result was w
     expect(cancelled).toEqual(["cut"])
   } finally { socket.destroy(); await server.stop() }
 })
+
+test("a large result counts as written only once its slow reader takes it, and the connection stays usable", async () => {
+  const server = createIPCServer({ canDeliverResult: () => true })
+  await server.start()
+  server.getLaneRouter().register("session", () => {}, "lane", "turn")
+  const socket = connect(server.getPort()!, "127.0.0.1"), written: Record<string, boolean> = {}
+  let received = 0
+  const answer = async (callId: string, data: string) => {
+    const body = JSON.stringify({ callId, toolName: "echo", args: {}, laneId: "lane", laneGeneration: "turn" })
+    socket.write(`POST /tool/pending HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${server.getSecret()}\r\nContent-Length: ${body.length}\r\n\r\n${body}`)
+    while (!server.hasPendingCall(callId)) await Bun.sleep(1)
+    void server.resultWritten!(callId).then(ok => { written[callId] = ok })
+    server.resolveToolResult({ callId, result: "", content: [{ type: "image", mimeType: "image/png", data }] })
+  }
+  try {
+    socket.pause()
+    await answer("large", "A".repeat(16_000_000))
+    await Bun.sleep(50)
+    expect(written).toEqual({})
+    socket.on("data", chunk => { received += chunk.length })
+    socket.resume()
+    while (received < 16_000_000 || !("large" in written)) await Bun.sleep(1)
+    await answer("small", "A")
+    while (!("small" in written)) await Bun.sleep(1)
+    expect(written).toEqual({ large: true, small: true })
+  } finally { socket.destroy(); await server.stop() }
+})

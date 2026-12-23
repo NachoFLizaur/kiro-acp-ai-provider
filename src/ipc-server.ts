@@ -165,7 +165,9 @@ function respond(res: http.ServerResponse, statusCode: number, body: unknown): v
     "Content-Type": "application/json",
     "Content-Length": Buffer.byteLength(json),
   })
-  res.end(json)
+  // Some runtimes emit "finish" while bytes are still queued, so end only after the flush.
+  if (res.write(json)) res.end()
+  else res.once("drain", () => res.end())
 }
 
 // Keep one character more than the bridge stores, so its pager still reports the truncation.
