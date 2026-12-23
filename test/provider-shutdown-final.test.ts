@@ -36,6 +36,40 @@ for (const engine of engines) {
     } finally { await h.dispose() }
   })
 
+  test(`${engine}: every parallel shutdown waits for the subagents too`, async () => {
+    const h = fixture(), model = h.provider("model") as unknown as KiroACPLanguageModel, done: number[] = []
+    let release = () => {}, stops = 0
+    const client = { getIPCServer: () => null, stop: () => new Promise<void>(resolve => { stops++; release = resolve }) }
+    Reflect.get(model, "subClients").set("child", { client, model: { pendingTurns: new Map(), parkedTurns: new Map(), config: {} }, timer: null, openStreams: 0 })
+    subClientsChanged(model, true)
+    try {
+      const calls = [0, 1].map(call => h.provider.shutdown().then(() => { done.push(call) }))
+      await Bun.sleep(30)
+      expect(done).toEqual([])
+      release()
+      await Promise.all(calls)
+      await h.provider.shutdown()
+      expect(stops).toBe(1)
+    } finally { release(); await h.dispose() }
+  })
+
+  test(`${engine}: a kiro-cli that cannot be stopped does not cut the wait for the others short`, async () => {
+    const h = fixture(), model = h.provider("model") as unknown as KiroACPLanguageModel, seen: string[] = []
+    const stop = spyOn(h.provider.getClient(), "stop").mockRejectedValueOnce(new Error("not stopped"))
+    let release = () => {}
+    const client = { getIPCServer: () => null, stop: () => new Promise<void>(resolve => { release = resolve }) }
+    Reflect.get(model, "subClients").set("child", { client, model: { pendingTurns: new Map(), parkedTurns: new Map(), config: {} }, timer: null, openStreams: 0 })
+    subClientsChanged(model, true)
+    try {
+      const calls = [0, 1].map(() => h.provider.shutdown().then(() => { seen.push("stopped") }, error => { seen.push(error.message) }))
+      await Bun.sleep(30)
+      expect(seen).toEqual([])
+      release()
+      await Promise.all(calls)
+      expect(seen).toEqual(["not stopped", "not stopped"])
+    } finally { release(); stop.mockRestore(); await h.dispose() }
+  })
+
   test(`${engine}: nothing of a provider starts kiro-cli again after its shutdown`, async () => {
     const h = fixture(), model = h.provider("model"), clone = h.provider.getClient().clone()
     try {

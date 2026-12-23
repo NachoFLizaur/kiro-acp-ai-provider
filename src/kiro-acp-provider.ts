@@ -194,19 +194,23 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     }
   }
 
-  provider.shutdown = async (): Promise<void> => {
+  const shutdown = async (): Promise<void> => {
     const owned = [...models]
     models.clear()
     ended = true
     const clients = [client, ...(ephemeralClient ? [ephemeralClient] : [])]
     clients.forEach(endForGood)
     // A host may exit soon after this call, so every process is told at once.
-    await Promise.all([
+    const stopped = await Promise.allSettled([
       ...clients.map(client => client.stop()),
       Promise.allSettled(owned.map(model => model.shutdownSubClients())),
     ])
     cancellationListeners.clear()
+    const failed = stopped.find(result => result.status === "rejected")
+    if (failed) throw failed.reason
   }
+  let ending: Promise<void> | undefined
+  provider.shutdown = () => ending ??= shutdown()
 
   provider.getClient = (): ACPClient => {
     return client

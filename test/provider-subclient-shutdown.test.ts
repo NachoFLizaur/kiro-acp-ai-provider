@@ -66,7 +66,7 @@ test("provider retains only models with live subclients and stops shared clients
     expect(stop).toHaveBeenCalledTimes(1)
     await provider.shutdown()
     expect(shutdown).toHaveBeenCalledTimes(1)
-    expect(stop).toHaveBeenCalledTimes(2)
+    expect(stop).toHaveBeenCalledTimes(1)
   } finally { shutdown.mockRestore(); stop.mockRestore() }
 })
 
