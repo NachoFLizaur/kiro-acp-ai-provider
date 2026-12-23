@@ -69,6 +69,7 @@ import { clientEnvironment } from "./client-environment"
 import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type HistoryRange, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
+import { sumCredits } from "./kiro-quota"
 import { withConversationLocks } from "./conversation-lock"
 import { cancelledPromptEnd, promptRunning, trackPrompt } from "./cancelled-prompts"
 import { anyAbortSignal } from "./abort-signals"
@@ -436,18 +437,18 @@ function mapStopReason(stopReason: string): LanguageModelV3FinishReason {
 // ---------------------------------------------------------------------------
 
 /**
- * Metering unit kiro-cli reports cost in. Single internal source for the
- * unit literal — every emission echoes the unit FROM the metering data
- * (`creditsUnit`), so downstream consumers read value + unit from emitted
+ * Metering unit kiro-cli reports cost in. Every emission carries it
+ * (`creditsUnit`), so downstream consumers read value and unit from emitted
  * metadata instead of hardcoding a unit anywhere.
  */
 const KIRO_METERING_UNIT = "credit"
 
-/** Extract the credit metering entry from ACP session metadata, if present. */
+/** The credits of a whole turn from ACP session metadata, if known. */
 function findCreditEntry(
   metadata: SessionMetadata | undefined,
 ): { unit: string; value: number } | undefined {
-  return metadata?.meteringUsage?.find((m) => m.unit === KIRO_METERING_UNIT)
+  const value = sumCredits(metadata?.meteringUsage)
+  return value === undefined ? undefined : { unit: KIRO_METERING_UNIT, value }
 }
 
 /**
@@ -458,7 +459,7 @@ function findCreditEntry(
 function creditsProviderMetadata(
   creditEntry: { unit: string; value: number } | undefined,
 ): SharedV3ProviderMetadata | undefined {
-  if (!creditEntry || !Number.isFinite(creditEntry.value)) return undefined
+  if (!creditEntry) return undefined
   return { kiro: { credits: creditEntry.value, creditsUnit: creditEntry.unit } }
 }
 
