@@ -149,6 +149,7 @@
     "test/kiro-acp-stall-window.test.ts": "Legacy text-log watchdog fixture with persistent module mocks; v3 JSONL/window-specific behavior has explicit coverage.",
     "test/kiro-models.test.ts": "Legacy models/effort command fixtures bypass native startup/config registration.",
     "test/process-exit-settlement.test.ts": "Several crash cases target processes[0]; default fallback adds a startup process. Scoped marker/replay tests remain in the matrix.",
+    "test/engine-crash-missed-part.test.ts": "Pins both engines itself; full-suite coverage.",
     "test/replay-bound.test.ts": "Mixed pure renderer checks and legacy first-process/partially stubbed provider fixtures; paired replay stays in the matrix and shared renderer coverage remains pinned.",
     "test/steering-ledger.test.ts": "Injects notifications directly into an unregistered real client; v3 must reject those. Ledger/state bounds still run pinned.",
     "test/subagent-session-key.test.ts": "Legacy spawn/agent and first-process assumptions mixed with isolation checks.",
