@@ -3922,7 +3922,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         ? this.client.getSessionReplacement(saved.kiroSessionId) : saved.kiroSessionId))
       for (const turn of this.pendingTurns.values()) {
         if (turn.settled) continue
-        if (affinityId && turn.affinityId === affinityId || turn.sessionId === explicit) beside = true
+        // A turn that waits on a session this conversation has left since does not hold it up.
+        const left = target !== undefined && turn.sessionId !== target
+        if (affinityId && turn.affinityId === affinityId && !left || turn.sessionId === explicit) beside = true
       }
       if (target && !beside) {
         const waiting = cancelledPromptEnd(this.client, target, options.abortSignal), end = waiting && await waiting
