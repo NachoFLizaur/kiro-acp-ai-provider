@@ -4925,7 +4925,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
     }
     reader.releaseLock()
-    if (failure) throw options.abortSignal?.aborted ? options.abortSignal.reason : failure.error
+    if (options.abortSignal?.aborted) throw options.abortSignal.reason
+    if (failure) throw failure.error
 
     flushText()
     flushReasoning()
