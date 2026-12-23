@@ -23,8 +23,8 @@ export interface ReplayStep {
   prompt?: any[]
   model?: string
   kiro?: KiroEvent[]
-  /** Interrupt after Kiro's events: by the request's signal or by the host session id. */
-  interrupt?: "signal" | "turn"
+  /** Interrupt after Kiro's events: by the request's signal, by the host session id, or by one after the other. */
+  interrupt?: "signal" | "turn" | "signal and turn"
   /** Stop the provider and create a new one, as a host restart does. */
   restart?: boolean
   injectContext?: string
@@ -46,10 +46,22 @@ interface OpenPrompt {
   ended?: boolean
 }
 
-/** Read a JSON file with an array of steps, or an object with `steps`. */
+/** A step of a file: its prompt starts with `keep` messages of the request `from` and ends with `add`. */
+interface FileStep extends ReplayStep { session?: string; from?: number; keep?: number; add?: any[] }
+
+/** Read a JSON file with an array of steps, or an object with `steps`, `tools` (names) and the headers of its `sessions`. */
 export function readReplayFile(path: string | URL): ReplayStep[] {
   const data = JSON.parse(readFileSync(path, "utf8"))
-  return Array.isArray(data) ? data : data.steps
+  if (Array.isArray(data)) return data
+  const prompts: any[][] = []
+  const tools = data.tools?.map((name: string) =>
+    ({ type: "function", name, description: name, inputSchema: { type: "object", properties: {} } }))
+  return data.steps.map(({ session, from, keep = 0, add, ...step }: FileStep): ReplayStep => {
+    if (!add) return step
+    const prompt = [...from === undefined ? [] : prompts[from]!.slice(0, keep), ...add]
+    prompts.push(prompt)
+    return { tools, headers: data.sessions?.[session!], ...step, prompt }
+  })
 }
 
 /**
@@ -172,8 +184,11 @@ export async function replayRequests(
       if (step.interrupt) {
         const last = step.kiro?.at(-1), pause = new Promise(resolve => setTimeout(resolve, last && "calls" in last ? 1000 : 20))
         await Promise.race([run, pause])
-        if (step.interrupt === "signal") abort.abort()
-        else (direct ? turns.cancel.bind(turns) : provider.cancelTurn)({ sessionId: step.headers!["x-opencode-session-id"]! })
+        if (step.interrupt !== "turn") {
+          abort.abort()
+          await run
+        }
+        if (step.interrupt !== "signal") (direct ? turns.cancel.bind(turns) : provider.cancelTurn)({ sessionId: step.headers!["x-opencode-session-id"]! })
       }
       await run
       // Let the end of the prompt settle before the host sends anything else.
