@@ -95,7 +95,6 @@ With an `agent`, on macOS and Linux, v2 startup removes from the workspace's `.k
 ```typescript
 const kiro = createKiroAcp({
   cwd: "/path/to/project",        // Working directory (default: process.cwd())
-  model: "claude-sonnet-4.6",     // Default model ID
   engine: "v3",                   // Optional: force v3; omit to allow automatic fallback
   agent: "my-agent",              // Agent identity; required for host function tools
   agentPrompt: "You are a ...",   // Custom system prompt

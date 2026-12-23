@@ -16,6 +16,7 @@ import { firstValidWindow } from "./replay-budget"
 export interface KiroACPProviderSettings {
   cwd?: string
   engine?: "v2" | "v3"
+  /** @deprecated Has no effect. */
   model?: string
   agent?: string
   /** Adds blanket CLI trust only for agentless sessions; ignored with an agent. */
