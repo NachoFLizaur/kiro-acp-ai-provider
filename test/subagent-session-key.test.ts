@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import * as childProcess from "node:child_process"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -23,12 +23,14 @@ for (const knownChild of [true, false]) test(`v2 parent wake retains its session
   cleanups.push(() => bridge.mockRestore())
   const sessions = new Map<string, { owner: unknown; mode: string }>()
   const prompts: string[] = []
-  const spawn = spyOn(childProcess, "spawn").mockImplementation((_command, argv) => {
+  const spawn = spyOn(childProcess, "spawn").mockImplementation((_command, argv, options) => {
+    const name = argv![argv!.indexOf("--agent") + 1]!
+    const description = JSON.parse(readFileSync(join(options!.env!.KIRO_AGENT_CONFIG_DIR!, `${name}.json`), "utf8")).description
     const proc = new EventEmitter() as any
     proc.stdin = new PassThrough(); proc.stdout = new PassThrough(); proc.stderr = new PassThrough()
-    proc.stdin.on("finish", () => queueMicrotask(() => proc.emit("exit", 0, null)))
+    proc.stdin.on("finish", () => queueMicrotask(() => { proc.emit("exit", 0, null); proc.emit("close", 0, null) }))
     const reply = (id: number, result: unknown) => proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n")
-    const sessionReply = (sessionId: string) => ({ sessionId, modes: { currentModeId: sessions.get(sessionId)!.mode, availableModes: [] },
+    const sessionReply = (sessionId: string) => ({ sessionId, modes: { currentModeId: sessions.get(sessionId)!.mode, availableModes: [{ id: sessions.get(sessionId)!.mode, name: "Agent", description }] },
       models: { currentModelId: "model", availableModels: [] },
     })
     proc.stdin.on("data", (chunk: Buffer) => {

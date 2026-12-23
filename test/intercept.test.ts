@@ -385,7 +385,7 @@ describe("provider affinity restoration", () => {
 
   test("a successfully restored continuation loads the persisted session and sends only the new turn", async () => {
     const { cwd, affinity, provider, client, model, options } = fixture()
-    persistSession(cwd, "saved-session", affinity)
+    persistSession(cwd, "saved-session", affinity, client.getAgentName())
     try {
       const result = await model.doStream(options)
       await drainStream(result.stream)
@@ -398,7 +398,7 @@ describe("provider affinity restoration", () => {
     }
   })
 
-  test("a configured session with persisted hashes and no mapping sends only the new turn after loading", async () => {
+  test("a configured session without a recorded agent is explicitly loaded", async () => {
     const { cwd, affinity, provider, client, model, options } = fixture("configured-session")
     expect(loadPersistedSession(cwd, affinity)).toBeNull()
     try {
@@ -407,7 +407,8 @@ describe("provider affinity restoration", () => {
       expect(client.loadSession).toHaveBeenCalledWith("configured-session", expect.stringContaining(join(dataHome, "tools-")))
       expect(client.createSessionWithToolsPath).not.toHaveBeenCalled()
       expect(client.prompt).toHaveBeenCalledTimes(1)
-      expect(result.request?.body).toBe("next question")
+      expect(result.request?.body).toContain("next question")
+      expect(result.request?.body).not.toContain("<context>")
     } finally {
       await provider.shutdown()
     }

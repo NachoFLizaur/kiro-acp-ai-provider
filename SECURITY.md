@@ -12,6 +12,8 @@ When the IPC / MCP bridge is used, the library runs a small HTTP server bound to
 
 Bridge MCP entries clear `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, and `BUN_OPTIONS` before launch without changing the host environment. This does not isolate runtime configuration files in the process working directory.
 
+Configured v2 agents use a private read-only profile and private session cwd, exclude workspace Kiro configuration and global agent definitions, and refuse unproven agent origins; Windows ownership/DACLs are not audited.
+
 Out of scope:
 
 | Area | Where to report |

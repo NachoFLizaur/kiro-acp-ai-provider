@@ -3,6 +3,7 @@ import { execFile, execFileSync } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { createHash } from "node:crypto"
+import { kiroLaunch, neutralKiroCwd, resolveKiroExecutable } from "./kiro-command"
 
 export interface AuthStatus {
   installed: boolean
@@ -209,12 +210,14 @@ function deriveTokenPath(env?: Record<string, string>): string | undefined {
  */
 function execSyncOutcome(args: readonly string[], timeoutMs: number, env?: Record<string, string>): ExecOutcome {
   try {
-    const stdout = execFileSync("kiro-cli", args as string[], {
+    const environment = { ...process.env, ...env }
+    const launch = kiroLaunch(resolveKiroExecutable(environment, process.cwd()), environment)
+    const { command, ...options } = launch
+    const stdout = execFileSync(command, args as string[], {
       stdio: ["pipe", "pipe", "pipe"],
       timeout: timeoutMs,
-      ...(env ? { env: { ...process.env, ...env } } : {}),
-      shell: process.platform === "win32", // resolve kiro-cli.exe / PATHEXT on Windows
-      windowsHide: true, // no empty console window when the host has none
+      ...options,
+      cwd: neutralKiroCwd(),
     }).toString()
     return { stdout, stderr: "", error: undefined }
   } catch (err) {
@@ -235,15 +238,22 @@ function execSyncOutcome(args: readonly string[], timeoutMs: number, env?: Recor
  * Never rejects.
  */
 function execAsyncOutcome(args: readonly string[], timeoutMs: number, env?: Record<string, string>): Promise<ExecOutcome> {
+  let launch: ReturnType<typeof kiroLaunch>
+  let cwd: string
+  try {
+    const environment = { ...process.env, ...env }
+    launch = kiroLaunch(resolveKiroExecutable(environment, process.cwd()), environment)
+    cwd = neutralKiroCwd()
+  } catch (error) { return Promise.resolve({ stdout: "", stderr: "", error }) }
+  const { command, ...options } = launch
   return new Promise((resolve) => {
     execFile(
-      "kiro-cli",
+      command,
       args as string[],
       {
         timeout: timeoutMs,
-        ...(env ? { env: { ...process.env, ...env } } : {}),
-        shell: process.platform === "win32", // win32 PATHEXT resolution; must match the sync probe
-        windowsHide: true, // no empty console window when the host has none (OpenCode 2 service)
+        ...options,
+        cwd,
       },
       (error, stdout, stderr) => {
         resolve({

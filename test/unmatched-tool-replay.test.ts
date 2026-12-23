@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { failureFixture } from "./failure-fixtures"
+import { persistSession } from "../src/session-storage"
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const fn of cleanup.splice(0)) await fn() })
 test.each([true, false])("crash replay includes only missing history when session load succeeds: %s", async (loaded) => {
@@ -20,9 +21,10 @@ test.each([true, false])("crash replay includes only missing history when sessio
       p.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "Session not found" } }) + "\n")
       return true
     }
-    p.reply(m.id, { sessionId: "saved", modes: { currentModeId: h.client.getAgentName(), availableModes: [] }, models: { currentModelId: "model", availableModels: [] } }); return true
+    p.reply(m.id, { sessionId: "saved", modes: { currentModeId: h.client.getAgentName(), availableModes: [p.mode] }, models: { currentModelId: "model", availableModels: [] } }); return true
   })
-  const model = new KiroACPLanguageModel("model", { client: h.client, sessionId: "saved", stall: { afterMs: 0 } })
+  const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
+  persistSession(h.cwd, "saved", "saved", h.client.getAgentName())
   const result = await model.doStream({ headers: { "x-session-affinity": "saved" }, prompt: [
     { role: "system", content: "Current system instructions" },
     { role: "user", content: [{ type: "text", text: "An earlier completed query" }] },
@@ -53,7 +55,7 @@ test("each interrupted conversation replays its result after a shared client res
   expect((await Promise.all(interrupted)).every(error => error instanceof Error)).toBe(true)
   h.handle((m, p) => {
     if (m.method !== "session/load") return
-    p.reply(m.id, { sessionId: m.params.sessionId, modes: { currentModeId: h.client.getAgentName() }, models: { currentModelId: "model", availableModels: [] } })
+    p.reply(m.id, { sessionId: m.params.sessionId, modes: { currentModeId: h.client.getAgentName(), availableModes: [p.mode] }, models: { currentModelId: "model", availableModels: [] } })
     return true
   })
   for (const id of ["A", "B"]) {

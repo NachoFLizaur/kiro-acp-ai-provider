@@ -4,6 +4,7 @@ import { join } from "node:path"
 import * as os from "node:os"
 import * as childProcess from "node:child_process"
 import { verifyAuth, verifyAuthAsync, resetAuthCache, type AuthStatus } from "../src/kiro-auth"
+import { bin as kiroTestBin } from "./setup-kiro-path"
 
 // ---------------------------------------------------------------------------
 // verifyAuth() detection rule: `kiro-cli whoami --format json` is the sole auth
@@ -157,17 +158,20 @@ describe("verifyAuth: whoami --format json detection rule", () => {
     const calls: RecordedExecFileCall[] = []
     spies.push(mockKiroCli({ whoami: WHOAMI_LOGGED_IN }, calls))
     const original = Object.getOwnPropertyDescriptor(process, "platform")!
+    const oldPath = process.env.PATH, oldExt = process.env.PATHEXT
+    process.env.PATH = kiroTestBin; process.env.PATHEXT = ".CMD"
     Object.defineProperty(process, "platform", { value: "win32" })
     try {
       verifyAuth()
     } finally {
       Object.defineProperty(process, "platform", original) // restore even on failure
+      process.env.PATH = oldPath; if (oldExt === undefined) delete process.env.PATHEXT; else process.env.PATHEXT = oldExt
     }
 
     expect(calls.map((call) => call.args)).toEqual([["--version"], ["whoami", "--format", "json"]])
     for (const call of calls) {
-      expect(call.file).toBe("kiro-cli")
-      expect(call.options?.shell).toBe(true)
+      expect(call.file).toEndWith('kiro-cli.cmd"')
+      expect(call.options?.shell).toMatch(/cmd\.exe$/i)
       expect(call.options?.windowsHide).toBe(true)
     }
   })
@@ -179,11 +183,10 @@ describe("verifyAuth: whoami --format json detection rule", () => {
 
     verifyAuth()
 
-    const expectedShell = process.platform === "win32"
     expect(calls.map((call) => call.args)).toEqual([["--version"], ["whoami", "--format", "json"]])
     for (const call of calls) {
-      expect(call.file).toBe("kiro-cli")
-      expect(call.options?.shell).toBe(expectedShell)
+      expect(call.file).toContain("kiro-cli")
+      expect(call.options?.shell === false).toBe(!/\.(?:cmd|bat)"$/i.test(call.file))
       expect(call.options?.windowsHide).toBe(true)
     }
   })
@@ -847,18 +850,21 @@ describe("verifyAuthAsync: async probe, shared memo, coalescing", () => {
     mockHome()
     const { calls } = mockAsync({ whoami: WHOAMI_LOGGED_IN })
     const original = Object.getOwnPropertyDescriptor(process, "platform")!
+    const oldPath = process.env.PATH, oldExt = process.env.PATHEXT
+    process.env.PATH = kiroTestBin; process.env.PATHEXT = ".CMD"
     Object.defineProperty(process, "platform", { value: "win32" })
     try {
       await verifyAuthAsync()
     } finally {
       Object.defineProperty(process, "platform", original) // restore even on failure
+      process.env.PATH = oldPath; if (oldExt === undefined) delete process.env.PATHEXT; else process.env.PATHEXT = oldExt
     }
 
     expect(calls.length).toBe(2)
     expect(calls.map((call) => call.args)).toEqual([["--version"], ["whoami", "--format", "json"]])
     for (const call of calls) {
-      expect(call.file).toBe("kiro-cli")
-      expect(call.options?.shell).toBe(true)
+      expect(call.file).toEndWith('kiro-cli.cmd"')
+      expect(call.options?.shell).toMatch(/cmd\.exe$/i)
       expect(call.options?.windowsHide).toBe(true)
     }
   })
@@ -870,11 +876,10 @@ describe("verifyAuthAsync: async probe, shared memo, coalescing", () => {
 
     await verifyAuthAsync()
 
-    const expectedShell = process.platform === "win32"
     expect(calls.length).toBe(2)
     expect(calls.map((call) => call.args)).toEqual([["--version"], ["whoami", "--format", "json"]])
     for (const call of calls) {
-      expect(call.options?.shell).toBe(expectedShell)
+      expect(call.options?.shell === false).toBe(!/\.(?:cmd|bat)"$/i.test(call.file))
       expect(call.options?.windowsHide).toBe(true)
     }
   })

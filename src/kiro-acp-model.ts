@@ -13,9 +13,9 @@ import type {
   LanguageModelV3Prompt,
   SharedV3ProviderMetadata,
 } from "@ai-sdk/provider"
-import { appendFileSync, readFileSync, writeFileSync, unlinkSync, renameSync } from "node:fs"
+import { appendFileSync, readFileSync, unlinkSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
-import { KiroACPError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
+import { KiroACPError, KiroACPConnectionError, KIRO_NOT_LOGGED_IN_REASON, KIRO_TOOLS_REQUIRE_AGENT_REASON, NOT_LOGGED_IN_MESSAGE, type ACPClient, type ACPSession, type SessionUpdate, type ContentBlock, type SessionMetadata } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
 import { persistSession, loadPersistedSession, clearPersistedSession } from "./session-storage"
@@ -28,6 +28,7 @@ import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
 import { subClientsChanged } from "./subclient-lifecycle"
+import { writeTrackedToolsFile } from "./client-tools"
 import { consumeLostPrompt, hasLostProcess } from "./client-failure"
 import { clientEnvironment } from "./client-environment"
 
@@ -949,7 +950,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private async acquireSession(
     tools?: Array<LanguageModelV3FunctionTool | LanguageModelV3ProviderTool>,
     affinityId?: string,
-  ): Promise<{ session: ACPSession; created: boolean }> {
+  ): Promise<{ session: ACPSession; created: boolean; replacedSessionId?: string }> {
     // Write tools BEFORE creating the session so the MCP bridge
     // has them from the very first `tools/list` query.
     let toolsFilePath: string | undefined
@@ -976,38 +977,50 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // `affinityId` is the value captured from THIS request's headers. It must not be
     // re-read from `this.currentAffinityId` after an await: another concurrent
     // doStream() on the same model instance may have overwritten that field.
-    if (affinityId) {
-      if (this.config.sessionId) {
-        try {
-          const loaded = await this.client.loadSession(this.config.sessionId, toolsFilePath)
-          const sessionId = loaded.sessionId || this.config.sessionId
-          if (!loaded.sessionId) loaded.sessionId = sessionId
-          await this.ensureSessionMode(loaded)
-          if (toolsFilePath) {
-            this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames })
-          }
-          persistSession(this.client.getCwd(), sessionId, affinityId)
-          return { session: loaded, created: false }
-        } catch (err) {
-          // Fall through to persisted session or create new
+    let replacedSessionId: string | undefined
+    const agentName = this.client.getAgentName()
+    // An explicit id is the caller's resume request, not a hint dependent on
+    // our optional mapping. Runtime profile proof still applies to every load.
+    if (this.config.sessionId) {
+      try {
+        const loaded = await this.client.loadSession(this.config.sessionId, toolsFilePath)
+        const sessionId = loaded.sessionId || this.config.sessionId
+        if (!loaded.sessionId) loaded.sessionId = sessionId
+        if (toolsFilePath) this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames })
+        persistSession(this.client.getCwd(), sessionId, affinityId, agentName)
+        return { session: loaded, created: false }
+      } catch (err) {
+        // Only an isolation refusal permits replacing the explicit session.
+        // Database, protocol and transport failures retain their original error.
+        if (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation") throw err
+        replacedSessionId = this.config.sessionId
+        await this.client.stop()
+        if (toolsFilePath && tools) toolNames = this.writeToolsToFile(toolsFilePath, tools)
+        await this.ensureClient(toolsFilePath)
+        if (toolsFilePath) {
+          this.ensureIpcPortInToolsFile(toolsFilePath)
+          if (tools) this.ensureToolsFileReady(toolsFilePath, tools)
         }
       }
-
+    } else if (affinityId) {
       const persisted = loadPersistedSession(this.client.getCwd(), affinityId)
-      if (persisted) {
+      const compatible = !agentName || persisted?.agentName === agentName
+      if (!compatible) replacedSessionId = persisted?.kiroSessionId
+
+      if (persisted && compatible) {
         try {
           const session = await this.client.loadSession(persisted.kiroSessionId, toolsFilePath)
           const sessionId = session.sessionId || persisted.kiroSessionId
           if (!session.sessionId) session.sessionId = sessionId
           if (session) {
-            await this.ensureSessionMode(session)
             if (toolsFilePath) {
               this.sessionToolsFiles.set(sessionId, { filePath: toolsFilePath, toolNames })
             }
-            persistSession(this.client.getCwd(), sessionId, affinityId)
+            persistSession(this.client.getCwd(), sessionId, affinityId, agentName)
             return { session, created: false }
           }
         } catch (err: unknown) {
+          if (err instanceof KiroACPConnectionError && err.reason === "agent-isolation") throw err
           // Fall through to create new session
         }
       }
@@ -1016,7 +1029,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const session = toolsFilePath
       ? await this.client.createSessionWithToolsPath(toolsFilePath)
       : await this.client.createSession()
-    await this.ensureSessionMode(session)
 
     // Without an agent there is no generated agent config or MCP bridge to wait for.
     if (toolsFilePath && toolNames && this.client.getAgentName()) {
@@ -1028,36 +1040,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     if (affinityId) {
-      persistSession(this.client.getCwd(), session.sessionId, affinityId)
+      persistSession(this.client.getCwd(), session.sessionId, affinityId, this.client.getAgentName())
     }
 
-    return { session, created: true }
+    return { session, created: true, replacedSessionId }
   }
 
   // Only the saved mapping's current session may refresh it; others just drop their tools file
   private cleanupAfterStream(sessionId: string, affinityId: string | undefined): void {
     if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) {
-      persistSession(this.client.getCwd(), sessionId, affinityId)
+      persistSession(this.client.getCwd(), sessionId, affinityId, this.client.getAgentName())
     } else {
       this.cleanupSessionToolsFile(sessionId)
-    }
-  }
-
-  /**
-   * Ensure a session uses the correct agent mode.
-   *
-   * Only the first session inherits the `--agent` flag's mode.
-   * Subsequent sessions default to `kiro_default`, so we explicitly
-   * set the mode after creation/loading.
-   */
-  private async ensureSessionMode(session: ACPSession): Promise<void> {
-    const agentName = this.client.getAgentName()
-    if (!agentName) return
-
-    if (session.modes.currentModeId !== agentName) {
-      await this.client.setMode(session.sessionId, agentName)
-      session.modes.currentModeId = agentName
-      await this.client.waitForToolsReady({ timeoutMs: 5000 })
     }
   }
 
@@ -1179,9 +1173,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       ...(ipcPort != null ? { ipcPort } : {}),
       ...(ipcSecret ? { ipcSecret } : {}),
     }
-    const tmpPath = `${toolsFilePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-    writeFileSync(tmpPath, JSON.stringify(toolsData, null, 2), { mode: 0o600 })
-    renameSync(tmpPath, toolsFilePath)
+    writeTrackedToolsFile(this.client, toolsFilePath, JSON.stringify(toolsData, null, 2))
     return toolNames
   }
 
@@ -1201,9 +1193,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
       parsed.ipcPort = ipcPort
       if (ipcSecret) parsed.ipcSecret = ipcSecret
-      const tmpPath = `${toolsFilePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-      writeFileSync(tmpPath, JSON.stringify(parsed, null, 2), { mode: 0o600 })
-      renameSync(tmpPath, toolsFilePath)
+      writeTrackedToolsFile(this.client, toolsFilePath, JSON.stringify(parsed, null, 2))
     } catch {
       // File doesn't exist or is invalid — will be written on next writeToolsToFile()
     }
@@ -2505,8 +2495,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const sessionAffinity = affinityFromOptions(options)
-    const { session, created } = await this.acquireSession(options.tools, sessionAffinity)
-    const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) || (created && restartingProcess)
+    const { session, created, replacedSessionId } = await this.acquireSession(options.tools, sessionAffinity)
+    const recoveringCrash = consumeLostPrompt(this.client, session.sessionId) ||
+      (!!replacedSessionId && consumeLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
     if (beside) this.sideSessions.add(session.sessionId)
     await this.ensureModel(session)
     await this.ensureEffort(session, this.resolveRequestedEffort(options))

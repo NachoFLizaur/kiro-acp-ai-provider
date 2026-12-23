@@ -12,6 +12,7 @@ import {
 import { resetAuthCache } from "../src/kiro-auth"
 import { generateAgentConfig, writeAgentConfig, agentConfigPath, type AgentConfigOptions } from "../src/agent-config"
 import { createIPCServer } from "../src/ipc-server"
+import { createPrivateAgent } from "../src/private-agent"
 import * as childProcess from "node:child_process"
 import type { ChildProcess } from "node:child_process"
 import { EventEmitter } from "node:events"
@@ -20,6 +21,7 @@ import { createInterface } from "node:readline"
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { bin as kiroTestBin } from "./setup-kiro-path"
 
 // ---------------------------------------------------------------------------
 // We can't easily spawn a real kiro-cli in tests, so we test the internal
@@ -1327,7 +1329,7 @@ type FakeProcess = EventEmitter & {
   requests: Array<{ method?: string; params?: Record<string, unknown> }>
 }
 
-function fakeKiroProcess(): FakeProcess {
+function fakeKiroProcess(agent = "agent", description?: string): FakeProcess {
   const proc = new EventEmitter() as FakeProcess
   proc.stdin = new PassThrough()
   proc.stdout = new PassThrough()
@@ -1335,7 +1337,7 @@ function fakeKiroProcess(): FakeProcess {
   proc.pid = 4242
   proc.requests = []
   proc.kill = mock(() => {
-    setImmediate(() => proc.emit("exit", null, "SIGTERM"))
+    setImmediate(() => { proc.emit("exit", null, "SIGTERM"); proc.emit("close", null, "SIGTERM") })
     return true
   })
   let sessionCounter = 0
@@ -1350,7 +1352,7 @@ function fakeKiroProcess(): FakeProcess {
           id: msg.id,
           result: {
             sessionId: `sess-${++sessionCounter}`,
-            modes: { currentModeId: "agent", availableModes: [] },
+            modes: { currentModeId: agent, availableModes: [{ id: agent, name: agent, description }] },
             models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
           },
         }) + "\n",
@@ -1359,7 +1361,7 @@ function fakeKiroProcess(): FakeProcess {
     if (msg.method === "session/load") {
       // Omit sessionId by default; one fixture exercises a renamed session.
       const result: Record<string, unknown> = {
-        modes: { currentModeId: "agent", availableModes: [] },
+        modes: { currentModeId: agent, availableModes: [{ id: agent, name: agent, description }] },
         models: { currentModelId: "claude-sonnet-4.6", availableModels: [] },
       }
       if (msg.params?.sessionId === "sess-rename") result.sessionId = "sess-renamed"
@@ -1375,7 +1377,7 @@ function fakeKiroProcess(): FakeProcess {
       )
     }
   })
-  proc.stdin.on("finish", () => setImmediate(() => proc.emit("exit", 0, null)))
+  proc.stdin.on("finish", () => setImmediate(() => { proc.emit("exit", 0, null); proc.emit("close", 0, null) }))
   return proc
 }
 
@@ -1415,7 +1417,10 @@ function installChildProcessSpies(params: { execDelayMs?: number; execFails?: ()
   ) => {
     spawnCalls.push({ file, args, options })
     events.push("spawn")
-    const proc = fakeKiroProcess()
+    const agent = args.includes("--agent") ? args[args.indexOf("--agent") + 1] : undefined
+    const env = options.env as NodeJS.ProcessEnv | undefined
+    const description = agent && env?.KIRO_AGENT_CONFIG_DIR ? JSON.parse(readFileSync(join(env.KIRO_AGENT_CONFIG_DIR, `${agent}.json`), "utf8")).description : undefined
+    const proc = fakeKiroProcess(agent, description)
     processes.push(proc)
     return proc as unknown as ChildProcess
   }) as unknown as typeof childProcess.spawn)
@@ -1590,6 +1595,8 @@ describe("ACPClient start() process calls", () => {
     // Arrange
     spies = installChildProcessSpies()
     const originalPlatform = process.platform
+    const oldPath = process.env.PATH, oldExt = process.env.PATHEXT
+    process.env.PATH = kiroTestBin; process.env.PATHEXT = ".CMD"
     Object.defineProperty(process, "platform", { value: "win32", configurable: true })
     try {
       const client = new ACPClient({ cwd: makeCwd() })
@@ -1599,10 +1606,11 @@ describe("ACPClient start() process calls", () => {
       await client.stop()
     } finally {
       Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true })
+      process.env.PATH = oldPath; if (oldExt === undefined) delete process.env.PATHEXT; else process.env.PATHEXT = oldExt
     }
 
     // Assert
-    expect(spies.spawnCalls[0].options.shell).toBe(true)
+    expect(spies.spawnCalls[0].options.shell).toMatch(/cmd\.exe$/i)
     expect(spies.spawnCalls[0].options.windowsHide).toBe(true)
   })
 
@@ -1613,8 +1621,7 @@ describe("ACPClient start() process calls", () => {
     await client.start()
     await client.stop()
 
-    const expectedShell = process.platform === "win32"
-    expect(spies.spawnCalls[0].options.shell).toBe(expectedShell)
+    expect(spies.spawnCalls[0].options.shell === false).toBe(!/\.(?:cmd|bat)"$/i.test(spies.spawnCalls[0].file))
     expect(spies.spawnCalls[0].options.windowsHide).toBe(true)
   })
 })
@@ -1674,8 +1681,8 @@ describe("ACPClient stop() - resource teardown", () => {
       (error: unknown) => ({ settled: "rejected" as const, error }),
     )
 
-    const configPath = writeAgentConfig(cwd, "opencode", { name: "opencode" }, internals.instanceId)
-    internals.agentConfigPath = configPath
+    internals.privateAgent = createPrivateAgent({ name: "opencode" }, cwd)
+    const configPath = internals.privateAgent.path
 
     return { ipcServer, toolsFile, sessionToolsFile, pendingOutcome, configPath }
   }
@@ -1738,7 +1745,7 @@ describe("ACPClient stop() - resource teardown", () => {
     ;(client as any).resolvedBridgePath = join(cwd, "mcp-bridge.mjs")
 
     await client.start()
-    const configPath = agentConfigPath(cwd, "opencode", (client as any).instanceId)
+    const configPath = (client as any).privateAgent.path
     expect(existsSync(configPath)).toBe(true)
     expect(spies.spawnCalls[0].args).toContain("--agent")
 
@@ -1762,7 +1769,7 @@ describe("ACPClient stop() - resource teardown", () => {
     expect((await live.pendingOutcome).settled).toBe("rejected")
 
     // Files another client could have written at the same paths afterwards
-    writeFileSync(live.configPath, "{}")
+    const replacement = createPrivateAgent({ name: "opencode" }, cwd)
     writeFileSync(live.toolsFile, "{}")
 
     // Act
@@ -1770,7 +1777,8 @@ describe("ACPClient stop() - resource teardown", () => {
 
     // Assert: second stop() resolves and does not repeat any effect
     expect(ipcStop).toHaveBeenCalledTimes(1)
-    expect(existsSync(live.configPath)).toBe(true)
+    expect(existsSync(replacement.path)).toBe(true)
+    replacement.cleanup()
     expect(existsSync(live.toolsFile)).toBe(true)
   })
 
@@ -2328,7 +2336,7 @@ describe("per-session MCP servers", () => {
     await client.createSessionWithToolsPath(toolsA)
     await client.createSessionWithToolsPath(toolsB)
 
-    const agentsDir = join(cwd, ".kiro", "agents")
+    const agentsDir = (client as any).privateAgent.agentsDirectory
     const files = readdirSync(agentsDir).filter((f) => f.endsWith(".json"))
     expect(files.length).toBeGreaterThan(0)
     const config = JSON.parse(readFileSync(join(agentsDir, files[0]), "utf-8")) as Record<string, unknown>

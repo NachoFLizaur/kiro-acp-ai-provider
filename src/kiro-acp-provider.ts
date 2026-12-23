@@ -15,6 +15,7 @@ export interface KiroACPProviderSettings {
   cwd?: string
   model?: string
   agent?: string
+  /** Adds blanket CLI trust only for agentless sessions; ignored with an agent. */
   trustAllTools?: boolean
   agentPrompt?: string
   onPermission?: (request: PermissionRequest) => PermissionDecision

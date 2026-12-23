@@ -40,6 +40,7 @@ function temporaryRoots(root: string) {
   const temp = spyOn(os, "tmpdir").mockReturnValue(environmentTemp)
   const original = fs.realpathSync
   const realpath = spyOn(fs, "realpathSync").mockImplementation((entry, ...args) => String(entry) === "/tmp" ? original(systemTemp, ...args) : original(entry, ...args))
+  Object.assign(realpath, { native: original.native })
   cleanups.push(() => { temp.mockRestore(); realpath.mockRestore() })
   return { environmentTemp, systemTemp }
 }
@@ -438,7 +439,7 @@ test("stopping clears a temporary bridge and a later entry re-extracts", async (
   const spawn = spyOn(childProcess, "spawn").mockImplementation(() => {
     const proc = new EventEmitter() as any
     proc.stdin = new PassThrough(); proc.stdout = new PassThrough(); proc.stderr = new PassThrough()
-    proc.stdin.on("finish", () => queueMicrotask(() => proc.emit("exit", 0, null)))
+    proc.stdin.on("finish", () => queueMicrotask(() => { proc.emit("exit", 0, null); proc.emit("close", 0, null) }))
     proc.stdin.on("data", (chunk: Buffer) => {
       const request = JSON.parse(chunk.toString())
       proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { agentInfo: { name: "kiro-cli", version: "3.10.2" } } }) + "\n")
@@ -474,6 +475,7 @@ test.skipIf(process.platform === "win32")("uses the system temp candidate when t
   const temp = spyOn(os, "tmpdir").mockReturnValue(environmentTemp)
   const original = fs.realpathSync
   const realpath = spyOn(fs, "realpathSync").mockImplementation((entry, ...args) => String(entry) === "/tmp" ? original(systemTemp, ...args) : original(entry, ...args))
+  Object.assign(realpath, { native: original.native })
   cleanups.push(() => { temp.mockRestore(); realpath.mockRestore() })
   const result = client.resolveBridgePath()
   expect(result.startsWith(fs.realpathSync(systemTemp))).toBe(true)
@@ -488,6 +490,7 @@ test("names every attempted path and failed check when no location passes", asyn
   const temp = spyOn(os, "tmpdir").mockReturnValue(environmentTemp)
   const original = fs.realpathSync
   const realpath = spyOn(fs, "realpathSync").mockImplementation((entry, ...args) => String(entry) === "/tmp" ? original(systemTemp, ...args) : original(entry, ...args))
+  Object.assign(realpath, { native: original.native })
   const inspect = fs.lstatSync
   const lstat = spyOn(fs, "lstatSync").mockImplementation((entry, ...args) => {
     const info = inspect(entry, ...args)
