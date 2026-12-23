@@ -206,3 +206,78 @@ for (const engine of engines) {
     } finally { await h.dispose() }
   }, 15_000)
 }
+
+// A fork made while a tool runs copies the unfinished call, which the host closes with an error.
+const copied = (id: string, history: any[], text: string) => [...history, assistant(call(id)), result(id, "Tool execution interrupted", "read", "error-text"), user(text)]
+const early = copied("c1", task, "fork question"), answered = [...early, assistant(call("f1")), result("f1")]
+const both = copied("f1", early, "second fork"), after = [...both, assistant(call("g1")), result("g1")]
+const within = (answer: Promise<any>) => Promise.race([answer, Bun.sleep(3000).then(() => ({ result: "not delivered" }))])
+
+for (const engine of engines) {
+  const finish = async (h: Awaited<ReturnType<typeof openTurns>>, open: Awaited<ReturnType<typeof h.askForTool>>, history: any[], id: string, headers = main) => {
+    const count = h.prompts.length, answer = h.send(history, { headers })
+    expect((await within(open.answer)).result).toBe(`output of ${id}`)
+    open.prompt.say(`${id} done`); open.prompt.end(); await answer.done
+    expect(answer.shown).toBe(`${id} done stop`)
+    expect(h.prompts.length).toBe(count)
+    const next = await h.ask([...history, assistant(`${id} done`), user("next")], "ok", { headers })
+    expect([next.session, next.text]).toEqual([open.prompt.session, "next"])
+  }
+
+  for (const state of ["is prepared", "waits for its own tool", "works with its own result"])
+    test(`${engine}: a source gets its result while a fork that copied the open call ${state}`, async () => {
+      const h = await openTurns(engine)
+      let release = () => {}
+      try {
+        await h.ask(one, "answer one")
+        const source = await h.askForTool(task, "c1")
+        if (state === "is prepared") {
+          const setup = h.holdSetup()
+          release = setup.release
+          const waiting = h.send(early, { headers: fork })
+          await setup.entered()
+          const answer = h.send(used)
+          expect((await within(source.answer)).result).toBe("output of c1")
+          source.prompt.say("c1 done"); source.prompt.end(); await answer.done
+          expect(answer.shown).toBe("c1 done stop")
+          release()
+          const forkPrompt = await h.arrived(3)
+          forkPrompt.say("fork answer"); forkPrompt.end(); await waiting.done
+          expect(waiting.shown).toBe("fork answer stop")
+          const more = await h.ask([...used, assistant("c1 done"), user("next")], "ok")
+          expect([more.session, more.text]).toEqual([source.prompt.session, "next"])
+        } else {
+          const working = await h.askForTool(early, "f1", { headers: fork })
+          if (state === "works with its own result") {
+            const answer = h.send(answered, { headers: fork })
+            expect((await within(working.answer)).result).toBe("output of f1")
+            working.prompt.say("fork"); await Bun.sleep(5)
+            await finish(h, source, used, "c1")
+            working.prompt.say("answer"); working.prompt.end(); await answer.done
+            expect(answer.shown).toBe("fork answer stop")
+          } else {
+            await finish(h, source, used, "c1")
+            await finish(h, working, answered, "f1", fork)
+          }
+        }
+        expect([h.steered, h.cancelled]).toEqual([[], []])
+      } finally { release(); await h.dispose() }
+    }, 15_000)
+
+  test(`${engine}: a source and its fork get their results while a fork of the fork works`, async () => {
+    const h = await openTurns(engine)
+    try {
+      await h.ask(one, "answer one")
+      const source = await h.askForTool(task, "c1"), direct = await h.askForTool(early, "f1", { headers: fork })
+      const deep = await h.askForTool(both, "g1", { headers: second }), answer = h.send(after, { headers: second })
+      expect((await within(deep.answer)).result).toBe("output of g1")
+      deep.prompt.say("deep"); await Bun.sleep(5)
+      await finish(h, direct, answered, "f1", fork)
+      await finish(h, source, used, "c1")
+      deep.prompt.say("answer"); deep.prompt.end(); await answer.done
+      expect(answer.shown).toBe("deep answer stop")
+      expect(h.sessions()).toBe("AABCBA")
+      expect([h.steered, h.cancelled]).toEqual([[], []])
+    } finally { await h.dispose() }
+  }, 15_000)
+}

@@ -2179,7 +2179,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const models = clients.flatMap(client => [...turnHolders.get(client) ?? []])
     const results = models.length ? this.extractToolResults(options.prompt) : []
     const starting = [...this.config.turns?.starting ?? []].flatMap(([signal, other]) => other.key === key && !signal.aborted ? [other] : [])
-    const open = models.flatMap(model => [...model.pendingTurns.values()]).filter(turn => !turn.settled)
+    const host = hostSessionFromOptions(options)
+    // The history of a fork also names calls that its source still waits for.
+    const open = models.flatMap(model => [...model.pendingTurns.values()]).filter(turn => !turn.settled &&
+      (host || turn.hostSessionId ? turn.hostSessionId === host : (turn.conversationAffinity ?? turn.affinityId) === key))
     for (const { brought = [] } of [...starting, ...open]) for (const id of brought) options[answeredCalls]?.add(id)
     const own = models.flatMap(model => model.findPendingTurnForResults(results, options)?.state ?? [])[0]
     if (own) return { own, running: true, calls: [] }
