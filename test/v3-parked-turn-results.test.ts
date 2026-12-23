@@ -88,7 +88,7 @@ test("a result with an image reaches Kiro with the image after another request",
   } finally { await h.dispose() }
 })
 
-const label = "Earlier conversation that needs no action"
+const label = "Earlier turns of this conversation, answered by another assistant"
 
 for (const steered of [false, true]) test(`a result that a side session answered is no task for the main session, new text=${steered}`, async () => {
   const h = await ended(), headers = { "x-session-affinity": "conversation", "x-opencode-session-id": "host" }
