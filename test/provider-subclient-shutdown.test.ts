@@ -77,7 +77,7 @@ test("provider shutdown also awaits a child whose idle stop is in flight", async
   let release!: () => void
   const stopping = new Promise<void>(resolve => { release = resolve })
   const client = { toolTimeLimits: { holdMs: 1 }, getIPCServer: () => null, stop: () => stopping }
-  const entry = { client, model: { pendingTurns: new Map(), config: {} }, timer: null, openStreams: 0 }
+  const entry = { client, model: { pendingTurns: new Map(), parkedTurns: new Map(), config: {} }, timer: null, openStreams: 0 }
   const shared = spyOn(provider.getClient(), "stop").mockResolvedValue()
   try {
     Reflect.get(model, "subClients").set("child", entry); subClientsChanged(model, true)
@@ -96,7 +96,7 @@ test("a failing child stop cannot prevent another child from being stopped", asy
   const stopped: string[] = []
   const children = Reflect.get(model, "subClients") as Map<string, unknown>
   for (const id of ["failing", "healthy"]) children.set(id, { timer: null,
-    model: { pendingTurns: new Map() }, client: { getIPCServer: () => null, async stop() { stopped.push(id); if (id === "failing") throw new Error("stop failed") } } })
+    model: { pendingTurns: new Map(), parkedTurns: new Map() }, client: { getIPCServer: () => null, async stop() { stopped.push(id); if (id === "failing") throw new Error("stop failed") } } })
   subClientsChanged(model, true)
   await provider.shutdown()
   expect(stopped).toEqual(["failing", "healthy"])
