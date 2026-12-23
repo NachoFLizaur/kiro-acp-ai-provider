@@ -3577,6 +3577,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             this.cleanupAfterStream(sessionId, affinityId)
             return
           }
+          // Calls still being collected open a turn whose prompt has already ended.
+          const flushed = bufferedToolCalls.length > 0 && !promptAbort.signal.aborted ? flushToolCalls() : undefined
           if (streamClosed) {
             const turn = this.pendingTurns.get(sessionId)
             let retained = false
@@ -3598,6 +3600,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               this.config.turns?.release(promptAbort)
             }
             clearStallTimer()
+            await flushed
             return
           }
           this.config.turns?.release(promptAbort)

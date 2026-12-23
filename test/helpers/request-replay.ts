@@ -10,7 +10,9 @@ import { v3ConfigOptions, v3Harness, type FakeACPProcess } from "../v3-fixtures"
 export type KiroEvent =
   | { text: string }
   | { reasoning: string }
-  | { calls: Array<{ id: string; name: string; input?: Record<string, unknown> }> }
+  /** `collecting` leaves out the usage report with which Kiro 3 closes a group of calls. */
+  | { calls: Array<{ id: string; name: string; input?: Record<string, unknown> }>; collecting?: boolean }
+  | { pause: number }
   | { stop: string }
   | { error: string }
 
@@ -96,13 +98,13 @@ export async function replayRequests(
   })
   const update = (turn: OpenPrompt, value: unknown) =>
     turn.process.notify("session/update", { sessionId: turn.session, update: value })
-  const call = (turn: OpenPrompt, calls: Extract<KiroEvent, { calls: unknown }>["calls"]) => {
+  const call = (turn: OpenPrompt, { calls, collecting }: Extract<KiroEvent, { calls: unknown }>) => {
     const file = JSON.parse(readFileSync(turn.tools!, "utf8"))
     const serverName = turn.process.loaded.get(turn.session)![0].name
     if (engine === "v3") {
       for (const { id, name, input = {} } of calls)
         update(turn, { sessionUpdate: "tool_call", toolCallId: `kiro-${id}`, toolName: name, rawInput: input, _meta: { kiro: { serverName } } })
-      update(turn, { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } })
+      if (!collecting) update(turn, { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } })
     }
     turn.ready = false
     turn.answered = Promise.all(calls.map(({ id, name, input = {} }) => fetch(`http://127.0.0.1:${file.ipcPort}/tool/pending`, {
@@ -113,13 +115,14 @@ export async function replayRequests(
     pending.push(turn.answered)
     void turn.answered.then(() => { turn.ready = true; wake() })
   }
-  const play = (turn: OpenPrompt, events: KiroEvent[], held: boolean) => {
+  const play = async (turn: OpenPrompt, events: KiroEvent[], held: boolean) => {
     let last: KiroEvent | undefined
     for (const event of events) {
       last = event
       if ("text" in event) update(turn, { sessionUpdate: "agent_message_chunk", content: { text: event.text } })
       if ("reasoning" in event) update(turn, { sessionUpdate: "agent_thought_chunk", content: { text: event.reasoning } })
-      if ("calls" in event) call(turn, event.calls)
+      if ("calls" in event) call(turn, event)
+      if ("pause" in event) await new Promise(resolve => setTimeout(resolve, event.pause))
       if ("stop" in event) end(turn, () => turn.process.reply(turn.id, { stopReason: event.stop }))
       if ("error" in event) end(turn, () => turn.process.error(turn.id, -32000, event.error))
     }
@@ -142,7 +145,7 @@ export async function replayRequests(
         arrived = undefined
         const injected = (direct ? [...models.values()].at(-1) : provider).injectContext(step.injectContext)
         while (!arrived) await new Promise<void>(resolve => { wake = resolve })
-        play(arrived, [], false)
+        await play(arrived, [], false)
         await injected
       }
       if (!step.prompt) continue
@@ -165,7 +168,7 @@ export async function replayRequests(
       const waiting = [...open].filter(item => !item.ready)
       while (!finished && !(turn = arrived ?? waiting.find(item => item.ready && !item.ended)))
         await new Promise<void>(resolve => { wake = resolve })
-      if (turn) play(turn, step.kiro ?? [], step.interrupt !== undefined)
+      if (turn) await play(turn, step.kiro ?? [], step.interrupt !== undefined)
       if (step.interrupt) {
         const last = step.kiro?.at(-1), pause = new Promise(resolve => setTimeout(resolve, last && "calls" in last ? 1000 : 20))
         await Promise.race([run, pause])
