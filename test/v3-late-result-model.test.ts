@@ -47,6 +47,16 @@ for (const parked of [false, true]) for (const extra of [false, true])
     } finally { await h.dispose() }
   })
 
+for (const parked of [false, true]) test(`usage of a late result does not name the window of the model it left, other request first=${parked}`, async () => {
+  const h = await switched(parked)
+  try {
+    Object.assign(Reflect.get(h.model, "config"), { contextWindow: 1_000_000 })
+    Object.assign(Reflect.get(h.other, "config"), { contextWindow: undefined })
+    const parts = await h.read(h.other, history)
+    expect(parts.at(-1).usage).toMatchObject({ inputTokens: { total: undefined }, raw: { contextWindow: undefined } })
+  } finally { await h.dispose() }
+})
+
 for (const parked of [false, true]) test(`a late result survives a failure under the new model, other request first=${parked}`, async () => {
   const h = await switched(parked)
   try {

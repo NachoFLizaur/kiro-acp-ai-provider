@@ -1167,15 +1167,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   // Check capacity before estimating so unknown v3 windows cannot produce input estimates.
-  private turnUsage(
-    chars: number,
-    metadata: SessionMetadata | undefined,
-    contextWindow = this.config.contextWindow
-  ): LanguageModelV3Usage {
+  private turnUsage(chars: number, metadata: SessionMetadata | undefined): LanguageModelV3Usage {
     if (!engineFor(this.client).scopedTools)
-      return estimateUsage(chars, metadata?.contextUsagePercentage, contextWindow ?? 1_000_000)
-    const configured = contextWindow !== undefined
-    const window = configured ? contextWindow : metadata?.contextWindow
+      return estimateUsage(chars, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000)
+    const configured = this.config.contextWindow !== undefined
+    const window = configured ? this.config.contextWindow : metadata?.contextWindow
     const usage = estimateUsage(chars, metadata?.contextUsagePercentage, window)
     usage.raw = {
       outputEstimated: true,
@@ -3514,7 +3510,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       writePart({
         type: "finish",
         finishReason: { unified: "tool-calls", raw: "tool_use" },
-        usage: this.turnUsage(outputCharCount, metadata, model.config.contextWindow),
+        usage: model.turnUsage(outputCharCount, metadata),
       }, true)
 
       removeAbortListener()
@@ -3842,7 +3838,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           writePart({
             type: "finish",
             finishReason: mapStopReason(result.stopReason),
-            usage: this.turnUsage(outputCharCount, metadata, model.config.contextWindow),
+            usage: model.turnUsage(outputCharCount, metadata),
             providerMetadata: {
               kiro: metadata
                 ? {
