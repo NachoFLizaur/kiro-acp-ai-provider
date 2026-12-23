@@ -37,7 +37,7 @@ function largestSeen(prompt: LanguageModelV3Prompt, marks: Array<SeenHistory | u
     .sort((a, b) => b!.count - a!.count)[0]
 }
 
-function answers(message: LanguageModelV3Prompt[number]): boolean {
+export function answers(message: LanguageModelV3Prompt[number]): boolean {
   if (message.role === "tool") return true
   return message.role === "assistant" && message.content.some(part =>
     part.type === "tool-call" || part.type === "tool-result" || part.type === "text" && part.text.trim() !== "")

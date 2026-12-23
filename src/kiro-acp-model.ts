@@ -65,7 +65,7 @@ import {
   callOwner, cancelledAlone, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
 } from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
-import { compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type SeenHistory } from "./seen-history"
+import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLocks } from "./conversation-lock"
@@ -214,6 +214,8 @@ interface PendingTurnState {
   promptAbort: AbortController
   carry: TurnCarry
   settled?: { stopReason: string; metadata?: SessionMetadata }
+  /** A session of its own was given the late results while this turn's session was busy. */
+  usedBeside?: boolean
   affinityId?: string
   hostSessionId?: string
   conversationAffinity?: string
@@ -2354,7 +2356,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               [conversationOwner]: turn.conversationAffinity,
               headers: { ...options.headers, "x-session-affinity": turn.affinityId }
             }
-            const next = trailing || unseen.length
+            const next = !this.answeredTurn(options.prompt, turn) && (trailing || unseen.length)
               ? { ...continued, prompt: [...options.prompt, lateResultsMessage(unseen)] }
               : continued
             const own = held || turn.detached && this.client.sessionUsable(turn.sessionId, "prompt") &&
@@ -2475,6 +2477,25 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     return this.startFreshPrompt(options, reset)
+  }
+
+  /** The messages from the calls of an ended turn to the answer that someone else gave to their results. */
+  private answeredTurn(prompt: LanguageModelV3Prompt, turn: PendingTurnState): { start: number; end: number } | undefined {
+    const names = (index: number, type: "tool-call" | "tool-result"): boolean => {
+      const { role, content } = prompt[index]
+      return (role === "assistant" || role === "tool") &&
+        content.some(part => part.type === type && turn.pendingToolCalls.has(part.toolCallId))
+    }
+    const start = prompt.findIndex((_, index) => names(index, "tool-call"))
+    const result = prompt.findLastIndex((_, index) => names(index, "tool-result"))
+    const answer = prompt.findIndex((message, index) => index > result && message.role === "assistant" && answers(message))
+    const isUser = (index: number) => prompt[index].role === "user" && !isToolMediaMessage(prompt, index)
+    if (start < 0 || result < start || answer < 0) return
+    // An answer behind another user message may be to that message, unless these results were used elsewhere.
+    if (!turn.usedBeside && prompt.slice(result, answer).some((_, offset) => isUser(result + offset))) return
+    const query = userQueryIndexes(prompt)[0] ?? prompt.length
+    const next = prompt.findIndex((_, index) => index > answer && isUser(index))
+    return { start, end: turn.usedBeside || next < 0 ? query : next }
   }
 
   // Media after the last tool message is already part of the next query.
@@ -4160,7 +4181,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const compared = created || reset
         ? undefined
         : this.compareSeen(session.sessionId, sessionAffinity, options.prompt)
-      const missed = compared?.missed
+      const late = (options as InternalCallOptions)[lateTurn]
+      const answered = late && !created && !reset ? this.answeredTurn(options.prompt, late) : undefined
+      const missed = answered ? {
+        start: Math.min(answered.start, compared?.missed?.start ?? answered.start),
+        end: Math.max(answered.end, compared?.missed?.end ?? 0)
+      } : compared?.missed
       let told = false
       const hasHistory = (reset || created || unmatched && (recoveringCrash || unanswered.length > 0)) &&
         hasReplayableHistory(options.prompt)
@@ -4245,7 +4271,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const promptAbort = new AbortController()
       if (hasHistory && lostResults.length > 0) this.cancellableReplays.add(promptAbort)
 
-      const late = (options as InternalCallOptions)[lateTurn]
       const written = late?.carry
       // What Kiro wrote after the calls is shown before the answer to their results.
       if (late) late.carry = { events: [], chars: 0 }
@@ -4329,6 +4354,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
       }
       if (sent && late && detached === !!late.detached) this.dropParkedTurn(late)
+      else if (sent && late) late.usedBeside = true
       const replayed = replayLostTurns(
         this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
       // The client clears the marker of the session it prompts; one that was replaced is cleared here.

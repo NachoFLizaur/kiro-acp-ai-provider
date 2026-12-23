@@ -87,3 +87,62 @@ test("a result with an image reaches Kiro with the image after another request",
     expect(h.prompts[2].prompt.filter((block: any) => block.type === "image")).toHaveLength(1)
   } finally { await h.dispose() }
 })
+
+const label = "Earlier conversation that needs no action"
+
+for (const steered of [false, true]) test(`a result that a side session answered is no task for the main session, new text=${steered}`, async () => {
+  const h = await ended(), headers = { "x-session-affinity": "conversation", "x-opencode-session-id": "host" }
+  let finish = () => {}
+  h.next((message, process) => {
+    const end = () => process.reply(message.id, { stopReason: "end_turn" })
+    if (h.prompts.length === 2) finish = end
+    else end()
+  })
+  try {
+    await h.model.doStream({ tools, headers, prompt: [user("task"), user("open request")] })
+    const history = [user("task"), calls("c1"), R, ...(steered ? [user("and this")] : [])]
+    await h.send(history)
+    expect(h.prompts[2].sessionId).not.toBe(h.prompts[1].sessionId)
+    expect(texts(h)[2]).toContain("HOST_RESULT")
+    finish(); await tick()
+    const answered = [...history, assistant("handled the result"), user("new question")]
+    await h.send(answered)
+    expect(h.prompts[3].sessionId).toBe(h.prompts[1].sessionId)
+    expect(texts(h)[3]).toStartWith(`<context>\n${label}`)
+    expect(texts(h)[3]).toEndWith("Act only on what follows.\n\nnew question")
+    expect(texts(h)[3]).toContain("HOST_RESULT")
+    expect(texts(h)[3]).toContain("Assistant: handled the result")
+    expect(texts(h)[3]).not.toContain("Continue the task")
+    await h.send([...answered, assistant("ok"), user("last")])
+    expect(texts(h)[4]).toBe("last")
+  } finally { finish(); await h.dispose() }
+})
+
+test("a late result that another model answered is told as earlier conversation", async () => {
+  const h = await ended()
+  try {
+    await h.send([user("task"), calls("c1"), R, assistant("another model answered"), user("new question")])
+    expect(texts(h)[1]).toStartWith(`<context>\n${label}`)
+    expect(texts(h)[1]).toContain("HOST_RESULT")
+    expect(texts(h)[1]).toEndWith("Act only on what follows.\n\nnew question")
+  } finally { await h.dispose() }
+})
+
+test("a late result without an answer stays a task after a side session failed", async () => {
+  const h = await ended(), headers = { "x-session-affinity": "conversation", "x-opencode-session-id": "host" }
+  let finish = () => {}
+  h.next((message, process) => {
+    if (h.prompts.length === 2) finish = () => process.reply(message.id, { stopReason: "end_turn" })
+    else if (h.prompts.length === 3) process.error(message.id, -32603, "overloaded")
+    else process.reply(message.id, { stopReason: "end_turn" })
+  })
+  try {
+    await h.model.doStream({ tools, headers, prompt: [user("task"), user("open request")] })
+    const history = [user("task"), calls("c1"), R]
+    await h.send(history)
+    finish(); await tick()
+    await h.send([...history, assistant(""), user("new question")])
+    expect(texts(h)[3]).toContain("HOST_RESULT")
+    expect(texts(h)[3]).toContain("Continue the task you were working on")
+  } finally { finish(); await h.dispose() }
+})
