@@ -202,6 +202,7 @@ interface PendingCallEntry {
 const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
 const MAX_BODY_INTAKE = 64 * 1024 * 1024
 const MAX_PENDING_CALLS = 1_000
+const STOP_LIMIT_MS = 1_000
 const MAX_RETIRED_CALL_IDS = 1_000
 const CANCELLED_RESULT: ToolExecuteResponse = {
   status: "error",
@@ -211,6 +212,7 @@ const CANCELLED_RESULT: ToolExecuteResponse = {
 
 class IPCServerImpl implements IPCServer {
   private server: http.Server | null = null
+  private closing?: Promise<void>
   private port: number | null = null
   private readonly host: string
   private readonly callMs: number
@@ -301,18 +303,25 @@ class IPCServerImpl implements IPCServer {
     this.laneRouter.clear()
     this.disconnectListeners.clear()
 
-    if (this.server) {
-      // Resolving pending calls resumes their handlers in the next microtask.
-      // Let respond() end the SERVER_SHUTDOWN responses before dropping sockets.
-      await Promise.resolve()
-      await new Promise<void>((resolve) => {
-        this.server!.close(() => resolve())
-        this.server!.closeIdleConnections?.()
-        this.server!.closeAllConnections?.()
-      })
-      this.server = null
-      this.port = null
-    }
+    if (this.server) await (this.closing ??= this.close(this.server))
+  }
+
+  private async close(server: http.Server): Promise<void> {
+    // Resolving pending calls resumes their handlers in the next microtask.
+    // Let respond() end the SERVER_SHUTDOWN responses before dropping sockets.
+    await Promise.resolve()
+    await new Promise<void>((resolve) => {
+      // A frozen bridge can keep its connection open, and some runtimes then never report the close.
+      const timer = setTimeout(resolve, STOP_LIMIT_MS)
+      timer.unref?.()
+      server.close(() => { clearTimeout(timer); resolve() })
+      server.closeIdleConnections?.()
+      server.closeAllConnections?.()
+    })
+    this.closing = undefined
+    if (this.server !== server) return
+    this.server = null
+    this.port = null
   }
 
   getPort(): number | null {

@@ -73,6 +73,7 @@
     "test/session-storage-files.test.ts",
     "test/session-storage-ownership.test.ts",
     "test/ipc-server.test.ts",
+    "test/ipc-stop-frozen-bridge.test.ts",
     "test/lane-router.test.ts",
     "test/lane-cancellation.test.ts",
     "test/delivery-ledger.test.ts",
