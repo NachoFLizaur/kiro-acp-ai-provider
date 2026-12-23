@@ -98,6 +98,19 @@ function ownsRecord(data: { affinityId?: unknown } | null, affinityId?: string):
   return !!affinityId && /^(?:[a-z]+_[a-zA-Z0-9]{20,}|[a-zA-Z0-9-]+)$/.test(affinityId)
 }
 
+/** Short, because a record's own name can take almost the whole length a file system allows. */
+function temporaryPath(path: string): string { return join(path, "..", `${randomBytes(12).toString("hex")}.tmp`) }
+
+/** Put a file back as it was before a change that failed; without `text` it did not exist. */
+function restoreStored(path: string, text: string | undefined): void {
+  try {
+    if (text === undefined) return unlinkSync(path)
+    const temporary = temporaryPath(path)
+    writeFileSync(temporary, text, { mode: 0o600 })
+    renameSync(temporary, path)
+  } catch {}
+}
+
 function readStored(path: string): string {
   const { fd } = openRegularFile(path)
   try { return readFileSync(fd, "utf8") } finally { closeSync(fd) }
@@ -147,7 +160,7 @@ export function persistSession(
         : {}),
       ...(seen && kiroSessionId === sessionId ? { seen } : {}),
     }
-    const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    const tmpPath = temporaryPath(filePath)
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
     renameSync(tmpPath, filePath)
   } catch {
@@ -160,7 +173,7 @@ export function persistSeen(cwd: string, affinityId: string, sessionId: string, 
   try {
     const data = loadPersistedSession(cwd, affinityId)
     if (data?.kiroSessionId !== sessionId) return
-    const path = getSessionFilePath(cwd, affinityId), temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    const path = getSessionFilePath(cwd, affinityId), temporary = temporaryPath(path)
     writeFileSync(temporary, JSON.stringify({ ...data, seen }), { mode: 0o600 })
     renameSync(temporary, path)
   } catch {
@@ -202,13 +215,14 @@ export function replacePersistedSessions(
   for (const [key, data] of records) {
     try {
       const path = getSessionFilePath(cwd, key)
-      const saved = existsSync(path) ? readStored(path) : undefined
+      const saved = existsSync(path) ? readStored(path) : undefined, promptPath = promptHashesPath(path)
+      const prompts = existsSync(promptPath) ? readStored(promptPath) : undefined
       const stored = saved === undefined ? null : JSON.parse(saved) as PersistedSession | null
       const current = ownsRecord(stored, key) ? stored : null
       if (existsSync(path) && (current?.kiroSessionId !== previous || current.engine !== "v3")) continue
       mkdirSync(directory, { recursive: true, mode: 0o700 })
       const { clearPrefix: _prefix, clearStart: _start, seen: _seen, ...preserved } = data
-      const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+      const temporary = temporaryPath(path)
       writeFileSync(
         temporary,
         JSON.stringify({
@@ -224,11 +238,8 @@ export function replacePersistedSessions(
         !persistPromptHashes(cwd, key, []) ||
         !persistClearPrefix(cwd, key, replacement, {}, [previous, data.supersededSessionId ?? previous])
       ) {
-        if (saved === undefined) unlinkSync(path)
-        else {
-          writeFileSync(temporary, saved, { mode: 0o600 })
-          renameSync(temporary, path)
-        }
+        restoreStored(path, saved)
+        restoreStored(promptPath, prompts)
         throw new Error("The clear marker was not saved")
       }
       changed.push(key)
@@ -254,7 +265,7 @@ export function persistReplacement(
   try {
     const path = getReplacementPath(cwd, explicit)
     mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 })
-    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    const temporary = temporaryPath(path)
     const data: PersistedSession = { ...record, lastUsed: Date.now(), affinityId: null, supersededSessionId: explicit }
     writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 })
     renameSync(temporary, path)
@@ -273,7 +284,7 @@ export function loadReplacement(cwd: string, explicit: string): PersistedSession
 
 /**
  * Point explicit ids at the session that a clear created and return those that still name the old one.
- * With `unsaved` nothing names it yet, and the new record is an extra that may fail.
+ * With `unsaved` nothing names it yet: it may be an explicit id itself, so it gets the first record.
  */
 function rebindReplacements(
   cwd: string,
@@ -289,14 +300,17 @@ function rebindReplacements(
     if (!/^~[a-f0-9]{32}\.json$/.test(name)) continue
     try {
       const data = JSON.parse(readStored(join(getSessionDir(cwd), name))) as PersistedSession | null
-      if (data?.kiroSessionId === previous && data.engine === "v3" && data.supersededSessionId)
-        explicit.add(data.supersededSessionId)
+      const id = data?.supersededSessionId
+      if (data?.kiroSessionId === previous && data.engine === "v3" && id && name === basename(getReplacementPath(cwd, id)))
+        explicit.add(id)
     } catch {}
   }
-  const rebind = (id: string) =>
-    persistReplacement(cwd, id, { kiroSessionId: replacement, agentName, engine: "v3", cleared: true })
-  if (!explicit.size && unsaved) rebind(previous)
-  return [...explicit].filter(id => !rebind(id))
+  if (!explicit.size && unsaved) explicit.add(previous)
+  return [...explicit].filter(id => {
+    const current = loadReplacement(cwd, id)
+    if (current && current.kiroSessionId !== previous) return false
+    return !persistReplacement(cwd, id, { kiroSessionId: replacement, agentName, engine: "v3", cleared: true })
+  })
 }
 
 /** Check clear ownership before saving hashes so unrelated mappings stay untouched; false when no marker was saved. */
@@ -312,7 +326,7 @@ export function persistClearPrefix(
   try {
     if (owned) {
       const path = getSessionFilePath(cwd, affinity),
-        temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+        temporary = temporaryPath(path)
       writeFileSync(
         temporary,
         JSON.stringify({
@@ -325,7 +339,7 @@ export function persistClearPrefix(
     const path = getPromptHashesFilePath(cwd, affinity)
     const previous = loadPromptRecord(cwd, affinity)
     if (!owned && !previous?.cleared) return false
-    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    const temporary = temporaryPath(path)
     writeFileSync(
       temporary,
       JSON.stringify({
@@ -431,7 +445,7 @@ export function persistPromptHashes(
         cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart,
         clearOwners: previous.clearOwners, clearReplaced: previous.clearReplaced
       })
-    const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    const tmpPath = temporaryPath(filePath)
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
     renameSync(tmpPath, filePath)
     return true
@@ -488,7 +502,7 @@ export function dropClearBoundary(cwd: string, affinityId: string): void {
     const {
       cleared: _cleared, clearPrefix: _prefix, clearStart: _start, clearOwners: _owners, clearReplaced: _replaced, ...rest
     } = record
-    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    const temporary = temporaryPath(path)
     writeFileSync(temporary, JSON.stringify(rest), { mode: 0o600 })
     renameSync(temporary, path)
   } catch {}
