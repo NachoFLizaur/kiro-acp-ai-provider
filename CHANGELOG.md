@@ -8,6 +8,14 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file was introduced after 3.1.0 was published; the 3.1.0 entry below is
 retroactive and earlier releases are recorded by their git tags only.
 
+## [4.0.1] - 2026-12-23
+
+### Fixed
+
+- v3 starts even if Kiro needs more than 5 seconds to close the session of the start-up
+  check, for example on a busy machine. The start used to fail with `Request timed out
+  after 5000ms: session/close`, although the check had passed.
+
 ## [4.0.0] - 2026-12-23
 
 ### Added
@@ -285,6 +293,7 @@ These issues are pre-existing, with fixes planned for the next release:
 See the [v3.0.0 tag](https://github.com/NachoFLizaur/kiro-acp-ai-provider/releases/tag/v3.0.0)
 and its commit history for the changes in this release.
 
+[4.0.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.2...v4.0.0
 [3.3.2]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.1...v3.3.2
 [3.3.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.0...v3.3.1
