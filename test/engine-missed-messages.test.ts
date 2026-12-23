@@ -118,13 +118,13 @@ for (const engine of ["v2", "v3"] as const) {
     const cut = await send(3800, history)
     expect(cut).toStartWith(`${label}\n\n[Earlier conversation truncated.]\n\nAssistant: first answer\n\nUser: second`)
     expect(cut).toEndWith("Assistant: third answer\n</context>\n\nAct only on what follows.\n\nback")
-    expect(await send(3000, [user("q"), assistant("y".repeat(5000))])).toBe(missed("[Earlier conversation truncated.]") + "back")
+    expect(await send(3000, [user("q"), assistant("y".repeat(5000))])).toBe("back")
     expect(await send(200, history)).toBe("back")
     const query = "z".repeat(11_990)
     expect(await send(3000, history, query)).toBe(query)
-    const unlimited = await send(undefined as any, [...long("first"), user("big"), assistant("y".repeat(131_000))])
+    const unlimited = await send(undefined as any, [...long("first"), user("big"), assistant("y".repeat(130_000))])
     expect(unlimited).toContain("[Earlier conversation truncated.]")
-    expect(unlimited).not.toContain("first")
+    expect(unlimited).not.toContain("User: first")
   })
 }
 

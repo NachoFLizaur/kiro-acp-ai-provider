@@ -66,7 +66,7 @@ import {
   callOwner, cancelledAlone, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
 } from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
-import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type SeenHistory } from "./seen-history"
+import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type HistoryRange, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLocks } from "./conversation-lock"
@@ -740,7 +740,7 @@ export function formatConversationReplay(
   historyStart = 0,
   window: ReplayWindow = {},
   instructions = true,
-  missed?: { end: number; rest: string }
+  missed?: { ranges: HistoryRange[]; rest: string; omitted?: boolean }
 ): string {
   const systemParts: string[] = []
   const historyParts: ReplayEntry[] = []
@@ -912,7 +912,12 @@ export function formatConversationReplay(
     }
   }
 
-  if (missed) return boundMissed(historyParts.filter(entry => entry.index < missed.end), missed.rest, window)
+  if (missed) {
+    const text = boundMissed(historyParts.filter(({ index }) =>
+      missed.ranges.some(({ start, end }, position) => index < end && (position === 0 || index >= start))), missed.rest, window)
+    missed.omitted = text === undefined
+    return text ?? ""
+  }
   const footer = midTurn
     ? "Resume the conversation above: continue the task from where it left off. Do not start it over."
     : `Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`
@@ -1472,8 +1477,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   /** Only the host's own messages count, so the session's next history starts with them. */
-  private markSeen(sessionId: string, affinityId: string | undefined, prompt: LanguageModelV3Prompt): SeenHistory {
-    const seen = describeHistory(prompt.filter(message => !lateResults.has(message) && !partialAnswers.has(message)))
+  private markSeen(
+    sessionId: string,
+    affinityId: string | undefined,
+    prompt: LanguageModelV3Prompt,
+    owed = this.compareSeen(sessionId, affinityId, prompt)?.owed
+  ): SeenHistory {
+    const seen = describeHistory(prompt.filter(message => !lateResults.has(message) && !partialAnswers.has(message)), owed)
     this.setSeen(sessionId, affinityId, seen)
     return seen
   }
@@ -4173,7 +4183,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         start: Math.min(answered.start, compared?.missed?.start ?? answered.start),
         end: Math.max(answered.end, compared?.missed?.end ?? 0)
       } : compared?.missed
-      let told = false
+      const owed = compared?.owed ?? []
+      let told = false, untold: HistoryRange[] = []
       const hasHistory = (reset || created || unmatched && (recoveringCrash || unanswered.length > 0)) &&
         hasReplayableHistory(options.prompt)
 
@@ -4196,7 +4207,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (role === "assistant" && !content.some(part => part.type === "tool-call")) break
           if (role === "user" && !isToolMediaMessage(options.prompt, index)) historyStart = index
         }
-        if (missed) missed.end = Math.min(missed.end, historyStart)
+        for (const range of [...owed, ...(missed ? [missed] : [])]) range.end = Math.min(range.end, historyStart)
         const instructed = created || reset || recoveringCrash || !!systemPrompt && this.client.needsInstructions(
           session.sessionId, systemPrompt, { highWater: INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT })
         // Replay placeholders do not carry the current query's image bytes.
@@ -4230,11 +4241,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
       }
 
-      if (missed && missed.start < missed.end) {
+      const ranges = [...owed, ...(missed ? [missed] : [])].filter(({ start, end }) => start < end)
+        .sort((a, b) => a.start - b.start)
+      if (ranges.length) {
         const rest = promptBlocks.map(block => block.text ?? "").join("\n")
         const images = promptBlocks.filter(block => block.type === "image").length
+        const part = { ranges, rest, omitted: false }
         const context = formatConversationReplay(
-          options.prompt, query, missed.start, { ...replayWindow, images }, false, { end: missed.end, rest })
+          options.prompt, query, ranges[0]!.start, { ...replayWindow, images }, false, part)
+        if (part.omitted) untold = ranges
         const [first, ...others] = promptBlocks
         told = context !== ""
         if (context) promptBlocks = first?.type === "text"
@@ -4330,7 +4345,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       trackPrompt(this.client, sessionId, promptPromise, promptAbort.signal)
       const sent = wasSent()
       if (sent) {
-        const seen = this.markSeen(sessionId, sessionAffinity, options.prompt)
+        const seen = this.markSeen(sessionId, sessionAffinity, options.prompt, untold)
         // Someone else may still answer a message that Kiro refused, and it was told nothing by it.
         void promptPromise.catch(() => {
           const crashed = hasLostProcess(this.client), stopped = !this.client.isRunning() && !crashed

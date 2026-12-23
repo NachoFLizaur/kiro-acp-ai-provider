@@ -3,16 +3,34 @@ import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { hashPromptMessages } from "./session-affinity"
 
 /** How much of the host's history one Kiro session was given: a message count, possibly zero, and one hash over them. */
-export interface SeenHistory { count: number; digest: string }
+export interface SeenHistory {
+  count: number
+  digest: string
+  /** Parts of it, as message positions without system messages, that had no room in a prompt and are still to be told. */
+  owed?: Array<[start: number, end: number]>
+}
+
+export interface HistoryRange { start: number; end: number }
 
 const MAX_SESSIONS = 1024
 const clients = new WeakMap<object, Map<string, SeenHistory>>()
 
 function digest(hashes: string[]): string { return createHash("sha256").update(hashes.join("\n")).digest("hex") }
 
-export function describeHistory(prompt: LanguageModelV3Prompt): SeenHistory {
+export function describeHistory(prompt: LanguageModelV3Prompt, owed: HistoryRange[] = []): SeenHistory {
   const hashes = hashPromptMessages(prompt)
-  return { count: hashes.length, digest: digest(hashes) }
+  const position = (index: number) => prompt.slice(0, index).filter(message => message.role !== "system").length
+  return { count: hashes.length, digest: digest(hashes),
+    ...(owed.length ? { owed: owed.map(({ start, end }): [number, number] => [position(start), position(end)]) } : {}) }
+}
+
+function owedRanges(prompt: LanguageModelV3Prompt, { owed, count }: SeenHistory): HistoryRange[] {
+  const indexes = prompt.flatMap((message, index) => message.role === "system" ? [] : [index])
+  return (Array.isArray(owed) ? owed : []).flatMap(range => {
+    const [start, end] = Array.isArray(range) ? range : []
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start! < 0 || start! >= end! || end! > count) return []
+    return [{ start: indexes[start!]!, end: indexes[end!] ?? prompt.length }]
+  })
 }
 
 export function rememberSeen(client: object, sessionId: string, seen: SeenHistory): void {
@@ -52,14 +70,15 @@ export function compareSeen(
   marks: Array<SeenHistory | undefined>,
   isUserMessage: (index: number) => boolean,
   queryStart: number
-): { seen: SeenHistory; missed?: { start: number; end: number } } | undefined {
+): { seen: SeenHistory; owed: HistoryRange[]; missed?: HistoryRange } | undefined {
   const seen = largestSeen(prompt, marks)
   if (!seen) return
+  const owed = owedRanges(prompt, seen)
   const lastAnswer = prompt.findLastIndex(answers)
   let position = 0
   for (const [index, message] of prompt.entries()) {
     if (message.role === "system" || position++ < seen.count || !isUserMessage(index)) continue
-    return index < lastAnswer && index < queryStart ? { seen, missed: { start: index, end: queryStart } } : { seen }
+    return index < lastAnswer && index < queryStart ? { seen, owed, missed: { start: index, end: queryStart } } : { seen, owed }
   }
-  return { seen }
+  return { seen, owed }
 }

@@ -142,9 +142,9 @@ function shortenItems(items: ReplayItem[], saving: number, weighted: boolean): n
 
 /**
  * Frame messages the session missed, newest first, in half of the room a replay's history gets.
- * Only they are cut: nothing is refused, and an empty result means that not even the cut marker fits.
+ * Only they are cut: nothing is refused, and no result means that none of them fits.
  */
-export function boundMissed(entries: ReplayEntry[], rest: string, window: ReplayWindow): string {
+export function boundMissed(entries: ReplayEntry[], rest: string, window: ReplayWindow): string | undefined {
   const render = (history: string[]): string => [
     "<context>\nEarlier turns of this conversation, answered by another assistant outside this session. " +
       "They really happened: rely on them as on your own earlier turns. " +
@@ -166,12 +166,12 @@ export function boundMissed(entries: ReplayEntry[], rest: string, window: Replay
     Math.floor(full / (weighted ? 4 : 2)), full - textCost(rest, weighted) - (window.images ?? 0) * IMAGE_REPLAY_CHARS)
   const kept: string[] = []
   let size = textCost(render([HISTORY_MARKER]), weighted)
-  if (size > limit) return ""
   for (const { text } of groups.reverse()) {
     size += textCost(text, weighted) + 2
     if (size > limit) break
     kept.unshift(text)
   }
+  if (!kept.length) return
   return render(kept.length === groups.length ? kept : [HISTORY_MARKER, ...kept])
 }
 
