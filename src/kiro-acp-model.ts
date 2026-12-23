@@ -2797,7 +2797,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     onUpdate: (update: SessionUpdate) => void
     onToolCall: (pendingCall: PendingToolCall) => void
     attachPromise: (promptPromise: Promise<{ stopReason: string }>) => void
-    replayCarry: () => void
+    replayCarry: (separate?: boolean) => void
   } {
     const {
       sessionId,
@@ -3548,7 +3548,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
     }
 
-    const replayCarry = (): void => {
+    const replayCarry = (separate = false): void => {
       const events = initialCarry?.events.splice(0) ?? []
       if (initialCarry) initialCarry.chars = 0
       for (const event of events) {
@@ -3565,6 +3565,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           content: { text: "\nKiro: output after the tool call was truncated.\n" }
         })
       }
+      if (!separate) return
+      if (reasoningStarted) writePart({ type: "reasoning-end", id: reasoningId })
+      if (textStarted) writePart({ type: "text-end", id: textId })
+      reasoningStarted = textStarted = false
     }
 
     const attachPromise = (promptPromise: Promise<{ stopReason: string }>): void => {
@@ -4110,12 +4114,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const promptAbort = new AbortController()
       if (hasHistory && lostResults.length > 0) this.cancellableReplays.add(promptAbort)
 
-      const { readable, onUpdate, onToolCall, attachPromise } = this.createPromptStream({
+      const late = (options as InternalCallOptions)[lateTurn]
+      const written = late?.carry
+      // What Kiro wrote after the calls is shown before the answer to their results.
+      if (late) late.carry = { events: [], chars: 0 }
+      const { readable, onUpdate, onToolCall, attachPromise, replayCarry } = this.createPromptStream({
         sessionId,
         promptAbort,
         initialOutputCharCount: 0,
         streamSegment: 0,
         options,
+        initialCarry: written && { ...written, events: written.events.filter(event => event.type === "update") },
         recoverPrompt: engineFor(this.client).scopedTools
           ? (error, partial) =>
             this.recoverPromptStream(sessionId, options, promptAbort, error, recoveryBudget, resultImages, partial)
@@ -4162,6 +4171,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           this.announcementBudgets.get(promptAbort)
         )
 
+      if (written) replayCarry(true)
+
       // Start the prompt after stream infrastructure is ready so onUpdate
       // can receive synchronous callbacks from client.prompt().
       const deliveryToken = deliversInstructions
@@ -4175,7 +4186,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         signal: promptAbort.signal,
       })
       trackPrompt(this.client, sessionId, promptPromise, promptAbort.signal)
-      const sent = wasSent(), late = (options as InternalCallOptions)[lateTurn]
+      const sent = wasSent()
       if (sent && late && detached === !!late.detached) this.dropParkedTurn(late)
       const replayed = replayLostTurns(
         this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
