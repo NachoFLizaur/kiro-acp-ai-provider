@@ -419,6 +419,7 @@ interface PersistedPromptHashes {
   clearOwners?: string[]
   clearReplaced?: string[]
   cancelledSession?: string
+  hostSessionId?: string
 }
 
 function getPromptHashesFilePath(cwd: string, affinityId: string): string {
@@ -446,6 +447,7 @@ export function persistPromptHashes(
     if (cancelledSession) data.cancelledSession = sessionHash(cancelledSession)
     // Preserve clear intent across fingerprint changes so expiry cannot restore old history.
     const previous = loadPromptRecord(cwd, affinityId)
+    data.hostSessionId = previous?.hostSessionId
     if (previous?.cleared)
       Object.assign(data, {
         cleared: true, clearPrefix: previous.clearPrefix, clearStart: previous.clearStart,
@@ -456,6 +458,23 @@ export function persistPromptHashes(
     renameSync(tmpPath, filePath)
     return true
   } catch { return false }
+}
+
+/**
+ * The host session that a conversation belongs to: the first one that asks, and without expiry. What an older
+ * version saved names no owner, so it belongs to the host session with the id of the affinity.
+ */
+export function claimConversation(cwd: string, affinityId: string, host: string): string {
+  const record = loadPromptRecord(cwd, affinityId)
+  if (record?.hostSessionId) return record.hostSessionId
+  const hostSessionId = record || loadPersistedSession(cwd, affinityId) ? affinityId : host
+  try {
+    const path = getPromptHashesFilePath(cwd, affinityId), temporary = temporaryPath(path)
+    mkdirSync(getSessionDir(cwd), { recursive: true, mode: 0o700 })
+    writeFileSync(temporary, JSON.stringify({ hashes: [], lastUsed: 0, affinityId, ...record, hostSessionId }), { mode: 0o600 })
+    renameSync(temporary, path)
+  } catch {}
+  return hostSessionId
 }
 
 /** Check fresh hashes and ownership before trusting cancellation so changed proof refuses. */

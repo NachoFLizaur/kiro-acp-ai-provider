@@ -134,7 +134,9 @@ A conversation sent with `x-session-affinity` is resumed automatically within 24
 
 An explicit `sessionId` works on both engines and takes precedence over a saved conversation, unless that conversation has already replaced it. If it does not load under the SDK's agent, or Kiro no longer knows it, the history is replayed in a new session, which is used from then on, also after a restart, and the caller gets no error. v3 does this for every failed load; v2 reports other load errors.
 
-Subagents, and toolless calls with an affinity such as title generation, do not use the explicit session. A request sent during an open turn of the same session, such as a summary or a revert, gets its own temporary session, and the turn goes on unless the conversation then continues from the rewritten history. A compacted history takes the conversation over at once, or after the turn if it brings the results of the open tool calls.
+Subagents, forks, and toolless calls with an affinity such as title generation, do not use the explicit session. A fork is a request with the affinity of another conversation and its own `x-opencode-session-id`: its history is replayed once in a session of its own, which it then keeps.
+
+A request sent during an open turn of the same session, such as a summary or a revert, gets its own temporary session, and the turn goes on unless the conversation then continues from the rewritten history. A compacted history takes the conversation over at once, or after the turn if it brings the results of the open tool calls.
 
 You can switch a conversation to another provider's model and back: messages Kiro has not seen are sent as context with your next message, and very long gaps are shortened.
 
@@ -146,9 +148,9 @@ Each distinct child host session id in `x-opencode-session-id` gets its own proc
 
 ### Cancelling a turn
 
-Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if there is no open or held turn for that id.
+Call `kiro.cancelTurn({ sessionId })` with the OpenCode session id sent in `x-opencode-session-id`, not the Kiro id from `getSessionId()`. It returns `true` when a local cancel was issued, or `false` if nothing is open or held for that id.
 
-This cancels held bridge calls and asks Kiro to stop that turn. Other sessions, including the parent or child of that session, are left alone. Late results are not sent to the old session. With `x-session-affinity` or a `sessionId`, the next message waits up to five seconds for Kiro to end the cancelled prompt and then continues in the same session. Without either, or if Kiro takes longer, the history is replayed in a new session.
+This cancels held bridge calls and asks Kiro to stop that turn and every other request of that session with tools, such as a summary. A request that has not reached Kiro yet is not sent. Other sessions, including the parent, child or fork of that session, are left alone. Late results are not sent to the old session. With `x-session-affinity` or a `sessionId`, the next message waits up to five seconds for Kiro to end the cancelled prompt and then continues in the same session. Without either, or if Kiro takes longer, the history is replayed in a new session.
 
 Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled?.(callId => { /* stop matching host work */ })`. The method is optional in the type, so the unsubscribe function it returns can be `undefined`. Both engines report the ids of cancelled calls that were still unfinished. The host must bind that notification to its own tool cancellation; notification alone does not prove a running host tool stopped.
 

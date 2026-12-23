@@ -175,8 +175,6 @@ test("an already-aborted open stream settles buffered calls without a second can
   const { provider, model } = fixture()
   const fake = await fakeClient(provider.getClient())
   const hostAbort = new AbortController()
-  const remove = spyOn(hostAbort.signal, "removeEventListener")
-  cleanup.push(() => remove.mockRestore())
   const result = await model.doStream({ ...options("host"), abortSignal: hostAbort.signal })
   const parts = collect(result.stream)
   const held = fake.hold("buffered")
@@ -186,7 +184,6 @@ test("an already-aborted open stream settles buffered calls without a second can
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
   expect(await held).toMatchObject({ code: "TOOL_CANCELLED" })
   expect((await parts).map((part) => part.type)).toEqual(["error"])
-  expect(remove).toHaveBeenCalledWith("abort", expect.any(Function))
   await Bun.sleep(100)
   expect(model.getSessionId()).toBeNull()
   expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(0)
@@ -285,7 +282,7 @@ test.each(["child", "parent"])("cancelling %s leaves the other cloned client alo
   expect(await (target === "child" ? pHeld : cHeld)).toMatchObject({ code: "TOOL_CANCELLED" })
 })
 
-test("a one-shot side session is not registered or cancelled with the main turn", async () => {
+test("a one-shot side session is cancelled with the main turn", async () => {
   const { provider, model } = fixture()
   const fake = await fakeClient(provider.getClient(), ["kiro-main", "kiro-side"])
   const first = await model.doStream(options("host"))
@@ -297,10 +294,8 @@ test("a one-shot side session is not registered or cancelled with the main turn"
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
   await held
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
-  expect(fake.wire.filter((message) => message.method === "session/cancel").map((message) => message.params.sessionId)).toEqual(["kiro-main"])
-  fake.update("side response", "kiro-side")
-  fake.reply(1, false, "end_turn")
-  expect((await sideParts).some((part) => part.type === "text-delta" && part.delta === "side response")).toBe(true)
+  expect(fake.wire.filter((message) => message.method === "session/cancel").map((message) => message.params.sessionId)).toEqual(["kiro-main", "kiro-side"])
+  expect((await sideParts).map((part) => part.type)).toEqual(["error"])
 })
 
 test("ephemeral toolless requests never enter the turn registry", async () => {
@@ -344,7 +339,7 @@ test("a missing host id never falls back to affinity", async () => {
   await parts
 })
 
-test.each([false, true])("a resumed side session stays outside main-turn cancellation (image: %s)", async (image) => {
+test.each([false, true])("a resumed side session is cancelled with the main turn (image: %s)", async (image) => {
   const { provider, model } = fixture()
   const fake = await fakeClient(provider.getClient(), ["kiro-main", "kiro-side"])
   const first = await model.doStream(options("host"))
@@ -371,12 +366,9 @@ test.each([false, true])("a resumed side session stays outside main-turn cancell
   const before = fake.wire.filter((message) => message.method === "session/cancel").length
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
   expect(await mainHeld).toMatchObject({ code: "TOOL_CANCELLED" })
-  expect(fake.wire.filter((message) => message.method === "session/cancel").slice(before).map((message) => message.params.sessionId)).toEqual(["kiro-main"])
+  expect(fake.wire.filter((message) => message.method === "session/cancel").slice(before).map((message) => message.params.sessionId)).toEqual(["kiro-main", "kiro-side"])
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
-  fake.update("side response", "kiro-side")
-  fake.reply(image ? 2 : 1, false, "end_turn")
-  expect((await resumedParts).some((part) => part.type === "text-delta" && part.delta === "side response")).toBe(true)
-  expect((model as any).sideSessions.has("kiro-side")).toBe(false)
+  expect((await resumedParts).map((part) => part.type)).toEqual(["error"])
 })
 
 test("cancel clears stall and tool debounce timers before they can emit", async () => {

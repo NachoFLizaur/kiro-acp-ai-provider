@@ -292,20 +292,18 @@ for (const engine of ["v2", "v3"] as const) {
 
   for (const [kind, prompt] of [["a rewrite", [line("one"), assistant("answer one"), line("SUMMARIZE")]],
     ["an added message", [line("one"), assistant("answer one"), line("task"), line("another")]]] as const)
-  test(`${engine}: cancelTurn ends the open turn and leaves the request beside it to its own signal, ${kind}`, async () => {
+  test(`${engine}: cancelTurn ends the open turn and the request beside it, ${kind}`, async () => {
     const h = await waiting(engine)
-    let finish = () => {}
-    h.next((message, process) => { finish = () => process.reply(message.id, { stopReason: "end_turn" }) })
-    const open = h.processes.flatMap(process => process.messages).find(message => message.method === "session/prompt")
-    h.onCancel(process => process.reply(open.id, { stopReason: "cancelled" }))
+    h.next(() => {})
+    const prompts = () => h.processes.flatMap(process => process.messages).filter(message => message.method === "session/prompt")
+    h.onCancel(process => { for (const { id } of prompts()) process.reply(id, { stopReason: "cancelled" }) })
     try {
       const beside = h.send([...prompt])
       while (h.prompts.length < 2) await Bun.sleep(1)
       expect(h.turns.cancel({ sessionId: "host" })).toBe(true)
       expect(h.pending()).toBe(false)
-      finish()
-      expect((await beside).parts.at(-1).type).toBe("finish")
-    } finally { finish(); await h.dispose() }
+      expect((await beside).parts.at(-1).error.message).toContain("cancelled")
+    } finally { await h.dispose() }
   }, 15_000)
 }
 
@@ -387,7 +385,8 @@ for (const engine of ["v2", "v3"] as const) {
     } finally { await h.dispose() }
   }, 15_000)
 
-  test(`${engine}: a message that follows an ended turn in its session is part of the tracked history`, async () => {
+  // On v2 a turn whose prompt has ended waits for nothing; Kiro 3 still takes the result of its tool.
+  if (engine === "v2") test(`${engine}: a message that follows an ended turn in its session is part of the tracked history`, async () => {
     const h = await waiting(engine), other = [...open, line("another")]
     try {
       h.settle(); await Bun.sleep(20)

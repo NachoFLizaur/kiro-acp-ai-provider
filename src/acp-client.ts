@@ -2218,7 +2218,7 @@ export class ACPClient {
         if (!changed.length) await retireSession(this, replacement, { keepTurn: false })
         if (changed.length) try { this.options.onSessionReplaced?.(previous, replacement, changed) } catch {}
         const rebound = changed.length ? `; already cleared, now on session ${replacement}: ${changed.join(", ")}` : ""
-        return { success: false, message: `Could not save the cleared session for: ${failed.join(", ")}${rebound}` }
+        return { success: false, message: `Could not save the cleared session for: ${failed.join(", ").replaceAll("\0", " ")}${rebound}` }
       }
       for (const [id, current] of this.sessionReplacements)
         if (current === previous) this.sessionReplacements.set(id, replacement)

@@ -201,6 +201,9 @@ type InternalCallOptions = LanguageModelV3CallOptions & {
   [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel; [besideTurn]?: boolean
 }
 
+/** The key of a fork. A header cannot contain the separator, so no affinity of a host looks like one. */
+const isForkKey = (key: string | undefined): boolean => key?.includes("\0") === true
+
 const namesCall = (prompt: LanguageModelV3Prompt, ids: string[]): boolean => prompt.some(({ content }) =>
   Array.isArray(content) && content.some(part => "toolCallId" in part && ids.includes(part.toolCallId)))
 
@@ -1107,11 +1110,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   /** Ended turns whose results no prompt has carried yet, while their session may already serve other requests. */
   private readonly parkedTurns = new HeldMap<AbortController, PendingTurnState>(this.noteHolding)
   private readonly retiredCallIds = new Map<string, string>()
-  private readonly sideSessions = new Set<string>()
   private readonly promptAborts = new Map<string, AbortController>()
   private readonly discardedTurns = new WeakSet<AbortController>()
-  /** Lost parallel turns were cancellable while they waited, so their replays stay so. */
-  private readonly cancellableReplays = new WeakSet<AbortController>()
 
   /**
    * Isolated ACP clients for subagent sessions (separate kiro-cli processes).
@@ -1131,7 +1131,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private readonly onSessionRetired = (sessionId: string, keepTurn: boolean): void => {
     this.oneShotSessions.delete(sessionId)
     this.sessionToolsFiles.delete(sessionId)
-    this.sideSessions.delete(sessionId)
     this.promptAborts.delete(sessionId)
     forgetSeen(this.client, sessionId)
     if (!keepTurn) cancelLostTurns(this.client, sessionId)
@@ -1423,7 +1422,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   // The configured id applies unless this conversation's record replaced it or ties it to another engine.
   private explicitSession(affinityId?: string): string | undefined {
     const requested = this.config.sessionId
-    if (!requested) return
+    if (!requested || isForkKey(affinityId)) return
     const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     if (saved?.supersededSessionId === requested) return
     const { id: engine, scopedTools } = engineFor(this.client)
@@ -1642,7 +1641,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (!this.client.retireLegacyBridge?.(sessionId)) return false
     this.sessionToolsFiles.delete(sessionId)
     this.promptAborts.delete(sessionId)
-    this.sideSessions.delete(sessionId)
     return true
   }
 
@@ -1911,7 +1909,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   private cleanupSessionToolsFile(sessionId: string): void {
-    this.sideSessions.delete(sessionId)
     this.promptAborts.delete(sessionId)
     const entry = this.sessionToolsFiles.get(sessionId)
     if (!entry) return
@@ -2091,7 +2088,23 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   async doStream(
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
-    return this.doStreamInner(this.interceptOptions(options))
+    return this.accept(options)
+  }
+
+  /** Until its prompt is sent, a request can be cancelled by itself and keeps its conversation busy. */
+  private async accept(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
+    const { turns, getEphemeralClient } = this.config, host = hostSessionFromOptions(options)
+    const abort = new AbortController(), abortSignal = anyAbortSignal(options.abortSignal, abort.signal)
+    if (host && (options.tools?.length || !getEphemeralClient)) turns?.track(abort, host, () => {})
+    try {
+      const request: InternalCallOptions = this.interceptOptions({ ...options, abortSignal })
+      const key = affinityFromOptions(request)
+      if (key && !request[besideTurn]) turns?.starting.set(abortSignal, key)
+      return await this.doStreamInner(request)
+    } finally {
+      turns?.release(abort)
+      turns?.starting.delete(abortSignal)
+    }
   }
 
   /**
@@ -2110,6 +2123,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const childAffinity = affinity === `${key}:ephemeral` ? affinity : key
       options = { ...options, headers: { ...options.headers, "x-session-affinity": childAffinity } }
     }
+    const host = hostSessionFromOptions(options), source = affinityFromOptions(options)
+    // A host sends a fork with the affinity of its source: the first host id keeps that key, another one gets its own.
+    if (host && source && (this.config.affinityStore?.owner?.(source.replace(/:ephemeral$/, ""), host) ?? host) !== host)
+      options = { ...options, headers: { ...options.headers, "x-session-affinity": `${source}\0${host}` } }
     options = this.applyClearBoundary(options)
     if (!this.config.affinityPrompts) return options
     const affinity = affinityFromOptions(options), explicit = this.explicitFor(options, affinity)
@@ -2133,8 +2150,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // The first message alone proves nothing: the host removes an old image from it, also for a summary.
       const begins = (old: string[] = []) => history[0] !== old[0] &&
         (messages.length === 1 || messages[1].role !== "user" && history[1] !== old[1])
-      const replaced = begins(before) && begins(served) && turn.calls.length > 0 && !namesCall(options.prompt, turn.calls)
-      const beside = turn.own ? turn.own.detached === true : reset ? !moved && !replaced : turn.running
+      const unnamed = turn.calls.length > 0 && !namesCall(options.prompt, turn.calls)
+      const replaced = begins(before) && begins(served) && unnamed
+      const beside = turn.own ? turn.own.detached === true
+        : reset ? !moved && !replaced : turn.running || unnamed && !moved
       // A compacted history that brings the results of the turn takes over with the next request.
       if (beside || turn.own && reset && begins(before)) {
         prompts.set(slot, history).set(key, before)
@@ -2157,7 +2176,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const own = models.flatMap(model => model.findPendingTurnForResults(results, options)?.state ?? [])[0]
     if (own) return { own, running: true, calls: [] }
     const sessionId = explicit ?? loadPersistedSession(this.client.getCwd(), key)?.kiroSessionId
-    const running = !!sessionId && clients.some(client => promptRunning(client, sessionId))
+    const starting = [...this.config.turns?.starting ?? []].some(([signal, other]) => other === key && !signal.aborted)
+    const running = starting || !!sessionId && clients.some(client => promptRunning(client, sessionId))
     const turn = sessionId ? models.flatMap(model => model.pendingTurns.get(sessionId) ?? [])[0] : undefined
     const live = turn && turn.settled?.stopReason !== "cancelled" && !turn.promptAbort.signal.aborted
     const calls = live ? [...turn.pendingToolCalls.keys()].filter(id => clients.some(client => client.getIPCServer()?.hasPendingCall(id))) : []
@@ -2184,7 +2204,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const alias = affinity ? {} : this.explicitClear()
     const id = saved
       ? this.client.getSessionReplacement(saved.kiroSessionId)
-      : alias.id ?? (this.config.sessionId ? this.client.getSessionReplacement(this.config.sessionId) : undefined)
+      : alias.id ?? (this.config.sessionId && !isForkKey(affinity) ? this.client.getSessionReplacement(this.config.sessionId) : undefined)
     const cached = alias.boundary ?? (id ? this.client.getClearPrefix(id) : undefined)
     const marker =
       key && !unrelated && (!saved || saved.engine === "v3")
@@ -2508,7 +2528,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         clearPersistedSession(this.client.getCwd(), affinityId)
       }
     }
-    if (reset && engineFor(this.client).scopedTools && this.config.sessionId) {
+    if (reset && engineFor(this.client).scopedTools && this.config.sessionId && !isForkKey(affinityId)) {
       const current = affinityId ? undefined : this.explicitSession()
       this.refuseExplicit(affinityId)
       for (const id of new Set([this.config.sessionId, ...(current ? [current] : [])]))
@@ -3435,8 +3455,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const laneId = this.sessionToolsFiles.get(sessionId)?.filePath
     const laneGeneration = this.sessionToolsFiles.get(sessionId)?.generation
     const trackedTurn: { calls: Set<string> } | undefined =
-      (!this.sideSessions.has(sessionId) || this.cancellableReplays.has(promptAbort)) &&
-        typeof hostSessionId === "string" && hostSessionId.length > 0
+      typeof hostSessionId === "string" && hostSessionId.length > 0
       ? this.config.turns?.track(promptAbort, hostSessionId, () => {
         this.markCancelledTurn(sessionId, affinityId, promptAbort)
         this.discardedTurns.add(promptAbort)
@@ -3920,7 +3939,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
           // A stopped client closes its sessions, so an interrupted one loads again in the next process.
           const stopped = promptAbort.signal.aborted && !this.client.isRunning() && !hasLostProcess(this.client)
+          const recovers = !streamClosed && !!params.recoverPrompt && !promptAbort.signal.aborted &&
+            (err instanceof KiroModeError || params.recoverAfterOutput || !textStarted && !reasoningStarted)
+          // A recovery retires the session itself, while it keeps the conversation busy.
           if (
+            !recovers &&
             engineFor(this.client).scopedTools &&
             (textStarted || reasoningStarted) &&
             !stopped &&
@@ -3928,16 +3951,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           ) {
             await retireSession(this.client, sessionId, { affinityId })
           }
-          if (
-            !streamClosed &&
-            params.recoverPrompt &&
-            !promptAbort.signal.aborted &&
-            (err instanceof KiroModeError || params.recoverAfterOutput || !textStarted && !reasoningStarted)) {
+          if (recovers) {
+            const { turns } = this.config
             try {
+              if (affinityId) turns?.starting.set(promptAbort.signal, affinityId)
               const partial = recoveryText
                 ? `${recoveryTextTruncated ? "[Earlier partial response truncated.]\n" : ""}${recoveryText}`
                 : undefined
-              const replacement = await params.recoverPrompt(err, partial)
+              const replacement = await params.recoverPrompt!(err, partial).finally(() => turns?.starting.delete(promptAbort.signal))
               if (replacement) {
                 if (reasoningStarted) {
                   writePart({ type: "reasoning-end", id: reasoningId }); reasoningStarted = false
@@ -4189,7 +4210,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         this.oneShotSessions.add(session.sessionId)
       const recoveringCrash = lostResults.length > 0 || hasLostPrompt(this.client, session.sessionId) ||
         (!!replacedSessionId && hasLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
-      if (beside || detached) this.sideSessions.add(session.sessionId)
       if (options.abortSignal?.aborted) return await cancelled()
       model.rememberReplayWindow({
         sessionId: session.sessionId,
@@ -4320,7 +4340,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // Prompt-level abort controller that persists across doStream cycles.
       // Only explicit user cancels fire this — NOT stream-close-for-tool-calls.
       const promptAbort = new AbortController()
-      if (hasHistory && lostResults.length > 0) this.cancellableReplays.add(promptAbort)
 
       const written = late?.carry
       // What Kiro wrote after the calls is shown before the answer to their results.
@@ -4907,7 +4926,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Intercept pre-step applied here (not via this.doStream) so it runs
     // exactly once per public call — the inner this.doStream call must not
     // re-run the intercept.
-    const result = await this.doStreamInner(this.interceptOptions(options))
+    const result = await this.accept(options)
 
     const content: LanguageModelV3Content[] = []
     const textParts: string[] = []

@@ -11,6 +11,8 @@ interface Turn {
 
 export class TurnRegistry {
   private readonly turns = new Map<AbortController, Turn>()
+  /** The conversation of every request that was accepted for its own session and has not sent its prompt yet. */
+  readonly starting = new Map<AbortSignal, string>()
 
   track(abort: AbortController, sessionId: string, cancel: () => void): Turn {
     const turn = this.turns.get(abort) ?? { sessionId, cancel, calls: new Set<string>() }
@@ -25,8 +27,9 @@ export class TurnRegistry {
 
   cancel({ sessionId }: CancelTurnOptions): boolean {
     let cancelled = false
-    for (const [abort, turn] of this.turns) {
-      if (turn.sessionId !== sessionId) continue
+    // The callbacks can release other turns, and a request that they start is not meant.
+    for (const [abort, turn] of [...this.turns]) {
+      if (turn.sessionId !== sessionId || this.turns.get(abort) !== turn) continue
       this.turns.delete(abort)
       cancelled = true
       abort.abort()

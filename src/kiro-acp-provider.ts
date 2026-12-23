@@ -4,7 +4,9 @@ import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-mode
 import type { KiroEffort } from "./kiro-effort"
 import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
-import { loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation } from "./session-storage"
+import {
+  claimConversation, loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation
+} from "./session-storage"
 import { observeSubClients } from "./subclient-lifecycle"
 import { engineFor } from "./kiro-engine"
 import { firstValidWindow } from "./replay-budget"
@@ -141,7 +143,14 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   // one shared map per provider, never per model.
   const affinityPrompts = new Map<string, string[]>()
   const turns = new TurnRegistry()
+  const owners = new Map<string, string>()
   const affinityStore: AffinityHashStore = {
+    owner: (key, host) => {
+      const claim = (id: string) => owners.get(id) ?? owners.set(id, claimConversation(clientOptions.cwd, id, host)).get(id)!
+      // The forks of a fork are sent with its host id as their affinity.
+      if (claim(key) !== host) claim(host)
+      return claim(key)
+    },
     load: (key) => settings.sessionId || loadPersistedSession(clientOptions.cwd, key)
       ? loadPromptHashes(clientOptions.cwd, key) ?? undefined
       : undefined,

@@ -88,6 +88,8 @@ export interface AffinityHashStore {
   cancelled?(key: string, hashes: string[]): boolean
   markCancelled?(key: string, sessionId: string): void
   canRestoreToolResults?(key: string): boolean
+  /** The host session a key belongs to; another host session is a fork and gets a key of its own. */
+  owner?(key: string, host: string): string
 }
 
 function restoredPrefix(
