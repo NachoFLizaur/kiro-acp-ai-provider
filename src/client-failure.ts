@@ -34,3 +34,17 @@ export function consumeLostPrompt(client: ACPClient, sessionId: string): boolean
 export function forgetLostPrompts(client: ACPClient): void {
   interrupted.delete(client)
 }
+
+/** Preserve crash markers across fallback teardown so recovery can still find lost turns. */
+export async function preserveLostPrompts(client: ACPClient, action: () => Promise<void>): Promise<void> {
+  const previous = interrupted.get(client)
+  try { await action() }
+  finally {
+    const current = interrupted.get(client)
+    if (previous && previous !== current) {
+      for (const id of current ?? []) previous.add(id)
+      while (previous.size > MAX_INTERRUPTED_SESSIONS) previous.delete(previous.values().next().value!)
+      if (previous.size) interrupted.set(client, previous)
+    }
+  }
+}

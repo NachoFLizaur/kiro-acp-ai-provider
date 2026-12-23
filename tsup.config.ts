@@ -38,7 +38,7 @@ export default defineConfig({
   // SDK factory auto-discovery), so it ships on the `./ipc` subpath.
   entry: ["src/index.ts", "src/ipc.ts"],
   format: ["cjs", "esm"],
-  dts: true,
+  dts: { compilerOptions: { stripInternal: true } },
   clean: false,
   sourcemap: true,
   esbuildPlugins: [embedBridgePlugin()],

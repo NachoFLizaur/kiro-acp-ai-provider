@@ -4,8 +4,9 @@ import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-mode
 import type { KiroEffort } from "./kiro-effort"
 import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
-import { loadPersistedSession, loadPromptHashes, persistPromptHashes } from "./session-storage"
+import { loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation } from "./session-storage"
 import { observeSubClients } from "./subclient-lifecycle"
+import { engineFor } from "./kiro-engine"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -13,6 +14,7 @@ import { observeSubClients } from "./subclient-lifecycle"
 
 export interface KiroACPProviderSettings {
   cwd?: string
+  engine?: "v2" | "v3"
   model?: string
   agent?: string
   /** Adds blanket CLI trust only for agentless sessions; ignored with an agent. */
@@ -22,8 +24,7 @@ export interface KiroACPProviderSettings {
   env?: Record<string, string>
   clientInfo?: { name: string; version: string; title?: string }
   sessionId?: string
-  /** Known context window in tokens, used after per-call and per-model overrides.
-   * Missing windows keep the 1M usage estimate but use a fixed replay character cap. */
+  /** Unknown windows use a fixed replay cap and leave v3 input unknown, unlike v2's 1M estimate. */
   contextWindow?: number
   /** Per-model context windows keyed by model id, e.g. relayed from a host's model catalog (models.dev). Used when no per-call `contextWindow` override is given. */
   contextWindows?: Record<string, number>
@@ -70,6 +71,8 @@ export interface KiroACPProvider {
   getTotalCredits(): number
   /** Cancel open or held turns by x-opencode-session-id; return true if any local cancel was issued. */
   cancelTurn(options: CancelTurnOptions): boolean
+  /** Subscribe before host work so neither engine's cancellation can race the listener. */
+  onToolCallCancelled?(listener: (callId: string) => void): () => void
 }
 
 // ---------------------------------------------------------------------------
@@ -87,8 +90,10 @@ export interface KiroACPProvider {
  * ```
  */
 export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPProvider {
+  const cancellationListeners = new Set<(callId: string) => void>()
   const clientOptions: ACPClientOptions = {
     cwd: settings.cwd ?? process.cwd(),
+    engine: settings.engine,
     agent: settings.agent,
     trustAllTools: settings.trustAllTools,
     agentPrompt: settings.agentPrompt,
@@ -96,6 +101,16 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     env: settings.env,
     clientInfo: settings.clientInfo,
     mcpTimeout: settings.mcpTimeout,
+    onToolCallCancelled: callId => {
+      for (const listener of [...cancellationListeners]) {
+        try {
+          listener(callId)
+        } catch {}
+      }
+    },
+    onSessionReplaced: (_previous, _replacement, affinities) => {
+      for (const affinity of affinities) affinityPrompts.set(affinity, [])
+    },
   }
 
   const client = new ACPClient(clientOptions)
@@ -126,13 +141,21 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       ? loadPromptHashes(clientOptions.cwd, key) ?? undefined
       : undefined,
     save: (key, hashes) => persistPromptHashes(clientOptions.cwd, key, hashes),
+    cancelled: (key, hashes) => loadPromptCancellation(clientOptions.cwd, key, hashes),
+    canRestoreToolResults: key =>
+      engineFor(client).id === "v3" && loadPersistedSession(clientOptions.cwd, key)?.engine === "v3",
+    markCancelled: (key, sessionId) => {
+      if (loadPersistedSession(clientOptions.cwd, key)?.kiroSessionId !== sessionId) return
+      const hashes = loadPromptHashes(clientOptions.cwd, key)
+      if (hashes) persistPromptHashes(clientOptions.cwd, key, hashes, sessionId)
+    },
   }
 
   const createModel = (modelId: string, overrides?: KiroACPModelOverrides): LanguageModelV3 => {
     const model = new KiroACPLanguageModel(modelId, {
       client,
       sessionId: settings.sessionId,
-      // Keep unknown windows absent; usage estimates retain their separate 1M fallback.
+      // Keep unknown windows absent; only v2 usage retains the 1M fallback.
       contextWindow:
         overrides?.contextWindow ??
         settings.contextWindows?.[modelId] ??
@@ -159,12 +182,18 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
 
   provider.languageModel = createModel
   provider.cancelTurn = (options) => turns.cancel(options)
+  provider.onToolCallCancelled = listener => {
+    cancellationListeners.add(listener); return () => {
+      cancellationListeners.delete(listener)
+    }
+  }
 
   provider.shutdown = async (): Promise<void> => {
     const owned = [...models]
     models.clear()
     await Promise.allSettled(owned.map(model => model.shutdownSubClients()))
     await Promise.all([client.stop(), ...(ephemeralClient ? [ephemeralClient.stop()] : [])])
+    cancellationListeners.clear()
   }
 
   provider.getClient = (): ACPClient => {

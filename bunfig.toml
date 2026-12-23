@@ -1,2 +1,2 @@
 [test]
-preload = ["./test/setup-kiro-path.ts"]
+preload = ["./test/setup-kiro-path.ts", "./test/setup/engine-default.ts"]

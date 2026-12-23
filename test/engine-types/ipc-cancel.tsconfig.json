@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "files": ["ipc-cancel-lane.typecheck.ts"]
+}

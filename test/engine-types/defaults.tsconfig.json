@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "files": ["engine-status.typecheck.ts", "../setup/engine-default.ts", "../../scripts/test-engines.ts"]
+}

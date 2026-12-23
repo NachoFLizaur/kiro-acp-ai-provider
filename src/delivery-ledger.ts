@@ -115,6 +115,11 @@ export class InstructionDeliveryLedger {
     session.proof = undefined
   }
 
+  /** Retired tokens cannot acknowledge a replacement delivery. */
+  forget(sessionId: string): void {
+    this.sessions.delete(sessionId)
+  }
+
   /** Advance the client epoch when a completion cannot identify its session. */
   invalidateAll(): void {
     this.epoch++

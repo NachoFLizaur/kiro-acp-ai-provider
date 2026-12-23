@@ -1,8 +1,10 @@
 import { ACPClient, type Model } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
+import { engineFor } from "./kiro-engine"
 
 export interface ListModelsOptions {
   cwd?: string
+  engine?: "v2" | "v3"
 }
 
 /** A normalized runtime `Model` plus its discovered effort options. */
@@ -16,6 +18,8 @@ export async function listModels(options?: ListModelsOptions): Promise<ModelWith
   const client = new ACPClient({
     cwd: options?.cwd ?? process.cwd(),
     agent: "kiro-acp-model-catalog",
+    privateSessionCwd: true,
+    engine: options?.engine,
   })
   let sessionId: string | undefined
   let originalModelId: string | undefined
@@ -24,6 +28,11 @@ export async function listModels(options?: ListModelsOptions): Promise<ModelWith
     await client.start()
     const session = await client.createSession()
     sessionId = session.sessionId
+    const config = engineFor(client).config
+    if (config) {
+      await client.waitForModelOption(sessionId)
+      return config.listModels(session)
+    }
     originalModelId = session.models.currentModelId
 
     const models: ModelWithEfforts[] = []
@@ -66,6 +75,7 @@ export async function listModels(options?: ListModelsOptions): Promise<ModelWith
     return models
   } finally {
     try {
+      if (sessionId && engineFor(client).scopedTools) await client.closeSession(sessionId)
       if (sessionId && originalModelId) {
         try {
           await client.setModel(sessionId, originalModelId)

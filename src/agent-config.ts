@@ -116,7 +116,9 @@ export function generateAgentConfig(options: AgentConfigOptions): Record<string,
  * Generate a tool-less agent config for sessions that don't need MCP tools.
  * Prevents kiro-cli from trying to start a stale MCP bridge.
  */
-export function generateToollessAgentConfig(options: { name?: string; prompt?: string; model?: string }): Record<string, unknown> {
+export function generateToollessAgentConfig(options: {
+  name?: string; prompt?: string; model?: string
+}): Record<string, unknown> {
   return {
     name: options.name ?? "kiro-acp",
     tools: [],

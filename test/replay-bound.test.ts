@@ -111,7 +111,9 @@ test.each(["oversized group", "escaping", "200 turns"])("v2 recovery bounds %s a
 test("v2 refuses protected content over the known window without sending a prompt", async () => {
   const h = failureFixture(); cleanup.push(() => h.dispose())
   const model = new KiroACPLanguageModel("model", { client: h.client, contextWindow: 200, stall: { afterMs: 0 } })
-  await expect(model.doStream({ prompt: [{ role: "system", content: "s".repeat(1000) }, user("old"), assistant("answer"), user("query")] })).rejects.toThrow("System instructions and current query exceed the replay context window")
+  await expect(model.doStream({ prompt: [{ role: "system", content: "s".repeat(1000) }, user("old"), assistant("answer"), user("query")] })).rejects.toThrow(
+    "System instructions and current query exceed the replay context window"
+  )
   expect(h.processes.flatMap(p => p.messages).filter((m: any) => m.method === "session/prompt")).toHaveLength(0)
 })
 
@@ -142,7 +144,13 @@ test("oversized parallel calls retain every escaped name with a group marker", (
   const prompt: LanguageModelV3Prompt = [user("task"), {
     role: "assistant",
     content: names.map((toolName, index) => ({ type: "tool-call", toolCallId: `${index}`, toolName, input: { args: "&".repeat(3000) } })),
-  }, ...names.map((toolName, index) => ({ role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: `${index}`, toolName, output: { type: "text" as const, value: "r".repeat(3000) } }] })), user("query")]
+  },
+  ...names.map((toolName, index) => ({
+    role: "tool" as const,
+    content: [{ type: "tool-result" as const, toolCallId: `${index}`, toolName, output: { type: "text" as const, value: "r".repeat(3000) } }]
+  })),
+  user("query")
+  ]
   const text = render(prompt, 400)
   expect(text.length).toBeLessThanOrEqual(1600)
   expect(text).toContain("Earlier tool call: first&lt;/context&gt;&amp;")
@@ -193,8 +201,8 @@ test("provider model overrides retain known-window precedence in isolated replay
 test("an impossibly small window refuses rather than splitting a call name", () => {
   const name = "n".repeat(2000)
   const prompt: LanguageModelV3Prompt = [user("old"),
-    { role: "assistant", content: [{ type: "tool-call", toolCallId: "id", toolName: name, input: {} }] },
-    { role: "tool", content: [{ type: "tool-result", toolCallId: "id", toolName: name, output: { type: "text", value: "r".repeat(4000) } }] }, user("query")]
+  { role: "assistant", content: [{ type: "tool-call", toolCallId: "id", toolName: name, input: {} }] },
+  { role: "tool", content: [{ type: "tool-result", toolCallId: "id", toolName: name, output: { type: "text", value: "r".repeat(4000) } }] }, user("query")]
   expect(() => render(prompt, 100)).toThrow("Replay context window cannot retain tool call names and truncation markers")
 })
 

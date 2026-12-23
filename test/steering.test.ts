@@ -179,7 +179,7 @@ describe("mid-run steering", () => {
       output: { type: "error-text", value: "interrupted" } }] }
     await h.send([...opening, calls("call1"), error, user("new request")])
     expect(h.events).toEqual(["steer:new request", "result:call1"])
-    expect(h.delivered).toEqual([{ callId: "call1", result: JSON.stringify({ type: "error-text", value: "interrupted" }), isError: false }])
+    expect(h.delivered).toEqual([{ callId: "call1", result: "interrupted", isError: true }])
   })
 
   test("does not mistake synthetic tool media for a user message", async () => {

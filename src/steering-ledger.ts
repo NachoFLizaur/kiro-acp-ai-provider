@@ -37,7 +37,12 @@ export class SteeringLedger {
 
   private unwatchSettledClients(): void {
     for (const [client, unsubscribe] of this.watched) {
-      if ([...this.conversations.values()].some(entries => entries.some(entry => entry.client === client && entry.state === "steered"))) continue
+      if (
+        [...this.conversations.values()].some(entries =>
+          entries.some(entry => entry.client === client && entry.state === "steered")
+        )
+      )
+        continue
       unsubscribe()
       this.watched.delete(client)
     }
@@ -87,7 +92,13 @@ export class SteeringLedger {
     return entry
   }
 
-  async steerMessages(key: string, messages: UserMessage[], client: ACPClient, sessionId: string, isOpen: () => boolean): Promise<void> {
+  async steerMessages(
+    key: string,
+    messages: UserMessage[],
+    client: ACPClient,
+    sessionId: string,
+    isOpen: () => boolean
+  ): Promise<void> {
     let carry = this.unsupported.has(client)
     for (const message of messages) {
       const existing = this.matching(key, [message])[0]
