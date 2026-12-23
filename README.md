@@ -13,6 +13,8 @@ npm install kiro-acp-ai-provider @ai-sdk/provider
 > npm install ai
 > ```
 
+**Bridge security:** The bridge comes only from the SDK's adjacent `mcp-bridge.mjs` or its embedded copy. Extracted copies go to a verified private directory, with a temporary fallback. For those copies, the `node` launcher—Node.js or Bun acting as `node`—checks the size and SHA-256 of the bytes it reads, then runs exactly those bytes. Bridge MCP entries clear `NODE_OPTIONS`, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE` and `BUN_OPTIONS`. Windows extraction checks links, file type and content, but not ownership or DACLs.
+
 ## Prerequisites
 
 - **Node.js 20+** (enforced via `engines.node`) or **Bun**

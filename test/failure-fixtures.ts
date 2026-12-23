@@ -2,7 +2,7 @@ import { spyOn } from "bun:test"
 import * as cp from "node:child_process"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { ACPClient, type ACPClientOptions } from "../src/acp-client"
@@ -11,9 +11,8 @@ import { isolateSessionStorage } from "./session-test-storage"
 export function failureFixture(options: Partial<ACPClientOptions> = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "client-recovery-"))
   const restoreStorage = isolateSessionStorage(cwd)
-  const bridge = join(cwd, "node_modules/kiro-acp-ai-provider/dist")
-  mkdirSync(bridge, { recursive: true }); writeFileSync(join(bridge, "mcp-bridge.mjs"), "")
   const client = new ACPClient({ cwd, agent: "code", ...options })
+  const bridge = spyOn(ACPClient.prototype as any, "resolveBridgePath").mockReturnValue(join(cwd, "mcp-bridge.mjs"))
   const processes: any[] = []
   let handler: (m: any, p: any) => unknown = () => false
   let sessions = 0
@@ -32,5 +31,5 @@ export function failureFixture(options: Partial<ACPClientOptions> = {}) {
     })
     processes.push(p); return p
   })
-  return { cwd, client, processes, handle(fn: typeof handler) { handler = fn }, async dispose() { await client.stop(); spawn.mockRestore(); restoreStorage(); rmSync(cwd, { recursive: true, force: true }) } }
+  return { cwd, client, processes, handle(fn: typeof handler) { handler = fn }, async dispose() { await client.stop(); spawn.mockRestore(); bridge.mockRestore(); restoreStorage(); rmSync(cwd, { recursive: true, force: true }) } }
 }

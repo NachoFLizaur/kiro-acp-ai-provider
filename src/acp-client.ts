@@ -5,16 +5,16 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { createHash, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { dirname, join, isAbsolute } from "node:path"
-import { existsSync, mkdirSync, chmodSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, chmodSync, readFileSync, renameSync, statSync, lstatSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { getXdgDataHome } from "./session-storage"
+import { extractBridge } from "./bridge-extraction"
 import { generateToollessAgentConfig, getMcpServerName, mcpServerEntry, writeAgentConfig, removeAgentConfig } from "./agent-config"
 import { createIPCServer, type IPCServer } from "./ipc-server"
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
 import { verifyAuth } from "./kiro-auth"
-import { MCP_BRIDGE_SOURCE } from "./mcp-bridge-source"
+import { embeddedBridge } from "./bridge-launch"
 import { consumeLostPrompt, forgetLostPrompts, hasLostProcess, processFailed } from "./client-failure"
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
@@ -384,6 +384,10 @@ export class ACPClient {
   }
 
   private resolvedBridgePath?: string
+  private verifyResolvedBridge?: () => boolean
+  private temporaryBridgeDirectory?: string
+  private temporaryBridgeCleanup?: () => void
+  private bridgeVerificationStub?: string
 
   private readonly sessionToolsFiles = new Set<string>()
 
@@ -404,7 +408,9 @@ export class ACPClient {
       cwd: this.options.cwd,
       timeoutMs: this.limits.bridgeMs,
     })
-    return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env: [] }]
+    if (this.bridgeVerificationStub) entry.args.unshift("--input-type=module", "-e", this.bridgeVerificationStub, "--", "-")
+    const env = ["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS"].map(name => ({ name, value: "" }))
+    return [{ name: getMcpServerName(this.uniqueAgentName, toolsFilePath), command: entry.command, args: entry.args, env }]
   }
 
   private sessionCreationLock: Promise<void> = Promise.resolve()
@@ -649,6 +655,15 @@ export class ACPClient {
     this.availableTools = []
     this.sessionTools.clear()
     this.sessionMcpEntries.clear()
+    if (this.temporaryBridgeDirectory) {
+      this.temporaryBridgeDirectory = undefined
+      this.resolvedBridgePath = undefined
+      this.verifyResolvedBridge = undefined
+      this.bridgeVerificationStub = undefined
+      const cleanup = this.temporaryBridgeCleanup
+      this.temporaryBridgeCleanup = undefined
+      try { cleanup?.() } catch { /* best effort */ }
+    }
     this.startedToolless = false
 
     const ipcServer = this.ipcServer
@@ -1187,146 +1202,58 @@ export class ACPClient {
     this.agentConfigPath = writeAgentConfig(this.options.cwd, this.options.agent!, config, this.instanceId)
   }
 
-  /**
-   * Walk up parent directories from `startDir`, checking for mcp-bridge.mjs
-   * in node_modules (both standard and Bun's .bun cache).
-   */
-  private findBridgeInAncestors(startDir: string, maxDepth = 10): string | undefined {
-    let dir = startDir
-    for (let i = 0; i < maxDepth; i++) {
-      const candidate = join(dir, "node_modules", "kiro-acp-ai-provider", "dist", "mcp-bridge.mjs")
-      if (existsSync(candidate)) return candidate
-
-      const bunDir = join(dir, "node_modules", ".bun")
-      if (existsSync(bunDir)) {
-        try {
-          for (const entry of readdirSync(bunDir)) {
-            if (entry.includes("kiro-acp-ai-provider")) {
-              const cached = join(bunDir, entry, "node_modules", "kiro-acp-ai-provider", "dist", "mcp-bridge.mjs")
-              if (existsSync(cached)) return cached
-            }
-          }
-        } catch { /* ignore */ }
-      }
-
-      const parent = dirname(dir)
-      if (parent === dir) break
-      dir = parent
-    }
-    return undefined
-  }
-
-  /**
-   * Resolve the MCP bridge script to a real filesystem path.
-   *
-   * Handles: dev symlinks, npm/bun installs, Bun-compiled binaries
-   * (virtual /$bunfs paths), .bun cache, ancestor node_modules, and
-   * XDG extraction for compiled binaries.
-   */
   private resolveBridgePath(): string {
-    if (this.resolvedBridgePath) return this.resolvedBridgePath
+    if (this.resolvedBridgePath) {
+      if (!this.verifyResolvedBridge || this.verifyResolvedBridge()) return this.resolvedBridgePath
+      this.temporaryBridgeCleanup?.()
+      this.resolvedBridgePath = undefined
+      this.verifyResolvedBridge = undefined
+      this.temporaryBridgeDirectory = undefined
+      this.temporaryBridgeCleanup = undefined
+    }
 
-    // Strategy 1: Direct path next to this module (dev with file: symlink)
     try {
-      if (typeof import.meta?.url === "string" && import.meta.url) {
-        const currentDir = dirname(fileURLToPath(import.meta.url))
+      const modulePath = typeof import.meta.url === "string" && import.meta.url
+        ? fileURLToPath(import.meta.url)
+        : typeof __filename === "string" ? __filename : undefined
+      const currentDir = modulePath ? dirname(modulePath) : typeof __dirname === "string" ? __dirname : undefined
+      if (currentDir && !currentDir.includes("$bunfs")) {
         const directPath = join(currentDir, "mcp-bridge.mjs")
-        if (!directPath.includes("$bunfs") && existsSync(directPath)) {
+        const info = lstatSync(directPath)
+        let trusted = process.platform === "win32"
+        if (!trusted && modulePath) {
+          const moduleInfo = statSync(modulePath)
+          // Group write must grant no access beyond the executing SDK module.
+          trusted = moduleInfo.isFile()
+            && (info.uid === process.getuid!() || info.uid === 0 || info.uid === moduleInfo.uid)
+            && (info.mode & 0o002) === 0
+            && ((info.mode & 0o020) === 0 || ((moduleInfo.mode & 0o020) !== 0 && info.gid === moduleInfo.gid))
+        }
+        if (info.isFile() && !info.isSymbolicLink() && trusted) {
           this.resolvedBridgePath = directPath
+          this.bridgeVerificationStub = undefined
           return directPath
         }
       }
-    } catch {
-      // import.meta.url not available (CJS)
-    }
+    } catch { /* use the embedded bridge */ }
 
-    // Strategy 2: node_modules in cwd
-    const nmBase = join(this.options.cwd, "node_modules")
-
-    const directNm = join(nmBase, "kiro-acp-ai-provider", "dist", "mcp-bridge.mjs")
-    if (existsSync(directNm)) {
-      this.resolvedBridgePath = directNm
-      return directNm
-    }
-
-    // Check bun's .bun cache
-    const bunDir = join(nmBase, ".bun")
-    if (existsSync(bunDir)) {
+    const source = embeddedBridge()
+    if (source) {
       try {
-        const entries = readdirSync(bunDir)
-        for (const entry of entries) {
-          if (entry.includes("kiro-acp-ai-provider")) {
-            const cached = join(
-              bunDir,
-              entry,
-              "node_modules",
-              "kiro-acp-ai-provider",
-              "dist",
-              "mcp-bridge.mjs",
-            )
-            if (existsSync(cached)) {
-              this.resolvedBridgePath = cached
-              return cached
-            }
-          }
-        }
-      } catch {
-        // Ignore
+        const extracted = extractBridge(source)
+        this.resolvedBridgePath = extracted.path
+        this.verifyResolvedBridge = extracted.verify
+        this.temporaryBridgeDirectory = extracted.temporaryDirectory
+        this.temporaryBridgeCleanup = extracted.cleanup
+        this.bridgeVerificationStub = source.stub
+        return extracted.path
+      } catch (error) {
+        throw new KiroACPConnectionError((error as Error).message)
       }
-    }
-
-    // Strategy 3: Walk up from cwd
-    const fromCwd = this.findBridgeInAncestors(this.options.cwd)
-    if (fromCwd) {
-      this.resolvedBridgePath = fromCwd
-      return fromCwd
-    }
-
-    // Strategy 4: Relative to binary/executable path
-    const binDir = dirname(process.argv[0] || "")
-    if (binDir) {
-      const fromBin = this.findBridgeInAncestors(binDir)
-      if (fromBin) {
-        this.resolvedBridgePath = fromBin
-        return fromBin
-      }
-    }
-
-    // Strategy 5: Extract embedded bridge to XDG data directory (compiled binary)
-    if (MCP_BRIDGE_SOURCE) {
-      const dataDir = getXdgDataHome()
-      const bridgeDir = join(dataDir, "kiro-acp-ai-provider")
-      const bridgePath = join(bridgeDir, "mcp-bridge.mjs")
-
-      if (existsSync(bridgePath)) {
-        try {
-          if (readFileSync(bridgePath, "utf-8") === MCP_BRIDGE_SOURCE) {
-            this.resolvedBridgePath = bridgePath
-            return bridgePath
-          }
-        } catch { /* re-extract below */ }
-      }
-
-      mkdirSync(bridgeDir, { recursive: true, mode: 0o700 })
-
-      // Best-effort cleanup of the legacy `.js` extraction (pre-1.7.8).
-      // The old file fails to load under Node because the XDG dir has no
-      // package.json declaring `"type": "module"`. Removing it avoids
-      // confusion and keeps the directory tidy.
-      try {
-        unlinkSync(join(bridgeDir, "mcp-bridge.js"))
-      } catch { /* not present, ignore */ }
-
-      const tmpPath = `${bridgePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-      writeFileSync(tmpPath, MCP_BRIDGE_SOURCE, { mode: 0o600, flag: "wx" })
-      renameSync(tmpPath, bridgePath)
-
-      this.resolvedBridgePath = bridgePath
-      return bridgePath
     }
 
     throw new KiroACPConnectionError(
-      "Could not find mcp-bridge.mjs. Ensure kiro-acp-ai-provider is installed.",
+      "No mcp-bridge.mjs next to the SDK module and no embedded bridge source. Build or reinstall kiro-acp-ai-provider.",
     )
   }
 

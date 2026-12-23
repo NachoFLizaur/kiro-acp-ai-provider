@@ -242,6 +242,12 @@ describe("getXdgDataHome", () => {
     expect(result).toBe("/custom/data/home")
   })
 
+  for (const value of ["relative/data", ".", "../data"]) test(`getXdgDataHome ignores relative XDG_DATA_HOME: ${value}`, () => {
+    process.env.XDG_DATA_HOME = value
+    delete process.env.LOCALAPPDATA
+    expect(getXdgDataHome()).toBe(join(homedir(), ".local", "share"))
+  })
+
   test("getXdgDataHome returns LOCALAPPDATA on Windows when XDG_DATA_HOME is unset", () => {
     // Arrange
     delete process.env.XDG_DATA_HOME
