@@ -437,6 +437,7 @@ export class ACPClient {
     KiroACPError,
     { method: string; process: WeakRef<childProcess.ChildProcess>; message?: string }
   >()
+  private readonly requestTimeouts = new WeakSet<object>()
   private readonly metadata = new Map<string, SessionMetadata>()
   private readonly sessionUsage = new Map<string, SessionMetadata["meteringUsage"]>()
   private logDirectory?: string
@@ -1189,7 +1190,8 @@ export class ACPClient {
           if (this.isStartupRPCFailure(error, "session/close") && (error.code === -32601 || error.code === -32602)) {
             throw new KiroV3CompatibilityError("probe cleanup failed: session close rejected")
           }
-          throw error
+          // A busy Kiro can close slowly, which says nothing about the check that just passed.
+          if (!this.requestTimeouts.has(error as object) || signal.aborted || !this.process?.stdin?.writable) throw error
         }
       }
     }
@@ -2735,7 +2737,9 @@ export class ACPClient {
               return
             }
           }
-          reject(this.createTimeoutError(method, timeoutMs))
+          const timeout = this.createTimeoutError(method, timeoutMs)
+          this.requestTimeouts.add(timeout)
+          reject(timeout)
         }, timeoutMs)
         : null
 
