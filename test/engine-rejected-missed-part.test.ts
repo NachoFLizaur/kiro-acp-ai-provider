@@ -31,22 +31,20 @@ for (const engine of engines) {
     } finally { ready.mockRestore(); if (restart) await client.stop(); await h.dispose() }
   })
 
-  test(`${engine}: a refused prompt without a missed part and a cancelled one count as delivered`, async () => {
+  test(`${engine}: a cancelled prompt with a missed part counts as delivered`, async () => {
     const h = sessionFixture(engine), headers = affinity("chat"), abort = new AbortController()
     let answer = "end"
     h.handle((m, p) => {
       if (m.method !== "session/prompt" || answer === "end") return
-      if (answer === "refuse") p.error(m.id, -32603, "The model is overloaded")
-      else { p.reply(m.id, { stopReason: "cancelled" }); abort.abort() }
+      p.reply(m.id, { stopReason: "cancelled" })
+      abort.abort()
       return true
     })
     try {
       const model = h.model()
       await turn(model, { headers, prompt: first.slice(0, 1) })
-      answer = "refuse"
-      await turn(model, { headers, prompt: [...first, user("refused")] })
       answer = "cancel"
-      const cancelled = [...first, user("refused"), assistant("Error"), ...exchange, user("stopped")]
+      const cancelled = [...first, ...exchange, user("stopped")]
       expect((await turn(model, { headers, prompt: cancelled, abortSignal: abort.signal })).body).toContain("EXTERNAL")
       answer = "end"
       expect((await turn(model, { headers, prompt: [...cancelled, assistant("part"), user("next")] })).body).toBe("next")

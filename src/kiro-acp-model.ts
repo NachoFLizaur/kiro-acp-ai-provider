@@ -2904,6 +2904,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     onToolCall: (pendingCall: PendingToolCall) => void
     attachPromise: (promptPromise: Promise<{ stopReason: string }>) => void
     replayCarry: (separate?: boolean) => void
+    /** Whether Kiro gave text or a tool call; reasoning alone answers nothing. */
+    answered: () => boolean
   } {
     const {
       sessionId,
@@ -3514,7 +3516,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       queueMicrotask(() => { void flushToolCalls().catch(error => abortOutput(error)) })
     }
 
+    let gaveAnswer = false
     const onToolCall = (pendingCall: PendingToolCall): void => {
+      gaveAnswer = true
       if (!engineFor(this.client).scopedTools && !this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       trackedTurn?.calls.add(pendingCall.callId)
       if (promptAbort.signal.aborted) {
@@ -3538,6 +3542,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const onUpdate = (update: SessionUpdate): void => {
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "agent_message_chunk" &&
+        String((update.content as { text?: unknown } | undefined)?.text ?? "").trim() !== "") gaveAnswer = true
       if (
         update.sessionUpdate === "tool_call_update" &&
         typeof update.toolCallId === "string" &&
@@ -3674,7 +3680,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (!separate) return
       if (reasoningStarted) writePart({ type: "reasoning-end", id: reasoningId })
       if (textStarted) writePart({ type: "text-end", id: textId })
-      reasoningStarted = textStarted = false
+      reasoningStarted = textStarted = gaveAnswer = false
     }
 
     const attachPromise = (promptPromise: Promise<{ stopReason: string }>): void => {
@@ -3959,7 +3965,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
     }
 
-    return { readable, onUpdate, onToolCall, attachPromise, replayCarry }
+    return { readable, onUpdate, onToolCall, attachPromise, replayCarry, answered: () => gaveAnswer }
   }
 
   private cancelledStreamResult(): LanguageModelV3StreamResult {
@@ -4254,7 +4260,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const written = late?.carry
       // What Kiro wrote after the calls is shown before the answer to their results.
       if (late) late.carry = { events: [], chars: 0 }
-      const { readable, onUpdate, onToolCall, attachPromise, replayCarry } = this.createPromptStream({
+      const { readable, onUpdate, onToolCall, attachPromise, replayCarry, answered: gaveAnswer } = this.createPromptStream({
         sessionId,
         promptAbort,
         initialOutputCharCount: 0,
@@ -4325,10 +4331,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const sent = wasSent()
       if (sent) {
         const seen = this.markSeen(sessionId, sessionAffinity, options.prompt)
-        // A refused prompt has not told Kiro what it missed, so the next one tells it again.
-        if (told) void promptPromise.catch(() => {
-          if (!promptAbort.signal.aborted && rememberedSeen(this.client, sessionId) === seen)
-            this.setSeen(sessionId, sessionAffinity, compared?.seen)
+        // Someone else may still answer a message that Kiro refused, and it was told nothing by it.
+        void promptPromise.catch(() => {
+          const crashed = hasLostProcess(this.client), stopped = !this.client.isRunning() && !crashed
+          // A crash can lose a turn that Kiro had begun, so what it missed is told again even then.
+          if (promptAbort.signal.aborted || gaveAnswer() && !(told && crashed) || stopped && !told) return
+          if (rememberedSeen(this.client, sessionId) !== seen) return
+          const query = userQueryIndexes(options.prompt)[0] ?? 0
+          this.setSeen(sessionId, sessionAffinity,
+            created ? describeHistory([]) : compared?.seen ?? describeHistory(options.prompt.slice(0, query)))
         })
       }
       if (sent && late && detached === !!late.detached) this.dropParkedTurn(late)

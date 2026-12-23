@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { hashPromptMessages } from "./session-affinity"
 
-/** How much of the host's history one Kiro session was given: a message count and one hash over them. */
+/** How much of the host's history one Kiro session was given: a message count, possibly zero, and one hash over them. */
 export interface SeenHistory { count: number; digest: string }
 
 const MAX_SESSIONS = 1024
@@ -32,7 +32,7 @@ export function forgetSeen(client: object, sessionId: string): void { clients.ge
 /** The largest seen part that this history starts with; an edited or shortened history has none. */
 function largestSeen(prompt: LanguageModelV3Prompt, marks: Array<SeenHistory | undefined>): SeenHistory | undefined {
   const hashes = hashPromptMessages(prompt)
-  return marks.filter(mark => mark && Number.isSafeInteger(mark.count) && mark.count > 0 &&
+  return marks.filter(mark => mark && Number.isSafeInteger(mark.count) && mark.count >= 0 &&
     mark.count <= hashes.length && digest(hashes.slice(0, mark.count)) === mark.digest)
     .sort((a, b) => b!.count - a!.count)[0]
 }
