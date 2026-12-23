@@ -50,7 +50,7 @@ test("six near-maximum bridge argument records fit the aggregate allowance", () 
   expect(Reflect.get(router, "lanes").get("session").pendingCorrelations.size).toBe(6)
 })
 
-isolated("model announcements stop at stream closure while a native tool turn remains pending", async () => {
+isolated("model announcements after stream closure are matched only while the native tool turn is held", async () => {
   const h = v3Harness(), model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 0 } })
   let sid = ""
   let late: (update: any) => void = () => {}
@@ -73,7 +73,10 @@ isolated("model announcements stop at stream closure while a native tool turn re
     const correlate = spyOn(h.client.getLaneRouter()!, "correlate")
     try {
       late({ sessionUpdate: "tool_call", toolCallId: "late", toolName: "echo", rawInput: {} })
-      expect(correlate).not.toHaveBeenCalled()
+      expect(correlate).toHaveBeenCalledTimes(1)
+      Reflect.get(model, "pendingTurns").clear()
+      late({ sessionUpdate: "tool_call", toolCallId: "later", toolName: "echo", rawInput: {} })
+      expect(correlate).toHaveBeenCalledTimes(1)
     } finally { correlate.mockRestore() }
   } finally { pending?.mockRestore(); observe.mockRestore(); await h.dispose() }
 })

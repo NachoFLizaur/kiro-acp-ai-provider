@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import * as fs from "node:fs"
 import { join, dirname } from "node:path"
-import { hostname, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { createPrivateAgent, sweepPrivateAgents } from "../src/private-agent"
 import { generateToollessAgentConfig } from "../src/agent-config"
 
@@ -101,7 +101,7 @@ test("a transient ENOENT after parent verification retries profile allocation in
 function markDead(agent: ReturnType<typeof createPrivateAgent>, patch: Record<string, unknown> = {}) {
   const path = join(agent.directory, "owner.json")
   const marker = JSON.parse(fs.readFileSync(path, "utf8"))
-  fs.chmodSync(path, 0o600); fs.writeFileSync(path, JSON.stringify({ ...marker, pid: 987654321, ...patch })); fs.chmodSync(path, 0o400)
+  fs.chmodSync(path, 0o600); fs.writeFileSync(path, JSON.stringify({ ...marker, owner: marker.owner.replace(/[0-9]+$/, "987654321"), ...patch })); fs.chmodSync(path, 0o400)
 }
 
 for (const component of [".kiro", "agents"]) test(`stale sweep never follows a symlinked ${component} directory`, () => {
@@ -139,7 +139,7 @@ for (const status of ["ESRCH", "EPERM", "EINVAL", "alive"]) test(`stale sweep re
 for (const kind of ["other-host", "missing-marker", "extra-file", "foreign-owner", "link"]) test(`stale sweep retains ${kind}`, () => {
   const { agent, parent, root } = fixture(); markDead(agent)
   let restore = () => {}
-  if (kind === "other-host") markDead(agent, { hostname: hostname() + "-other" })
+  if (kind === "other-host") markDead(agent, { owner: `${"0".repeat(16)}-987654321` })
   if (kind === "missing-marker") { fs.chmodSync(agent.directory, 0o700); fs.unlinkSync(join(agent.directory, "owner.json")) }
   if (kind === "extra-file") { fs.chmodSync(agent.directory, 0o700); fs.writeFileSync(join(agent.directory, "extra"), "keep") }
   if (kind === "foreign-owner") {

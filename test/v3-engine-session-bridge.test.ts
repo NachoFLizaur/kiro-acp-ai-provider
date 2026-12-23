@@ -49,7 +49,7 @@ test("direct v3 loads refresh the retained path without replacing the bridge bin
     const session = await h.client.createSessionWithToolsPath(first)
     const binding = Reflect.get(h.client, "sessionMcpEntries").get(session.sessionId)
     await h.client.loadSession(session.sessionId, second)
-    expect(Reflect.get(h.client, "sessionMcpEntries").get(session.sessionId)).toBe(binding)
+    expect(Reflect.get(h.client, "sessionMcpEntries").get(session.sessionId)).toEqual(binding)
     expect(h.client.getSessionToolsFilePath(session.sessionId)).toBe(first)
     expect(JSON.parse(readFileSync(first, "utf8"))).toEqual(JSON.parse(readFileSync(second, "utf8")))
     expect(h.processes[0]!.messages.find(m => m.method === "session/load").params.mcpServers).toEqual(binding)

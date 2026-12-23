@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto"
 
 export const PAGE_CHARS = 20000
-const RESULT_CHARS = 500000
+export const RESULT_CHARS = 500000
 const CACHE_CHARS = 2000000
 const CACHE_ENTRIES = 8
 const TTL_MS = 300000

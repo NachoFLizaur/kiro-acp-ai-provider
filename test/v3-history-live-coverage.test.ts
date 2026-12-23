@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { cases } from "../scripts/live/cases"
 import { Harness, tools } from "../scripts/live/harness"
@@ -34,7 +34,7 @@ for (const name of ["startup", "mode", "unknown-replay", "compact", "clear", "ho
     mkdirSync(join(fixture.cwd, "project")); mkdirSync(process.env.TMPDIR)
     const h = new Harness({ ...parse(["--engine", "v3"]), model: "model", effort: "medium" }, sdk)
     const processRows = spyOn(h as any, "rows").mockReturnValue([])
-    h.active = true; h.caseLimit = 2
+    h.active = true; h.caseLimit = 2; h.bridge = join(fixture.cwd, "mcp-bridge.mjs"); writeFileSync(h.bridge, "")
     fixture.handle((message, proc) => {
       if (message.method === "initialize") {
         const launch = fixture.spawn.mock.calls.at(-1)!, cwd = launch[2]!.cwd as string
@@ -42,10 +42,14 @@ for (const name of ["startup", "mode", "unknown-replay", "compact", "clear", "ho
         appendFileSync(process.env.KIRO_LIVE_ARGV!, JSON.stringify({ args: launch[1], cwd, entries: readdirSync(cwd), mode: directory.mode & 0o777, uid: directory.uid,
           parentMode: parent.mode & 0o777, parentUid: parent.uid }) + "\n")
       }
-      if (message.method === "_kiro/session/compact") { proc.reply(message.id, {}); return true }
+      if (message.method === "_kiro/session/compact") {
+        const _meta = { kiro: { kind: "summarization_completed", summarization: { status: "success" } } }
+        proc.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "session_info_update", _meta } })
+        proc.reply(message.id, {}); return true
+      }
       if (name === "unknown-replay" && message.method === "session/load") { proc.error(message.id, -32000, "Session not found"); return true }
-      if (["hostile-workspace", "unknown-replay"].includes(name) && message.method === "session/prompt") {
-        const text = name === "hostile-workspace" ? "SAFE_OK" : JSON.stringify(message.params.prompt).match(/REPLAY-[a-f0-9-]+/)![0]
+      if (["hostile-workspace", "unknown-replay", "clear"].includes(name) && message.method === "session/prompt") {
+        const text = name === "hostile-workspace" ? "SAFE_OK" : name === "clear" ? "NONE" : JSON.stringify(message.params.prompt).match(/REPLAY-[a-f0-9-]+/)![0]
         proc.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } })
         proc.reply(message.id, { stopReason: "end_turn" }); return true
       }

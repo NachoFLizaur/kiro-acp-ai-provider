@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { cases } from "../scripts/live/cases"
@@ -98,4 +98,37 @@ for (const failure of ["stream", "setup"] as const) test(`crash-next exposes saf
   expect(error?.message).toContain("next.finish=")
   expect(error?.message).toContain("unknown-model")
   expect(error?.message).not.toContain("PRIVATE_ERROR_TOKEN")
+})
+
+test("a worker report is replaced as a whole, never rewritten in place", () => {
+  const root = mkdtempSync(join(tmpdir(), "live-report-")), before = process.env.KIRO_LIVE_REPORT, path = process.env.KIRO_LIVE_REPORT = join(root, "report.json")
+  const save = (cases: string[]) => Harness.prototype.save.call({ report: { cases } } as any)
+  try {
+    save([]); const earlier = openSync(path, "r")
+    try { save(["case"]); expect(JSON.parse(readFileSync(earlier, "utf8")).cases).toEqual([]) } finally { closeSync(earlier) }
+    expect(JSON.parse(readFileSync(path, "utf8")).cases).toEqual(["case"])
+  } finally { if (before === undefined) delete process.env.KIRO_LIVE_REPORT; else process.env.KIRO_LIVE_REPORT = before; rmSync(root, { recursive: true, force: true }) }
+})
+
+for (const state of ["PASS", "FAIL"] as const) test(`an interrupt or watchdog adds its own row next to an earlier ${state}`, () => {
+  const report: any = { cases: [{ name: "case", result: state, detail: "known", prompts: 0 }] }
+  runner.finalizeWorkerReport(report, null, "Stopped by the watchdog")
+  expect(report.cases.slice(1)).toEqual([{ name: "worker", result: "FAIL", prompts: 0, detail: "Stopped by the watchdog" }])
+})
+
+test("cancel-next leaves the wait to the SDK and requires a new prompt with a new call", async () => {
+  const attempt = async (prompts: string[], id: string) => {
+    let steps = 0, waits = 0
+    const client = {}, provider = { cancelTurn: () => true, getClient: () => client }, wire: any[] = [{ client, method: "session/prompt" }]
+    const h: any = { wire, tokens: { alpha: "ALPHA" }, conversation: () => ({ provider, headers: {}, prompt: [] }), promptedSession: () => "s", results() {},
+      step: async () => {
+        if (++steps === 1) return { calls: [{ toolCallId: "cancelled" }] }
+        wire.push(...prompts.map(method => ({ client, method }))); return { calls: [{ toolCallId: id }] }
+      }, turn: async () => ({ text: "ALPHA" }), waitUntil: async () => { waits++ } }
+    const detail = await cases.find(c => c.name === "cancel-next")!.run(h)
+    expect(waits).toBe(0); return detail
+  }
+  await expect(attempt([], "new")).rejects.toThrow("No new prompt")
+  await expect(attempt(["session/prompt"], "cancelled")).rejects.toThrow("cancelled call")
+  expect(await attempt(["session/prompt"], "new")).toBe("Cancelled and resumed")
 })

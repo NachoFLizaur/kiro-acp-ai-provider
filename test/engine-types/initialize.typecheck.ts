@@ -2,9 +2,13 @@ import type { ACPClient, InitializeResult, ACPClientOptions, KiroACPProviderSett
 
 declare const client: ACPClient
 declare const result: InitializeResult
-const name: string = result.agentInfo.name
+const name: string | undefined = result.agentInfo?.name
 void name
-void client.start().then(initialized => initialized.agentInfo.version)
+// @ts-expect-error A v3 reply may omit agentInfo.
+void result.agentInfo.name
+const minimal: InitializeResult = { agentCapabilities: {} }
+void minimal
+void client.start().then(initialized => initialized.agentInfo?.version)
 const options: ACPClientOptions = { cwd: "/project", engine: "v3" }
 const provider: KiroACPProviderSettings = { engine: "v2" }
 const models: ListModelsOptions = { engine: "v3" }

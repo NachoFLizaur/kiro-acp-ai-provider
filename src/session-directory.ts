@@ -2,9 +2,10 @@ import { createHash } from "node:crypto"
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, type Stats } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
+import { checkAncestors, checkDirectory, checkedLocation, lastResortDirectory, prepareDirectory } from "./private-directory"
 import { getXdgDataHome } from "./session-storage"
 import { isInsideDirectory, sameIdentity } from "./private-filesystem"
+import { ownerTag, sweepAbandoned } from "./private-owner"
 
 class UnsafeSessionDirectory extends Error {}
 
@@ -19,17 +20,19 @@ export interface SessionDirectory {
 export function createSessionDirectory(workspace: string): SessionDirectory {
   const canonicalWorkspace = realpathSync.native(workspace)
   const key = createHash("sha256").update(canonicalWorkspace).digest("hex")
+  const lastResort = lastResortDirectory(canonicalWorkspace, "cwd")
   const failures: string[] = []
   const attempt = (path: string, temporary: boolean, retry = 0): SessionDirectory | undefined => {
     try {
       const location = checkedLocation(path)
       const checkedPath = join(location.ancestor, ...location.missing)
-      if (isInsideDirectory(canonicalWorkspace, checkedPath))
+      if (isInsideDirectory(canonicalWorkspace, checkedPath) && checkedPath !== lastResort)
         throw new Error("Session directory parent is inside the workspace")
       const parent = prepareDirectory(checkedPath)
-      if (isInsideDirectory(canonicalWorkspace, parent))
+      if (isInsideDirectory(canonicalWorkspace, parent) && parent !== lastResort)
         throw new Error("Session directory parent is inside the workspace")
-      const directory = temporary ? mkdtempSync(join(parent, "workspace-")) : join(parent, key)
+      if (temporary) sweepAbandoned(parent, "workspace-", rmdirSync)
+      const directory = temporary ? mkdtempSync(join(parent, `workspace-${ownerTag()}-`)) : join(parent, key)
       if (temporary) chmodSync(directory, 0o700)
       else {
         try { lstatSync(directory) } catch (error) {
@@ -44,9 +47,9 @@ export function createSessionDirectory(workspace: string): SessionDirectory {
         try {
           checkAncestors(parent); checkDirectory(parent, true); checkDirectory(directory, true)
           const info = lstatSync(directory)
-          if (identity && !sameIdentity(info, identity)) throw new Error("directory replaced")
-          if (process.platform !== "win32" && (info.mode & 0o777) !== 0o700) throw new Error("directory is not private")
-          if (readdirSync(directory).length !== 0) throw new Error("directory is not empty")
+          if (identity && !sameIdentity(info, identity)) throw new Error(`${directory}: directory replaced`)
+          if (process.platform !== "win32" && (info.mode & 0o777) !== 0o700) throw new Error(`${directory}: directory is not private`)
+          if (readdirSync(directory).length !== 0) throw new Error(`${directory}: directory is not empty`)
           identity ??= info
         } catch (error) {
           throw new UnsafeSessionDirectory(`Private session cwd verification failed: ${(error as Error).message}`)
@@ -79,5 +82,7 @@ export function createSessionDirectory(workspace: string): SessionDirectory {
       failures.push((error as Error).message)
     }
   }
-  throw new Error(`Could not create a private session cwd. ${failures.join("; ")}`)
+  throw new Error(
+    `Could not create a private session cwd. ${failures.join("; ")}. Set XDG_DATA_HOME to a private directory outside the workspace.`
+  )
 }

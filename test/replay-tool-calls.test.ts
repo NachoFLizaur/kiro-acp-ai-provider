@@ -77,7 +77,7 @@ test("v2 replay after recovery retains a completed side effect instead of inviti
     for await (const _ of result.stream) {}
     recovery = false
   }
-  const prompts = h.processes[0].messages.filter((m: any) => m.method === "session/prompt")
+  const prompts = h.processes.at(-1).messages.filter((m: any) => m.method === "session/prompt")
   expect(prompts).toHaveLength(2)
   for (const request of prompts) {
     const sent = request.params.prompt[0].text

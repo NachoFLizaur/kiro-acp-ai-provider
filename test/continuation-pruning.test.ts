@@ -14,7 +14,6 @@ for (const [name, prefix] of Object.entries({
   exact: history,
   pruneToolParts: [user("q1"), answer("look"), answer("done"), user("q2")],
   dropOldTools: [user("q1"), answer("done"), user("q2")],
-  summaryThenQuery: [user("summary of earlier"), answer("summary"), user("q2")],
   systemChanged: [{ role: "system", content: "different" }, ...history],
 })) test(`anonymous continuation accepts ${name}`, () => expect(compatibleContinuation(saved, [...prefix, ...pair], calls, ["p"])).toBe(true))
 
@@ -24,6 +23,7 @@ for (const [name, prompt] of Object.entries({
   appendedUserAfterQuery: [...history, user("extra"), ...pair],
   editedMiddle: [history[0], answer("edited"), history[3], history[4], ...pair],
   pairFirst: [...pair, ...history],
+  summaryThenQuery: [user("summary of earlier"), answer("summary"), user("q2")],
   queryOnlyEdited: [user("q2 edited"), ...pair],
 })) test(`anonymous continuation refuses ${name}`, () => expect(compatibleContinuation(saved, prompt, calls, ["p"])).toBe(false))
 
@@ -33,7 +33,7 @@ test("a complete same-history copy and an isolated replacement summary have diff
   expect(compatibleContinuation(proof, [user("summarized conversation"), ...pair], calls, ["p"])).toBe(false)
   expect(compatibleContinuation(proof, pair, calls, ["p"])).toBe(true)
   expect(compatibleContinuation(proof, [result("p")], calls, ["p"])).toBe(true)
-  expect(compatibleContinuation(saved, [user("summary"), history[4], ...pair], calls, ["p"])).toBe(true)
+  expect(compatibleContinuation(saved, [user("summary"), history[4], ...pair], calls, ["p"])).toBe(false)
 })
 
 test("unknown replacement history cannot borrow overlap from a recorded current tool batch", () => {
@@ -96,23 +96,23 @@ test("settled output pruning preserves tool names, message order and pending rec
   for (const check of [compatibleContinuation, continuationIdentityMatches]) expect(check(pendingSaved, [...prefix, pair[0], changedPending], calls, ["p"])).toBe(false)
 })
 
-const reviewerHistory = [user("task"), answer("a1"), user("q1"), answer("a2"), user("q2"), { role: "assistant", content: [{ type: "text", text: "step1" }, call("x")] }, result("x")]
-const reviewerSaved = captureContinuationHistory(reviewerHistory as any, 4)!
+const longHistory = [user("task"), answer("a1"), user("q1"), answer("a2"), user("q2"), { role: "assistant", content: [{ type: "text", text: "step1" }, call("x")] }, result("x")]
+const longSaved = captureContinuationHistory(longHistory as any, 4)!
 for (const [name, prefix] of Object.entries({
-  windowStartsAtResult: [reviewerHistory[6]],
-  windowStartsAtStep: reviewerHistory.slice(5),
-  stepTextOnlyPruned: [...reviewerHistory.slice(0, 5), answer("step1")],
-  stepCallPrunedResultKept: [...reviewerHistory.slice(0, 5), answer("step1"), result("x")],
-  shorterLeadingSummary: [user("summary"), ...reviewerHistory.slice(4)],
-})) test(`anonymous continuation accepts reviewer pruning ${name}`, () => {
-  expect(compatibleContinuation(reviewerSaved, [...prefix, ...pair] as any, calls, ["p"])).toBe(true)
+  windowStartsAtResult: [longHistory[6]],
+  windowStartsAtStep: longHistory.slice(5),
+  stepTextOnlyPruned: [...longHistory.slice(0, 5), answer("step1")],
+  stepCallPrunedResultKept: [...longHistory.slice(0, 5), answer("step1"), result("x")],
+})) test(`anonymous continuation accepts a shortened history ${name}`, () => {
+  expect(compatibleContinuation(longSaved, [...prefix, ...pair] as any, calls, ["p"])).toBe(true)
 })
 for (const [name, prefix] of Object.entries({
-  keepFirstSummaryMiddle: [reviewerHistory[0], user("summary of middle"), ...reviewerHistory.slice(4)],
-  keepFirstSummaryAssistant: [reviewerHistory[0], answer("summary"), ...reviewerHistory.slice(4)],
-  queryAnnotated: [...reviewerHistory.slice(0, 4), user("q2\n<reminder>time 12:00</reminder>"), ...reviewerHistory.slice(5)],
-})) test(`anonymous continuation refuses reviewer changed history ${name}`, () => {
+  shorterLeadingSummary: [user("summary"), ...longHistory.slice(4)],
+  keepFirstSummaryMiddle: [longHistory[0], user("summary of middle"), ...longHistory.slice(4)],
+  keepFirstSummaryAssistant: [longHistory[0], answer("summary"), ...longHistory.slice(4)],
+  queryAnnotated: [...longHistory.slice(0, 4), user("q2\n<reminder>time 12:00</reminder>"), ...longHistory.slice(5)],
+})) test(`anonymous continuation refuses a rewritten history ${name}`, () => {
   const candidate = [...prefix, ...pair] as any
-  expect(compatibleContinuation(reviewerSaved, candidate, calls, ["p"])).toBe(false)
-  expect(continuationIdentityMatches(reviewerSaved, candidate, calls, ["p"])).toBe(true)
+  expect(compatibleContinuation(longSaved, candidate, calls, ["p"])).toBe(false)
+  expect(continuationIdentityMatches(longSaved, candidate, calls, ["p"])).toBe(true)
 })

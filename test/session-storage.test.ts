@@ -171,7 +171,7 @@ describe("session-storage", () => {
     expect(data.kiroSessionId).toBe("sess-newdir")
   })
 
-  test("persisted data contains only kiroSessionId and lastUsed", () => {
+  test("persisted data contains only the session, its owner and lastUsed", () => {
     // Arrange
     const cwd = "/project/minimal-data"
     const affinityId = "aff-minimal"
@@ -184,8 +184,9 @@ describe("session-storage", () => {
     const raw = readFileSync(filePath, "utf-8")
     const data = JSON.parse(raw)
     const keys = Object.keys(data)
-    expect(keys).toHaveLength(2)
+    expect(keys).toHaveLength(3)
     expect(keys).toContain("kiroSessionId")
+    expect(data.affinityId).toBe(affinityId)
     expect(keys).toContain("lastUsed")
   })
 

@@ -1,6 +1,6 @@
 import { statSync } from "node:fs"
 import { delimiter, isAbsolute } from "node:path"
-import { resolveKiroExecutable } from "./kiro-command"
+import { excludedDirectories, resolveKiroExecutable } from "./kiro-command"
 import type { ACPClientOptions } from "./acp-client"
 import { KiroV3CompatibilityError } from "./kiro-engine"
 
@@ -16,7 +16,7 @@ export function kiroCliIdentity(options: ACPClientOptions): string | undefined {
   const paths = (env.PATH ?? "").split(delimiter)
   if (paths.some(path => !isAbsolute(path))) return
   try {
-    const path = resolveKiroExecutable(env, options.cwd)
+    const path = resolveKiroExecutable(env, excludedDirectories(options.cwd))
     const stat = statSync(path, { bigint: true })
     return JSON.stringify([path, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String))
   } catch {}
@@ -36,6 +36,7 @@ export async function checkEngineCompatibility(
 ): Promise<void> {
   if (!identity) return check()
   let pending = compatibility.get(identity)
+  const shared = pending !== undefined
   if (!pending) {
     pending = Promise.resolve().then(check).then<Compatibility, Compatibility>(() => ({ supported: true }), error => {
       if (error instanceof KiroV3CompatibilityError) return { supported: false, cause: error.compatibilityCause }
@@ -45,7 +46,12 @@ export async function checkEngineCompatibility(
     compatibility.set(identity, pending)
     if (compatibility.size > 32) compatibility.delete(compatibility.keys().next().value!)
   }
-  const result = await pending
+  let result: Compatibility
+  try { result = await pending } catch (error) {
+    // Another client's login or transport failure says nothing about this one.
+    if (shared) return checkEngineCompatibility(identity, check)
+    throw error
+  }
   if (!result.supported) throw new KiroV3CompatibilityError(result.cause)
 }
 

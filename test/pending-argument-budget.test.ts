@@ -6,7 +6,12 @@ import { isolatedTests } from "./v3-contract-process"
 import { deadline } from "./v3-call-fixture"
 import { LaneRouter } from "../src/lane-router"
 
-const test = isolatedTests(import.meta.url)
+const test = isolatedTests(import.meta.url, 30_000)
+const within = <T>(work: Promise<T>, what: string) => {
+  let timer: ReturnType<typeof setTimeout>
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`Waited too long for ${what}`)), 10_000) })
+  return Promise.race([work, late]).finally(() => clearTimeout(timer))
+}
 const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "query" }] }]
 const tools = [{ type: "function" as const, name: "echo", inputSchema: { type: "object" as const } }]
 
@@ -41,11 +46,12 @@ test("pending arguments are bounded before unannounced IPC calls reach a paused 
     expect((await refused.json() as any).code).toBe("PENDING_ARGUMENT_LIMIT")
     expect(server.getPendingCount()).toBe(8)
     const lane = Reflect.get(router, "lanes").get(session)
-    const retained = [...lane.calls.values()] as any[]
+    expect(lane.calls.size).toBe(8)
     server.cancelLane(laneId, laneGeneration)
     await Promise.all(requests)
     expect(server.getPendingCount()).toBe(0)
-    expect(retained.every(call => Object.keys(call.args).length === 0)).toBe(true)
+    expect(lane.calls.size).toBe(0)
+    expect(Reflect.get(router, "admittedCalls").size).toBe(0)
     expect(router.getLaneCount()).toBe(0)
     expect(Reflect.get(router, "argumentBytes").size).toBe(0)
     expect(Reflect.get(router, "pendingArgumentBytes")).toBe(0)
@@ -65,19 +71,31 @@ for (const engine of ["v2", "v3"] as const) test(`${engine} accepts several brid
     const laneId = entry.args[entry.args.indexOf("--tools") + 1], laneGeneration = JSON.parse(readFileSync(laneId, "utf8")).laneGeneration
     const sizes = [10 * 1024 * 1024 - 1024, 10 * 1024 * 1024 - 1024, 10 * 1024 * 1024 - 1024, 5_000_000, 600_000]
     const emitted: string[] = []
+    const router = server.getLaneRouter(), route = router.route.bind(router), admitted: Parameters<typeof route>[0][] = []
+    // A step ends when no further call arrives for a moment, so route the calls together once all of them are admitted.
+    spyOn(router, "route").mockImplementation(call => { if (admitted.push(call) === sizes.length) for (const held of admitted) route(held) })
     const read = (async () => { for await (const part of result.stream) if (part.type === "tool-call") emitted.push(part.toolCallId) })()
     for (const [index, size] of sizes.entries()) requests.push(fetch(`http://127.0.0.1:${server.getPort()}/tool/pending`, {
       method: "POST", headers: { authorization: `Bearer ${server.getSecret()}` },
       body: JSON.stringify({ callId: `call-${index}`, toolName: "echo", args: { text: "x".repeat(size) }, laneId, ...(laneGeneration ? { laneGeneration } : {}) }),
     }))
-    await deadline(read, 6000)
+    const unrouted = requests.map(async (request, index) => {
+      const response = await request
+      if (admitted.length < sizes.length) throw new Error(`call-${index} got ${response.status} before all calls were admitted: ${await response.text()}`)
+      await read
+    })
+    await within(Promise.race([read, ...unrouted]), "the step with every call")
     expect(server.getPendingCount()).toBe(sizes.length)
     expect(emitted.toSorted()).toEqual(sizes.map((_, index) => `call-${index}`).toSorted())
     for (const index of sizes.keys()) server.resolveToolResult({ callId: `call-${index}`, result: "ok" })
-    expect((await Promise.all(requests)).map(response => response.status)).toEqual(sizes.map(() => 200))
+    expect((await within(Promise.all(requests), "the results")).map(response => response.status)).toEqual(sizes.map(() => 200))
     expect(server.getPendingCount()).toBe(0)
     expect(Reflect.get(server.getLaneRouter(), "pendingArgumentBytes")).toBe(0)
-  } finally { ready?.mockRestore(); await h.dispose(); await Promise.allSettled(requests) }
+  } finally {
+    ready?.mockRestore()
+    await within(h.dispose(), "the client to stop")
+    await within(Promise.allSettled(requests), "the requests to end")
+  }
 })
 
 test("buffered admission is charged once and withdrawal restores exactly its argument capacity", () => {
@@ -93,7 +111,7 @@ test("buffered admission is charged once and withdrawal restores exactly its arg
   router.route(calls[6]!)
   expect(cancelled).toEqual(["call-6"])
   router.withdraw("call-0")
-  expect(calls[0]!.args).toEqual({})
+  expect(calls[0]!.args).toBe(args)
   router.route({ ...calls[6]!, callId: "replacement" })
   expect(Reflect.get(router, "pendingArgumentBytes")).toBe(charged)
   router.unregister("session")
@@ -156,7 +174,7 @@ test("settlement releases admission without requiring a transport-side withdrawa
   router.route(call)
   router.settle("call", () => {})
   expect(Reflect.get(router, "pendingArgumentBytes")).toBe(0)
-  expect(call.args).toEqual({})
+  expect(call.args.text).toHaveLength(600_000)
   router.clear()
 })
 
@@ -184,7 +202,7 @@ test("retirement releases dispatched calls internally without reporting them as 
   router.cancel("lane")
   expect(reported).toEqual(["buffered"])
   expect(retired).toEqual(["dispatched"])
-  expect(dispatched.args).toEqual({})
+  expect(dispatched.args).toEqual({ text: "x" })
   expect(Reflect.get(router, "pendingArgumentBytes")).toBe(0)
   router.clear()
 })

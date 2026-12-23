@@ -13,6 +13,7 @@ import * as http from "node:http"
 import type * as net from "node:net"
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { LaneRouter } from "./lane-router"
+import { RESULT_CHARS } from "./tool-result-pager"
 import { deriveToolTimeLimits } from "./tool-time-limit"
 
 // ---------------------------------------------------------------------------
@@ -83,6 +84,8 @@ export interface IPCServer {
   getRetiredCallIds(): readonly string[]
   getLaneRouter(): LaneRouter
   resolveToolResult(request: ToolResultRequest): void
+  /** Ask before resolving a held call; true only once its original host result was written to the bridge. */
+  resultWritten?(callId: string): Promise<boolean>
   cancelToolCall(callId: string): boolean
 }
 
@@ -162,7 +165,22 @@ function respond(res: http.ServerResponse, statusCode: number, body: unknown): v
     "Content-Type": "application/json",
     "Content-Length": Buffer.byteLength(json),
   })
-  res.end(json)
+  // Some runtimes emit "finish" while bytes are still queued, so end only after the flush.
+  if (res.write(json)) res.end()
+  else res.once("drain", () => res.end())
+}
+
+// Keep one character more than the bridge stores, so its pager still reports the truncation.
+function limitResultText(request: ToolResultRequest): ToolResultRequest {
+  if (request.content?.some(block => block.type !== "text")) return request
+  let remaining = RESULT_CHARS + 1
+  const content = request.content?.flatMap(block => {
+    if (!remaining) return []
+    const text = block.text?.slice(0, remaining)
+    remaining -= text?.length ?? 0
+    return { ...block, text }
+  })
+  return { ...request, result: request.result?.slice(0, RESULT_CHARS + 1), ...(content ? { content } : {}) }
 }
 
 // ---------------------------------------------------------------------------
@@ -176,11 +194,15 @@ interface PendingCallEntry {
   reject: (error: Error) => void
   toolName: string
   timer: ReturnType<typeof setTimeout>
+  hostResult?: ToolExecuteResponse
+  written?: Promise<boolean>
+  settleWritten?: (written: boolean) => void
 }
 
 const MAX_BODY_SIZE = 10 * 1024 * 1024 // 10 MB
 const MAX_BODY_INTAKE = 64 * 1024 * 1024
 const MAX_PENDING_CALLS = 1_000
+const STOP_LIMIT_MS = 1_000
 const MAX_RETIRED_CALL_IDS = 1_000
 const CANCELLED_RESULT: ToolExecuteResponse = {
   status: "error",
@@ -190,6 +212,7 @@ const CANCELLED_RESULT: ToolExecuteResponse = {
 
 class IPCServerImpl implements IPCServer {
   private server: http.Server | null = null
+  private closing?: Promise<void>
   private port: number | null = null
   private readonly host: string
   private readonly callMs: number
@@ -197,6 +220,7 @@ class IPCServerImpl implements IPCServer {
   private readonly pendingCalls = new Map<string, PendingCallEntry>()
   private readonly bodyIntake = { bytes: 0 }
   private readonly retiredCallIds: Set<string>
+  private readonly completedCallIds = new Set<string>()
   private readonly laneRouter: LaneRouter
   private readonly secret: string
   private readonly canDeliverResult: IPCServerOptions["canDeliverResult"]
@@ -239,7 +263,7 @@ class IPCServerImpl implements IPCServer {
     }
 
     this.startTime = Date.now()
-    this.server = http.createServer((req, res) => {
+    const server = this.server = http.createServer((req, res) => {
       this.handleRequest(req, res).catch((err) => {
         if (!res.headersSent) {
           if (err instanceof Error && err.message === "PAYLOAD_TOO_LARGE") {
@@ -252,12 +276,14 @@ class IPCServerImpl implements IPCServer {
     })
 
     return new Promise<number>((resolve, reject) => {
-      this.server!.listen(0, this.host, () => {
-        const addr = this.server!.address() as net.AddressInfo
+      server.listen(0, this.host, () => {
+        // stop() cannot close a server whose listen is still under way.
+        if (this.server !== server) { server.close(); reject(new Error("IPC server was stopped")); return }
+        const addr = server.address() as net.AddressInfo
         this.port = addr.port
         resolve(this.port)
       })
-      this.server!.on("error", reject)
+      server.on("error", reject)
     })
   }
 
@@ -277,18 +303,25 @@ class IPCServerImpl implements IPCServer {
     this.laneRouter.clear()
     this.disconnectListeners.clear()
 
-    if (this.server) {
-      // Resolving pending calls resumes their handlers in the next microtask.
-      // Let respond() end the SERVER_SHUTDOWN responses before dropping sockets.
-      await Promise.resolve()
-      await new Promise<void>((resolve) => {
-        this.server!.close(() => resolve())
-        this.server!.closeIdleConnections?.()
-        this.server!.closeAllConnections?.()
-      })
-      this.server = null
-      this.port = null
-    }
+    if (this.server) await (this.closing ??= this.close(this.server))
+  }
+
+  private async close(server: http.Server): Promise<void> {
+    // Resolving pending calls resumes their handlers in the next microtask.
+    // Let respond() end the SERVER_SHUTDOWN responses before dropping sockets.
+    await Promise.resolve()
+    await new Promise<void>((resolve) => {
+      // A frozen bridge can keep its connection open, and some runtimes then never report the close.
+      const timer = setTimeout(resolve, STOP_LIMIT_MS)
+      timer.unref?.()
+      server.close(() => { clearTimeout(timer); resolve() })
+      server.closeIdleConnections?.()
+      server.closeAllConnections?.()
+    })
+    this.closing = undefined
+    if (this.server !== server) return
+    this.server = null
+    this.port = null
   }
 
   getPort(): number | null {
@@ -317,6 +350,8 @@ class IPCServerImpl implements IPCServer {
   }
 
   retireCall(callId: string): void {
+    // A cancellation can cross with the result of a call that has already finished.
+    if (this.completedCallIds.has(callId)) return
     const first = !this.retiredCallIds.has(callId)
     this.retiredCallIds.add(callId)
     if (this.retiredCallIds.size > MAX_RETIRED_CALL_IDS) {
@@ -334,7 +369,7 @@ class IPCServerImpl implements IPCServer {
   }
 
   resolveToolResult(request: ToolResultRequest): void {
-    const { callId, result, isError, content } = request
+    const { callId, result, isError, content } = this.canDeliverResult ? limitResultText(request) : request
     const pending = this.pendingCalls.get(callId)
     if (!pending) return
 
@@ -347,7 +382,14 @@ class IPCServerImpl implements IPCServer {
       ...(isError ? { error: result } : { result }),
       ...(content ? { content } : {}),
     }
+    pending.hostResult = response
     pending.resolve(this.admitResult(callId, pending, response))
+  }
+
+  resultWritten(callId: string): Promise<boolean> {
+    const pending = this.pendingCalls.get(callId)
+    if (!pending) return Promise.resolve(false)
+    return pending.written ??= new Promise(resolve => { pending.settleWritten = resolve })
   }
 
   // Recheck ownership and retirement at each boundary so refusal always strips host content.
@@ -492,7 +534,7 @@ class IPCServerImpl implements IPCServer {
       return
     }
 
-    let entry!: PendingCallEntry
+    let entry!: PendingCallEntry, timedOut = false
     const limit = this.callMs % 60_000 === 0
       ? `${this.callMs / 60_000}-minute`
       : this.callMs < 1_000 ? `${this.callMs}-millisecond` : `${this.callMs / 1_000}-second`
@@ -502,6 +544,7 @@ class IPCServerImpl implements IPCServer {
         this.pendingCalls.delete(callId)
         this.laneRouter.withdraw(callId)
         this.retireCall(callId)
+        timedOut = true
         resolve({
           status: "error",
           error: `Tool "${toolName}" did not finish within the ${limit} tool time limit (mcpTimeout)`,
@@ -532,7 +575,19 @@ class IPCServerImpl implements IPCServer {
 
     const result = await resultPromise
     res.off("close", release)
-    if (!res.destroyed && !req.socket.destroyed) respond(res, 200, this.admitResult(callId, entry, result))
+    if (res.destroyed || req.socket.destroyed) { entry.settleWritten?.(false); return }
+    const response = timedOut ? result : this.admitResult(callId, entry, result)
+    // A write that fails on a closed connection also emits "finish".
+    const intact = () => !req.socket.destroyed && !req.socket.errored
+    res.once("finish", () => {
+      const written = response === entry.hostResult && intact()
+      if (written) this.completedCallIds.add(callId)
+      if (this.completedCallIds.size > MAX_RETIRED_CALL_IDS)
+        this.completedCallIds.delete(this.completedCallIds.values().next().value!)
+      entry.settleWritten?.(written)
+    })
+    res.once("close", () => entry.settleWritten?.(false))
+    respond(res, 200, response)
   }
 
   // -------------------------------------------------------------------------

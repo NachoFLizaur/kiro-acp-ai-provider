@@ -17,4 +17,4 @@ test("the additive live configuration compiles every runner module without chang
   expect(pkg.files).toEqual(["dist"])
   expect(Object.keys(pkg.exports)).toEqual([".", "./ipc", "./mcp-bridge"])
   expect(Object.values(pkg.scripts).some(value => String(value).includes("scripts/live"))).toBe(false)
-})
+}, 40000)

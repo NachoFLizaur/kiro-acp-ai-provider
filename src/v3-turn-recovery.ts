@@ -1,5 +1,6 @@
 import { KiroACPConnectionError, KiroACPError, KiroModeError } from "./acp-errors"
-import { clearPersistedSession, loadPersistedSession } from "./session-storage"
+import { clearPersistedSession, loadPersistedSession, type ClearBoundary } from "./session-storage"
+import type { ACPSession } from "./acp-client"
 import type { IPCServer } from "./ipc-server"
 import { V3_FORGOTTEN_SESSION_LIMIT, type V3SessionRegistry } from "./v3-session-registry"
 
@@ -23,6 +24,48 @@ const mappings = new WeakMap<object, Map<string, Set<string>>>()
 type RetirementListener = (sessionId: string, keepTurn: boolean) => void
 const listeners = new WeakMap<object, Set<WeakRef<RetirementListener>>>()
 const closing = new WeakMap<object, Map<string, Promise<void>>>()
+
+interface Refusal {
+  /** The session that stands in for the refused one in calls without an affinity. */
+  replacement?: string
+  /** Known from a saved record only: conversations with an affinity may still try the explicit session. */
+  saved?: boolean
+  /** The clear that the replaced sessions had. */
+  cleared?: ClearBoundary
+}
+
+const refusals = new WeakMap<object, Map<string, Refusal>>()
+
+const loads = new WeakMap<object, Map<string, SessionLoad>>()
+
+export interface SessionLoad { path?: string; session: Promise<ACPSession> }
+
+/** Share one native load per session so a cancelled caller leaves it usable for the next request. */
+export function shareSessionLoad(
+  owner: object,
+  sessionId: string,
+  path: string | undefined,
+  load: () => Promise<ACPSession>
+): SessionLoad {
+  const pending = loads.get(owner) ?? new Map<string, SessionLoad>()
+  const active = pending.get(sessionId)
+  if (active) return active
+  const started = { path, session: load() }
+  pending.set(sessionId, started); loads.set(owner, pending)
+  const settled = () => { pending.delete(sessionId) }
+  started.session.then(settled, settled)
+  return started
+}
+
+/** Remember a refused explicit id, and the session that replaced it for calls without an affinity. */
+export function rememberRefusal(owner: object, sessionId: string, refusal: Refusal = {}): void {
+  const refused = refusals.get(owner) ?? new Map<string, Refusal>()
+  refused.set(sessionId, refusal); refusals.set(owner, refused)
+}
+
+export function refusedSession(owner: object, sessionId: string): Refusal | undefined {
+  return refusals.get(owner)?.get(sessionId)
+}
 
 function notifyRetirement(owner: object, sessionId: string, keepTurn: boolean): void {
   for (const reference of [...listeners.get(owner) ?? []]) {
@@ -65,6 +108,11 @@ export function observeSessionRetirement(
   return () => { set.delete(reference) }
 }
 
+/** Read the client's own prompts, since every model on a client shares its native sessions. */
+export function sessionPrompting(owner: object, sessionId: string): boolean {
+  return owners.get(owner)?.hasPrompt(sessionId) === true
+}
+
 /** Check cached retirement before load so forgotten sessions cannot be reused natively. */
 export function sessionSuperseded(owner: object, sessionId: string): boolean {
   return owners.get(owner)?.registry.isForgotten(sessionId) === true
@@ -92,6 +140,19 @@ export function sessionNeedsRecovery(owner: object, sessionId: string, error: un
     error.code === -32000 && error.message.includes(sessionId) && /not found/i.test(error.message)
 }
 
+/** Close a loaded session but keep its id and saved state: Kiro ignores a new bridge until it is closed. */
+export async function unloadSession(owner: object, sessionId: string): Promise<void> {
+  const context = owners.get(owner), entry = context?.registry.get(sessionId)
+  if (!context?.enabled() || !entry || !context.registry.close(sessionId)) return
+  try { await context.request("session/close", { sessionId }) } catch (error) {
+    // A stopped or crashed process holds the session no longer, so the next one can load it.
+    if (context.running()) await retireSession(owner, sessionId)
+    else context.registry.release(entry)
+    throw error
+  }
+  context.registry.release(entry)
+}
+
 /** Forget even after native close fails so replacement cannot reuse a retired v3 session. */
 export async function retireSession(
   owner: object,
@@ -117,6 +178,11 @@ export async function retireSession(
     (entry?.status.kind === "failed" ? context.registry.error(sessionId) : new KiroModeError("closed-session"))
   const native = entry !== undefined && context.registry.close(sessionId) || options.probe === true
   const hadPrompt = context.hasPrompt(sessionId)
+  // Register before callbacks run, so a close made from inside one waits for this close.
+  let settle!: (work: Promise<void>) => void
+  const work = new Promise<void>(resolve => { settle = resolve })
+  const sessions = closing.get(owner) ?? new Map<string, Promise<void>>()
+  sessions.set(sessionId, work); closing.set(owner, sessions)
   context.reject(sessionId, error)
   const ipc = context.ipc()
   if (path) ipc?.cancelLane?.(path, entry?.bridgeGeneration)
@@ -128,16 +194,14 @@ export async function retireSession(
   const hints = mappings.get(owner)
   if (hints && hints.size > V3_FORGOTTEN_SESSION_LIMIT) {
     for (const id of hints.keys()) {
-      if (context.registry.isForgotten(id)) hints.delete(id)
+      if (!context.registry.get(id)) hints.delete(id)
       if (hints.size <= V3_FORGOTTEN_SESSION_LIMIT) break
     }
   }
   context.forget(sessionId)
-  const work = (async () => { if (native && context.running()) {
+  settle((async () => { if (native && context.running()) {
       try { await context.request("session/close", { sessionId }) } catch (error) { if (options.probe) throw error }
-    } })()
-  const sessions = closing.get(owner) ?? new Map<string, Promise<void>>()
-  sessions.set(sessionId, work); closing.set(owner, sessions)
+    } })())
   try { await work } finally {
     if (sessions.get(sessionId) === work) sessions.delete(sessionId)
     if (!sessions.size) closing.delete(owner)

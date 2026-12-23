@@ -37,7 +37,7 @@ test("v3 normalizes model metadata and caches effort changes without legacy comm
     expect((await h.client.requestEffortOptions(session.sessionId))?.baselineEffort).toBe("low")
     await h.client.setModel(session.sessionId, "other")
     expect(session.models.currentModelId).toBe("other")
-    expect(await h.client.setEffort(session.sessionId, "high")).toEqual({ success: true, message: "" })
+    expect(await h.client.setEffort(session.sessionId, "high")).toMatchObject({ success: false })
     expect(await h.client.requestEffortOptions(session.sessionId)).toBeUndefined()
     expect(h.processes[0]!.messages.filter(m => m.method === "session/set_config_option")).toHaveLength(2)
     expect(h.processes[0]!.messages.some(m => m.method.startsWith("_kiro.dev/commands"))).toBe(false)

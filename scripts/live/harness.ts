@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { createHash, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import type { ACPClient, KiroACPProvider, ACPSession, KiroACPProviderSettings } from "../../src/index"
 import type { LanguageModelV3, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { guardScript, type Fault } from "./guard"
@@ -14,6 +15,11 @@ export interface Report { engine: string; model: string; maxPrompts: number; pro
 export interface Conversation { provider: KiroACPProvider; model: LanguageModelV3; headers: Record<string, string>; prompt: LanguageModelV3Prompt }
 export type ToolCall = Extract<LanguageModelV3StreamPart, { type: "tool-call" }>
 export interface Step { text: string; calls: ToolCall[]; finish?: Extract<LanguageModelV3StreamPart, { type: "finish" }>; errors: unknown[] }
+export interface Launch { args: string[]; cwd: string; entries: string[]; mode: number; uid: number; parentMode: number; parentUid: number; fault?: string }
+export const argv = (): Launch[] => {
+  const path = process.env.KIRO_LIVE_ARGV
+  return path && existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : []
+}
 export const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
 export class CheckFailure extends Error {}
 class CheckSkip extends Error {}
@@ -61,32 +67,90 @@ export async function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   finally { clearTimeout(timer) }
 }
 
+export interface BridgeCall { name: string; input: any; text: string; completed: boolean; start?: number; done?: number; wrapped: boolean }
+type Observations = Pick<Harness, "updates" | "approvals" | "permissionAsks" | "hostCalls">
+const notLoaded = (id: string) => `Tool "${id}" has not been loaded yet. Load the schema with load_resource({"id":"${id}"}), then call tool_call with the same ID. ` +
+  "If you requested the load and this call in the same response, the schema was not available yet: call again now that the load result is in front of you."
+/** Executed calls of one session; any call without own-bridge ownership and one one-time approval fails the check. */
+export function bridgeCalls(h: Observations, client: ACPClient, sid: string): BridgeCall[] {
+  check(h.updates.length < 10000, "Tool observation incomplete")
+  const own = new Set<string>(((client as any).sessionMcpEntries.get(sid) ?? []).map((entry: any) => entry.name))
+  const frames = h.updates.filter(f => f.client === client && f.sessionId === sid && f.update._meta?.kiro?.replay !== true)
+  type ObservedTool = Omit<BridgeCall, "name"> & { id: string; title: string; failed: boolean }
+  const calls = new Map<string, ObservedTool>()
+  for (const [index, { update }] of frames.entries()) {
+    if (!["tool_call", "tool_call_update"].includes(update.sessionUpdate)) continue
+    check(typeof update.toolCallId === "string" && !!update.toolCallId, "Missing native tool identity")
+    const row: ObservedTool = calls.get(update.toolCallId) ?? { id: update.toolCallId, title: "", input: {}, text: "", completed: false, failed: false, wrapped: false }
+    if (typeof update.title === "string") { row.title ||= update.title; row.wrapped ||= update.title === "Tool Call" }
+    if (update.rawInput && typeof update.rawInput === "object") row.input = { ...row.input, ...update.rawInput }
+    if (update.sessionUpdate === "tool_call" || ["pending", "in_progress"].includes(update.status)) row.start ??= index
+    if (["completed", "failed", "cancelled"].includes(update.status)) { row.done = index; row.completed = update.status === "completed"; row.failed = update.status === "failed" }
+    if (Array.isArray(update.content)) row.text = update.content.map((item: any) => item?.content?.text ?? "").join("\n")
+    calls.set(row.id, row)
+  }
+  const executed: BridgeCall[] = [], refused = new Set<string>()
+  for (const row of calls.values()) {
+    const loader = row.title === "Tool Load", uri = String(loader ? row.input.id : row.wrapped ? row.input.tool_id ?? "" : "").match(/^tool::(.+)::([^:]+)$/)
+    const direct = row.title.match(/@([^/\s]+)\/([^/\s]+)$/), server = uri?.[1] ?? direct?.[1], name = uri?.[2] ?? direct?.[2]
+    if (uri && direct) check(uri[1] === direct[1] && uri[2] === direct[2], "Conflicting tool ownership")
+    check(server && name && own.has(server), "Built-in or non-own tool observed")
+    if (loader) continue
+    const approvals = h.approvals.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
+    const asks = h.permissionAsks.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
+    // Kiro refuses a wrapped call whose schema is not loaded without asking or reaching the bridge.
+    if (row.wrapped && row.failed && !asks.length && !approvals.length && row.text === notLoaded(row.input.tool_id)) { refused.add(name); continue }
+    check(approvals.length === 1 && approvals[0]!.server === server, "Tool lacks exactly one own-bridge one-time approval")
+    check(asks.length === 1, "Tool permission was not asked exactly once")
+    executed.push({ name, input: row.wrapped ? row.input.arguments ?? {} : row.input, text: row.text, completed: row.completed, start: row.start, done: row.done, wrapped: row.wrapped })
+  }
+  // Host calls carry the bridge's own ids, so a refused call that ran anyway shows only as one call too many.
+  for (const name of refused)
+    check(h.hostCalls.filter(call => call.client === client && call.name === name).length <= executed.filter(call => call.name === name).length, "Host received a call that Kiro refused")
+  return executed
+}
+
+/** The providers stop first, then the other clients, each round within 15 s: 1 s to close sessions, 12 s to end by itself, 1 s per signal. So 30 s, plus a margin. */
+export const SETTLE_MS = 35000
+
 export class Harness {
   readonly root = process.env.KIRO_LIVE_ROOT!
   readonly cwd = join(this.root, "project")
+  bridge = fileURLToPath(new URL("../../dist/mcp-bridge.mjs", import.meta.url))
   readonly wire: Array<{ client: ACPClient; method: string; params: any }> = []
   readonly updates: Array<{ client: ACPClient; sessionId: string; update: any }> = []
+  readonly sessions: Array<{ client: ACPClient; params: any; reply: any }> = []
+  readonly compacted: Array<{ client: ACPClient; sessionId: string }> = []
+  canaries: string[] = []; readonly sightings: Array<{ client: ACPClient; canary: string }> = []
   readonly clients = new Set<ACPClient>(); readonly providers = new Set<KiroACPProvider>()
-  readonly violations: string[] = []; readonly warnings: string[] = []
+  readonly violations: string[] = []; readonly fallbacks: Array<{ text: string; reason?: string }> = []
   readonly tokens = { alpha: `ALPHA-${randomUUID()}`, beta: `BETA-${randomUUID()}`, large: `END-${randomUUID()}` }
   readonly report: Report
   readonly context = new AsyncLocalStorage<{ active: boolean; abort: AbortController }>()
-  active = false; casePrompts = 0; caseLimit = 0; signal = new AbortController(); finished?: Step
+  active = false; casePrompts = 0; caseLimit = 0; signal = new AbortController(); finished?: { step: Step; engine: "v2" | "v3" }
   allowedPermissions = 0
+  readonly hostCalls: Array<{ client: ACPClient; name: string }> = []
   readonly approvals: Array<{ client: ACPClient; sessionId: string; callId: string; server: string }> = []
   readonly permissionAsks: Array<{ client: ACPClient; sessionId: string; callId: string }> = []
+  /** Bounds one shutdown, and the wait for an ended case. */
+  settleMs = SETTLE_MS
+  private teardown: Promise<unknown> = Promise.resolve()
+  private fallen = new WeakSet<ACPClient>()
   private pending = new WeakMap<ACPClient, Map<unknown, any>>()
   private undo: Array<() => void> = []
   private owned = new Map<number, string>()
   private agentSnapshots = new Map<string, string>()
-  private control?: Promise<{ provider: KiroACPProvider; session: ACPSession; init: any }>
-  private baseline?: Promise<{ conversation: Conversation; result: Step; together: boolean; prompts: number }>
+  private control?: Promise<{ provider: KiroACPProvider; session: ACPSession; init: any; launches: Launch[] }>
+  private baseline?: Promise<{ conversation: Conversation; result: Step; together: boolean; prompts: number; violations: number }>
 
   constructor(readonly options: Options, readonly sdk: typeof import("../../src/index")) {
     this.report = { engine: options.engine ?? "default", model: options.model, maxPrompts: options.maxPrompts, prompts: 0, cases: [], version: process.env.KIRO_LIVE_VERSION }
     this.observe()
   }
-  save(): void { writeFileSync(process.env.KIRO_LIVE_REPORT!, JSON.stringify(this.report), { mode: 0o600 }) }
+  save(): void {
+    const path = process.env.KIRO_LIVE_REPORT!
+    writeFileSync(`${path}.tmp`, JSON.stringify(this.report), { mode: 0o600 }); renameSync(`${path}.tmp`, path)
+  }
   private observe(): void {
     const h = this, prototype = this.sdk.ACPClient.prototype as any
     const wrap = (name: string, replace: (original: Function) => Function) => {
@@ -94,8 +158,22 @@ export class Harness {
       prototype[name] = replace(original); this.undo.push(() => { prototype[name] = original })
     }
     const warn = console.warn
-    console.warn = (...args: unknown[]) => { h.warnings.push(args.map(String).join(" ")); warn(...args) }
+    console.warn = (...args: unknown[]) => {
+      const text = args.map(String).join(" ")
+      if (text.includes("using v2 instead")) {
+        // The client that falls back has its reason before the warning, but its start has not settled yet.
+        const falling = [...h.clients].filter(client => !h.fallen.has(client) && client.getEngineStatus().fallbackReason)
+        h.fallbacks.push({ text, reason: falling.length === 1 ? falling[0]!.getEngineStatus().fallbackReason : undefined })
+      }
+      warn(...args)
+    }
     this.undo.push(() => { console.warn = warn })
+    wrap("start", original => function(this: ACPClient, ...args: any[]) {
+      if (h.ended()) return Promise.reject(new CheckFailure("Case ended"))
+      const started = original.apply(this, args)
+      started.then(() => { if (this.getEngineStatus().fallbackReason) h.fallen.add(this) }, () => {})
+      return started
+    })
     wrap("sendRequest", original => function(this: ACPClient, method: string, params: any, ...rest: any[]) {
       h.clients.add(this)
       if (method === "session/prompt") {
@@ -108,10 +186,13 @@ export class Harness {
       }
       h.wire.push({ client: this, method, params })
       if (h.wire.length > 10000) return Promise.reject(new CheckFailure("Wire bound exceeded"))
-      return original.call(this, method, params, ...rest)
+      const sent = original.call(this, method, params, ...rest)
+      if (["session/new", "session/load"].includes(method)) sent.then((reply: any) => { h.sessions.push({ client: this, params, reply }) }, () => {})
+      return sent
     })
     wrap("handleLine", original => function(this: ACPClient, line: string) {
       let message: any
+      for (const canary of h.canaries) if (line.includes(canary)) h.sightings.push({ client: this, canary })
       try { message = JSON.parse(line) } catch { return original.call(this, line) }
       if (message.method === "session/request_permission") {
         let pending = h.pending.get(this); if (!pending) { pending = new Map(); h.pending.set(this, pending) }
@@ -120,7 +201,10 @@ export class Harness {
         if (h.permissionAsks.some(ask => ask.client === this && ask.sessionId === sessionId && ask.callId === callId)) h.violations.push("Bridge call asked permission more than once")
         h.permissionAsks.push({ client: this, sessionId, callId })
       }
-      if (message.method === "session/update" && message.params?.update) {
+      const { status, update } = message.params ?? {}, kiro = update?.sessionUpdate === "session_info_update" ? update._meta?.kiro : undefined
+      if (message.method === "_kiro.dev/compaction/status" ? (status?.type ?? status) === "completed" : kiro?.kind === "summarization_completed" && (kiro.summarization?.status ?? "success") === "success")
+        h.compacted.push({ client: this, sessionId: message.params.sessionId })
+      if (["session/update", "_kiro.dev/session/update"].includes(message.method) && message.params?.update) {
         h.updates.push({ client: this, sessionId: message.params.sessionId, update: message.params.update })
         if (h.updates.length > 10000) h.updates.shift()
       }
@@ -146,7 +230,9 @@ export class Harness {
     })
     wrap("stop", original => function(this: ACPClient, ...args: any[]) { h.descendants(); return original.apply(this, args) })
   }
+  private ended(): boolean { return this.context.getStore()?.active === false }
   provider(extra: Partial<KiroACPProviderSettings> = {}): KiroACPProvider {
+    check(!this.ended(), "Case ended")
     const cwd = extra.cwd ?? this.cwd
     if (!this.agentSnapshots.has(cwd)) this.agentSnapshots.set(cwd, this.agentInventory(cwd))
     const provider = this.sdk.createKiroAcp({ cwd: this.cwd, ...(this.options.engine ? { engine: this.options.engine } : {}), agent: "live-check", effort: this.options.effort,
@@ -185,9 +271,11 @@ export class Harness {
     )
     return id
   }
-  getControl() {
+  async getControl() {
+    check(!this.ended(), "Case ended")
     return this.control ??= (async () => {
-      const provider = this.provider(); const init = await provider.getClient().start(); const session = await provider.getClient().createSession(); return { provider, session, init }
+      const before = argv().length, provider = this.provider(), init = await provider.getClient().start()
+      const session = await provider.getClient().createSession(); return { provider, session, init, launches: argv().slice(before).filter(row => row.args[0] === "acp" && !row.fault) }
     })()
   }
   conversation(text: string, provider = this.provider(), affinity = `live-${randomUUID()}`): Conversation {
@@ -199,7 +287,7 @@ export class Harness {
     for await (const part of result.stream) {
       onPart?.(part)
       if (part.type === "text-delta") step.text += part.delta
-      if (part.type === "tool-call") step.calls.push(part)
+      if (part.type === "tool-call") { step.calls.push(part); this.hostCalls.push({ client: c.provider.getClient(), name: part.toolName }) }
       if (part.type === "finish") step.finish = part
       if (part.type === "error") step.errors.push(part.error)
     }
@@ -221,51 +309,27 @@ export class Harness {
   async turn(c: Conversation, first?: Step): Promise<Step> {
     let step = first ?? await this.step(c)
     for (let i = 0; step.calls.length; i++) { check(i < 4 && !step.errors.length, "Tool loop exceeded limit or failed"); this.results(c, step); step = await this.step(c) }
-    check(!step.errors.length && step.finish?.finishReason.unified === "stop", "Turn did not finish successfully")
-    c.prompt.push({ role: "assistant", content: [{ type: "text", text: step.text }] }); this.finished = step; return step
+    check(!step.errors.length && step.finish?.finishReason.unified === "stop", "Turn did not finish successfully"); check(!this.ended(), "Case ended")
+    c.prompt.push({ role: "assistant", content: [{ type: "text", text: step.text }] }); this.finished = { step, engine: this.engine(c.provider.getClient()) }; return step
   }
-  getBaseline() {
+  async getBaseline() {
+    check(!this.ended(), "Case ended")
     return this.baseline ??= (async () => {
       const conversation = this.conversation("In ONE response call alpha and beta once each in parallel. Load schemas if deferred. Then reply with both exact results only.")
-      const prompts = this.report.prompts, first = await this.step(conversation)
+      const prompts = this.report.prompts, violations = this.violations.length, first = await this.step(conversation)
       const together = first.calls.some(call => call.toolName === "alpha") && first.calls.some(call => call.toolName === "beta")
       const result = await this.turn(conversation, first)
       check(result.text.includes(this.tokens.alpha) && result.text.includes(this.tokens.beta), "Tool results lost")
-      return { conversation, result, together, prompts: this.report.prompts - prompts }
+      return { conversation, result, together, prompts: this.report.prompts - prompts, violations }
     })()
   }
-  parallelDetail(baseline: { conversation: Conversation; result: Step; together: boolean; prompts: number }): string {
+  parallelDetail(baseline: Awaited<ReturnType<Harness["getBaseline"]>>): string {
     // Read complete session observations before the verdict; missing ownership/one-time proof refuses, irrespective of scheduling or wrappers.
     const { conversation, result, together, prompts } = baseline, client = conversation.provider.getClient(), sid = this.promptedSession(conversation)
     check(prompts === 1, "Baseline used more than one prompt")
     check(result.text.includes(this.tokens.alpha) && result.text.includes(this.tokens.beta), "Tool results lost")
-    check(this.updates.length < 10000 && !this.violations.length, "Tool observation incomplete or policy violation")
-    const own = new Set<string>(((client as any).sessionMcpEntries.get(sid) ?? []).map((entry: any) => entry.name))
-    const frames = this.updates.filter(f => f.client === client && f.sessionId === sid && f.update._meta?.kiro?.replay !== true)
-    type ObservedTool = { id: string; title: string; input: any; start?: number; done?: number; wrapped: boolean }
-    const calls = new Map<string, ObservedTool>()
-    for (const [index, { update }] of frames.entries()) {
-      if (!["tool_call", "tool_call_update"].includes(update.sessionUpdate)) continue
-      check(typeof update.toolCallId === "string" && !!update.toolCallId, "Missing native tool identity")
-      const row: ObservedTool = calls.get(update.toolCallId) ?? { id: update.toolCallId, title: "", input: {}, wrapped: false }
-      if (typeof update.title === "string") { row.title ||= update.title; row.wrapped ||= update.title === "Tool Call" }
-      if (update.rawInput && typeof update.rawInput === "object") row.input = { ...row.input, ...update.rawInput }
-      if (update.sessionUpdate === "tool_call" || ["pending", "in_progress"].includes(update.status)) row.start ??= index
-      if (["completed", "failed", "cancelled"].includes(update.status)) row.done = index
-      calls.set(row.id, row)
-    }
-    const executed: Array<{ name: string; start?: number; done?: number; wrapped: boolean }> = []
-    for (const row of calls.values()) {
-      const loader = row.title === "Tool Load", uri = String(loader ? row.input.id : row.wrapped ? row.input.tool_id ?? "" : "").match(/^tool::(.+)::([^:]+)$/)
-      const direct = row.title.match(/@([^/\s]+)\/([^/\s]+)$/), server = uri?.[1] ?? direct?.[1], name = uri?.[2] ?? direct?.[2]
-      if (uri && direct) check(uri[1] === direct[1] && uri[2] === direct[2], "Conflicting tool ownership")
-      check(server && name && own.has(server), "Built-in or non-own tool observed")
-      if (loader) continue
-      const approvals = this.approvals.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id)
-      check(approvals.length === 1 && approvals[0]!.server === server, "Tool lacks exactly one own-bridge one-time approval")
-      check(this.permissionAsks.filter(a => a.client === client && a.sessionId === sid && a.callId === row.id).length === 1, "Tool permission was not asked exactly once")
-      executed.push({ name, start: row.start, done: row.done, wrapped: row.wrapped })
-    }
+    check(!this.violations.slice(baseline.violations).length, "Policy violation since the baseline began")
+    const executed = bridgeCalls(this, client, sid)
     check(executed.some(call => call.name === "alpha") && executed.some(call => call.name === "beta"), "Missing baseline bridge calls")
     const known = executed.every(call => call.start !== undefined && call.done !== undefined)
     const overlapped = known ? executed.some(a => executed.some(b => a !== b && a.start! < b.start! && b.start! < a.done!)) : "unknown"
@@ -283,7 +347,11 @@ export class Harness {
     writeFileSync(join(directory, `${affinity}.prompt.json`), JSON.stringify({ hashes: this.sdk.hashPromptMessages(prefix), lastUsed: Date.now() }), { mode: 0o600 })
     return path
   }
-  async waitUntil(predicate: () => boolean): Promise<void> { for (let i = 0; i < 80; i++) { if (predicate()) return; await Bun.sleep(25) }; throw new CheckFailure("Condition did not settle") }
+  async waitUntil(predicate: () => boolean, ms = 2000): Promise<void> {
+    const end = Date.now() + ms
+    do { if (predicate()) return; await Bun.sleep(25) } while (Date.now() < end)
+    throw new CheckFailure("Condition did not settle")
+  }
   private rows() {
     return execFileSync("ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", timeout: 2000 }).split("\n").flatMap(line => {
       const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line); return m ? [{ pid: Number(m[1]), parent: Number(m[2]), command: m[3]! }] : []
@@ -305,7 +373,12 @@ export class Harness {
     child.kill("SIGKILL")
   }
   async shutdown(): Promise<void> {
-    await bounded(Promise.allSettled([...this.providers].map(p => p.shutdown())).then(() => Promise.allSettled([...this.clients].map(c => c.stop()))), 6000)
+    this.control = this.baseline = undefined
+    const work = this.teardown.then(async () => [
+      ...await Promise.allSettled([...this.providers].map(p => p.shutdown())), ...await Promise.allSettled([...this.clients].map(c => c.stop()))
+    ])
+    this.teardown = work
+    check((await bounded(work, this.settleMs)).every(stop => stop.status === "fulfilled"), "A client could not be stopped")
   }
   residue() {
     this.descendants()
@@ -327,30 +400,46 @@ export class Harness {
   }
 }
 
+/** Run cases one after another; a case that fails must settle, with its shutdown and processes, before the next one starts. */
+export async function runCases(h: Harness, selected: Case[]): Promise<void> {
+  let unsettled: string | undefined
+  for (const item of selected) {
+    if (unsettled) {
+      h.report.cases.push({ name: item.name, result: "FAIL", detail: `not run: ${unsettled} did not end cleanly`, prompts: 0 }); h.save(); continue
+    }
+    h.active = true; h.casePrompts = 0; h.caseLimit = item.prompts; h.signal = new AbortController()
+    const context = { active: true, abort: h.signal }, used = h.report.prompts, violations = h.violations.length, finished = h.finished
+    const work = h.context.run(context, async () => item.run(h))
+    try {
+      const detail = await bounded(work, h.options.timeout)
+      h.checkWorkspaceAgents()
+      check(h.violations.length === violations, h.violations.slice(violations).join("; "))
+      h.report.cases.push({ name: item.name, result: "PASS", detail, prompts: h.report.prompts - used })
+    } catch (error) {
+      context.active = false; h.active = false; h.finished = finished; context.abort.abort()
+      const stopped = await h.shutdown().then(() => true, () => false)
+      const settled = await bounded(work.then(() => {}, () => {}), h.settleMs).then(() => true, () => false)
+      const gone = await h.waitUntil(() => h.residue().processes === 0).then(() => true, () => false)
+      const left = !settled ? "its work did not end" : !stopped ? "its clients did not stop" : !gone ? "its processes are still running" : undefined
+      if (left) unsettled = item.name
+      const policy = h.violations.slice(violations)
+      const detail = policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only")
+      h.report.cases.push({
+        name: item.name,
+        result: error instanceof CheckSkip && !policy.length && !left ? "SKIP" : "FAIL",
+        detail: left ? `${detail}; ${left}` : detail,
+        prompts: h.report.prompts - used
+      })
+    } finally { context.active = false; h.active = false; h.canaries = []; h.save() }
+  }
+}
+
 export async function runChecks(options: Options, selected: Case[]): Promise<void> {
   const sdk: typeof import("../../src/index") = await import(new URL("../../dist/index.js", import.meta.url).href)
   const h = new Harness(options, sdk)
   try {
     check(process.env.KIRO_LIVE_AUTHENTICATED === "1", "Real-home guarded whoami required")
-    for (const item of selected) {
-      h.active = true; h.casePrompts = 0; h.caseLimit = item.prompts; h.signal = new AbortController()
-      const context = { active: true, abort: h.signal }, used = h.report.prompts, violations = h.violations.length
-      try {
-        const detail = await bounded(h.context.run(context, () => item.run(h)), options.timeout)
-        h.checkWorkspaceAgents()
-        check(h.violations.length === violations, h.violations.slice(violations).join("; "))
-        h.report.cases.push({ name: item.name, result: "PASS", detail, prompts: h.report.prompts - used })
-      } catch (error) {
-        const policy = h.violations.slice(violations)
-        h.report.cases.push({
-          name: item.name,
-          result: error instanceof CheckSkip && !policy.length ? "SKIP" : "FAIL",
-          detail: policy.join("; ") || (error instanceof CheckFailure || error instanceof CheckSkip ? error.message : "SDK/protocol failure; isolate with --only"),
-          prompts: h.report.prompts - used
-        })
-        h.active = false; h.signal.abort(); await h.shutdown().catch(() => {})
-      } finally { context.active = false; h.active = false; h.save() }
-    }
+    await runCases(h, selected)
   } finally {
     await h.close().catch(() => { h.report.cases.push({ name: "cleanup", result: "FAIL", detail: "Shutdown left processes/files or timed out", prompts: 0 }) })
     h.save(); if (h.report.cases.some(row => row.result === "FAIL")) process.exitCode = 1

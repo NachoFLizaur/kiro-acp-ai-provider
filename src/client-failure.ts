@@ -2,6 +2,7 @@ import type { ACPClient } from "./acp-client"
 
 const failed = new WeakSet<ACPClient>()
 const interrupted = new WeakMap<ACPClient, Set<string>>()
+const watchedSends = new WeakMap<ACPClient, Map<string, { sent: boolean }>>()
 const MAX_INTERRUPTED_SESSIONS = 64
 
 /** Record unresolved session IDs at failure before rejection; retain the newest 64.
@@ -24,7 +25,24 @@ export function hasLostProcess(client: ACPClient): boolean {
   return failed.has(client)
 }
 
+export function hasLostPrompt(client: ACPClient, sessionId: string): boolean {
+  return interrupted.get(client)?.has(sessionId) === true
+}
+
+/** Tell whether a prompt was written: the client consumes the session's marker only then. */
+export function watchPromptSend(client: ACPClient, sessionId: string): () => boolean {
+  const watched = watchedSends.get(client) ?? new Map<string, { sent: boolean }>()
+  const send = { sent: false }
+  watchedSends.set(client, watched.set(sessionId, send))
+  return () => {
+    if (watched.get(sessionId) === send) watched.delete(sessionId)
+    return send.sent
+  }
+}
+
 export function consumeLostPrompt(client: ACPClient, sessionId: string): boolean {
+  const send = watchedSends.get(client)?.get(sessionId)
+  if (send) send.sent = true
   const lost = interrupted.get(client)
   const consumed = lost?.delete(sessionId) ?? false
   if (lost?.size === 0) interrupted.delete(client)

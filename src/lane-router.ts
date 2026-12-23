@@ -153,6 +153,11 @@ export class LaneRouter {
     }
   }
 
+  /** Accept calls again on a lane without generations whose prompt the SDK itself interrupted. */
+  reopen(laneId: string): void {
+    this.cancelledLanes.delete(laneId)
+  }
+
   /** Update the handler for an existing lane (used during resumption). */
   updateHandler(sessionId: string, handler: (call: PendingToolCall) => void): void {
     const lane = this.lanes.get(sessionId)
@@ -188,10 +193,11 @@ export class LaneRouter {
         serverName !== owner.serverName)
     )
       return
-    // Sweep stale correlations (older than TTL)
+    // Sweep stale correlations (older than TTL) whose host call is not running
     const now = Date.now()
     for (const [id, correlation] of lane.pendingCorrelations) {
       if (now - correlation.timestamp <= CORRELATION_TTL_MS) break
+      if (correlation.hostCallId && lane.calls.has(correlation.hostCallId)) continue
       this.forgetToolCall(sessionId, id)
     }
     lane.announcements.accept(toolCallId, toolName, args, serverName)
@@ -337,7 +343,6 @@ export class LaneRouter {
       const bytes = this.argumentBytes.get(admitted.key)! - admitted.bytes
       if (bytes) this.argumentBytes.set(admitted.key, bytes)
       else this.argumentBytes.delete(admitted.key)
-      admitted.call.args = {}
     }
     for (const lane of this.lanes.values()) {
       for (const [id, correlation] of lane.pendingCorrelations)

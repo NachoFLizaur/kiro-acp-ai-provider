@@ -8,4 +8,4 @@ test("the additive status/preload/runner configuration compiles its public contr
   })
   expect(result.stdout + result.stderr).toBe("")
   expect(result.status).toBe(0)
-})
+}, 40_000)

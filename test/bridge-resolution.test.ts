@@ -68,18 +68,18 @@ test("a separately symlinked adjacent bridge uses the embedded route", async () 
 })
 
 for (const format of ["esm", "cjs"] as const) {
-  test(`${format} caches the adjacent bridge and module checks`, async () => {
+  test(`${format} caches the module checks and compares the adjacent bridge on every use`, async () => {
     const { root } = fixture()
     const { client, adjacent, modulePath } = await bundledClient(root, embeddedSource, { format })
-    plant(adjacent)
+    plant(adjacent, embeddedSource)
     fs.chmodSync(adjacent, 0o600)
     const stat = spyOn(format === "cjs" ? require("node:fs") : fs, "statSync")
-    const lstat = spyOn(format === "cjs" ? require("node:fs") : fs, "lstatSync")
-    restore.push(() => { stat.mockRestore(); lstat.mockRestore() })
+    const open = spyOn(format === "cjs" ? require("node:fs") : fs, "openSync")
+    restore.push(() => { stat.mockRestore(); open.mockRestore() })
     const expected = [adjacent, "--tools", "tools.json", "--cwd", client.getCwd(), "--timeout-ms", String(client.toolTimeLimits.bridgeMs)]
     expect(client.mcpEntriesForToolsFile("tools.json")[0].args).toEqual(expected)
     expect(client.mcpEntriesForToolsFile("tools.json")[0].args).toEqual(expected)
-    expect(lstat.mock.calls.filter(([path]) => path === adjacent)).toHaveLength(1)
+    expect(open.mock.calls.filter(([path]) => path === adjacent)).toHaveLength(2)
     if (process.platform !== "win32") expect(stat.mock.calls.filter(([path]) => path === modulePath)).toHaveLength(1)
   })
 }
@@ -88,7 +88,7 @@ for (const kind of ["stricter-module", "shared-group", "different-group", "modul
   test.skipIf(process.platform === "win32")(`adjacent bridge permissions match the executing module: ${kind}`, async () => {
     const { root } = fixture()
     const { client, adjacent, modulePath } = await bundledClient(root)
-    plant(adjacent)
+    plant(adjacent, embeddedSource)
     fs.chmodSync(adjacent, 0o664)
     fs.chmodSync(modulePath, kind === "stricter-module" ? 0o644 : 0o664)
     const original = fs.statSync
@@ -119,7 +119,7 @@ for (const kind of ["stricter-module", "shared-group", "different-group", "modul
 test("never resolves an adjacent bridge from a compiled Bun module path", async () => {
   const { root } = fixture()
   const { client, adjacent } = await bundledClient(join(root, "$bunfs"))
-  plant(adjacent)
+  plant(adjacent, embeddedSource)
   const { args } = client.mcpEntriesForToolsFile("tools.json")[0]
   const path = args[args.indexOf("--tools") - 1]
   expect(path).not.toBe(adjacent)
@@ -131,7 +131,7 @@ for (const kind of ["foreign-owned", "other-writable", "directory"]) {
     const { root } = fixture()
     const { client, adjacent } = await bundledClient(root)
     if (kind === "directory") fs.mkdirSync(adjacent)
-    else plant(adjacent)
+    else plant(adjacent, embeddedSource)
     if (kind === "other-writable") fs.chmodSync(adjacent, 0o602)
     if (kind === "foreign-owned") {
       const original = fs.lstatSync

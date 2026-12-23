@@ -16,6 +16,10 @@ function fixture() {
   return value
 }
 
+function launchEnvironment(launch: { env: { name: string; value: string }[] }, base: NodeJS.ProcessEnv = process.env) {
+  return { ...base, ...Object.fromEntries(launch.env.map(({ name, value }) => [name, value])) }
+}
+
 async function entry(root: string, source: string) {
   const { client } = await bundledClient(root, source)
   cleanups.push(() => client.stop())
@@ -85,7 +89,7 @@ for (const runtime of ["Node", "Bun-as-node"]) test.skipIf(runtime === "Node" &&
   fs.unlinkSync(marker)
   const inherited = process.env.NODE_OPTIONS
   const result = spawnSync(executable, launch.args, {
-    env: { ...host, ...Object.fromEntries(launch.env.map(({ name, value }: { name: string; value: string }) => [name, value])) },
+    env: launchEnvironment(launch, host),
     encoding: "utf8", timeout: 5000,
   })
   expect(result.error).toBeUndefined()
@@ -104,7 +108,7 @@ for (const kind of ["flags", "stat-size", "short-read"]) test.skipIf(!node)(`Nod
   const limit = kind === "stat-size" ? Buffer.byteLength(source) : Buffer.byteLength(source) - 1
   fs.writeFileSync(hook, `import fs from 'node:fs';import{syncBuiltinESMExports}from'node:module';const open=fs.openSync,read=fs.readSync;fs.openSync=function(p,f,...a){if(p===${JSON.stringify(path)})fs.appendFileSync(${JSON.stringify(record)},JSON.stringify(f)+'\\n');return open(p,f,...a)};${kind === "flags" ? "" : `fs.readSync=function(fd,b,o,n,p){return read(fd,b,o,Math.min(n,${limit}),p)};`}syncBuiltinESMExports();`)
   const result = spawnSync(node!, ["--import", hook, ...launch.args], {
-    env: { ...process.env, ...Object.fromEntries(launch.env.map(({ name, value }: { name: string; value: string }) => [name, value])) },
+    env: launchEnvironment(launch),
     encoding: "utf8", timeout: 5000,
   })
   expect(result.error).toBeUndefined()
@@ -126,11 +130,11 @@ test.skipIf(!node)("Node preserves file-launch argv and imports verified bytes (
   const { root } = fixture()
   const source = "#!/usr/bin/env node\nconsole.log(JSON.stringify({args:process.argv.slice(process.argv.indexOf('--tools')),path:process.argv[process.argv.indexOf('--tools')-1],url:import.meta.url}))"
   const launch = await entry(root, source)
-  const result = spawnSync(node!, launch.args, { encoding: "utf8", timeout: 5000 })
+  const result = spawnSync(node!, launch.args, { env: launchEnvironment(launch), encoding: "utf8", timeout: 5000 })
   expect(result.status).toBe(0)
   expect(result.stderr).toBe("")
   const value = JSON.parse(result.stdout)
-  const direct = spawnSync(node!, launch.args.slice(5), { encoding: "utf8", timeout: 5000 })
+  const direct = spawnSync(node!, launch.args.slice(5), { env: launchEnvironment(launch), encoding: "utf8", timeout: 5000 })
   expect(direct.status).toBe(0)
   expect(value.args).toEqual(JSON.parse(direct.stdout).args)
   expect(value.path).toBe(entryBridgePath(launch))
@@ -155,7 +159,7 @@ for (const kind of ["same-length", "wrong-length", "symlink", "directory", "miss
       } else if (kind === "directory") fs.mkdirSync(path)
       else if (kind === "fifo") expect(spawnSync("mkfifo", [path], { timeout: 5000 }).status).toBe(0)
     }
-    const result = spawnSync(node!, launch.args, { encoding: "utf8", timeout: 5000 })
+    const result = spawnSync(node!, launch.args, { env: launchEnvironment(launch), encoding: "utf8", timeout: 5000 })
     expect(result.error).toBeUndefined()
     expect(result.status).not.toBe(0)
     const reason = kind === "same-length" ? "hash mismatch" : kind === "wrong-length" ? "size mismatch"
@@ -183,7 +187,7 @@ for (const runtime of ["Node", "Bun-as-node"]) test.skipIf(runtime === "Node" &&
   fs.symlinkSync(process.execPath, join(bin, "node"))
   const child = spawnSync(runtime === "Node" ? node! : launch.command, launch.args, {
     encoding: "utf8", timeout: 5000,
-    env: { ...process.env, PATH: `${bin}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}` },
+    env: { ...launchEnvironment(launch), PATH: `${bin}${process.platform === "win32" ? ";" : ":"}${process.env.PATH ?? ""}` },
     input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }) + "\n",
   })
   expect(child.error).toBeUndefined()

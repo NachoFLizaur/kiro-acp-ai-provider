@@ -49,5 +49,8 @@ if (import.meta.main) {
     lines.on("close", () => child.stdin?.end())
   }
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => child.kill(signal))
-  child.on("exit", (code, signal) => { if (signal) process.kill(process.pid, signal); else process.exit(code ?? 98) })
+  child.on("exit", (code, signal) => {
+    if (!signal) process.exit(code ?? 98)
+    process.removeAllListeners(signal); process.kill(process.pid, signal)
+  })
 }

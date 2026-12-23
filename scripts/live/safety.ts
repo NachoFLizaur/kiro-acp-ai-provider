@@ -1,19 +1,42 @@
 import { createHash } from "node:crypto"
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 
-/** Check interruption before and after login preparation. An abort rejects without starting a worker; it does not undo a CLI refresh already in flight. */
-export async function runPreflight<T>(prepare: () => Promise<T>, signal: AbortSignal): Promise<T> {
+/** An abort rejects without starting a worker, but only once the login check has settled or `settleMs` has passed: the check cannot be cancelled and has its own 20 s limit. */
+export async function runPreflight<T>(prepare: () => Promise<T>, signal: AbortSignal, settleMs = 25000): Promise<T> {
   signal.throwIfAborted()
-  let abort!: () => void
-  const interrupted = new Promise<never>((_, reject) => { abort = () => reject(signal.reason) })
+  let abort!: () => void, timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<never>((_, reject) => { abort = () => { timer = setTimeout(() => reject(signal.reason), settleMs) } })
   signal.addEventListener("abort", abort, { once: true })
-  try { const result = await Promise.race([prepare(), interrupted]); signal.throwIfAborted(); return result }
-  finally { signal.removeEventListener("abort", abort) }
+  try { return await Promise.race([prepare(), expired]) }
+  finally { clearTimeout(timer); signal.removeEventListener("abort", abort); signal.throwIfAborted() }
+}
+
+/** `active` names what may still use the scratch directory: "preflight", "launching" or the worker's process-group id. While it exists, nothing deletes the directory. */
+export function markActive(root: string, state: string): void { writeFileSync(join(root, "active"), `${state}\n`, { mode: 0o600 }) }
+export function clearActive(root: string): void { rmSync(join(root, "active"), { force: true }) }
+
+/** Mark the directory for as long as the login check really runs, even after `runPreflight` has given up waiting. */
+export function checkLogin<T>(root: string, prepare: () => Promise<T>, signal: AbortSignal, settleMs?: number): Promise<T> {
+  return runPreflight(async () => { markActive(root, "preflight"); try { return await prepare() } finally { clearActive(root) } }, signal, settleMs)
+}
+
+/** Kill a process group and wait for ESRCH, the only proof that no member is left. */
+export async function stopGroup(group: number, waitMs = 5000): Promise<boolean> {
+  for (const end = Date.now() + waitMs; ; await Bun.sleep(25)) {
+    try { process.kill(-group, "SIGKILL") } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true }
+    if (Date.now() >= end) return false
+  }
+}
+
+function checkParent(parent: string): void {
+  const { mode } = statSync(parent)
+  if (mode & 0o022 && !(mode & 0o1000)) throw new Error(`Other users can replace files in ${parent}, which is writable without the sticky bit; set TMPDIR to a private directory`)
 }
 
 /** Publish only after owner creation. Cleanup ignores unpublished staging names, so another runner cannot collect pending login work. */
 export function createScratch(parent: string): string {
+  checkParent(parent)
   const staging = mkdtempSync(join(parent, ".kiro-live-"))
   try {
     chmodSync(staging, 0o700)
@@ -22,16 +45,42 @@ export function createScratch(parent: string): string {
   } catch (error) { rmSync(staging, { recursive: true, force: true }); throw error }
 }
 
-/** Retain scratch state unless owner evidence proves a dead PID; dry runs skip cleanup. */
+/** Delete the runner's own scratch directory unless something may still use it. */
+export function releaseScratch(root: string): boolean {
+  if (lstatSync(join(root, "active"), { throwIfNoEntry: false })) return false
+  rmSync(root, { recursive: true, force: true }); return true
+}
+
+function readMarker(path: string): string | undefined {
+  let file: number
+  try { file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error }
+  try {
+    const stat = fstatSync(file), bytes = Buffer.alloc(16)
+    if (!stat.isFile() || stat.uid !== process.getuid!()) throw new Error("Not an own marker file")
+    return bytes.toString("latin1", 0, readSync(file, bytes, 0, bytes.length, 0))
+  } finally { closeSync(file) }
+}
+function gone(target: number): boolean {
+  try { process.kill(target, 0); return false } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" }
+}
+
+/** Delete only own directories whose runner and marked worker group are both confirmed dead; anything unclear stays. Dry runs skip cleanup. */
 export function cleanupScratch(parent: string): void {
+  checkParent(parent)
   for (const name of readdirSync(parent)) {
     if (!name.startsWith("kiro-live-")) continue
-    const path = join(parent, name), owner = join(path, "owner.pid")
-    if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory() || !lstatSync(owner, { throwIfNoEntry: false })?.isFile()) continue
-    const pid = Number(readFileSync(owner, "utf8"))
-    if (!Number.isSafeInteger(pid) || pid <= 0) continue
-    try { process.kill(pid, 0); continue } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue }
-    rmSync(path, { recursive: true, force: true })
+    const path = join(parent, name)
+    try {
+      const stat = lstatSync(path)
+      if (!stat.isDirectory() || stat.uid !== process.getuid!()) continue
+      const owner = readMarker(join(path, "owner.pid"))
+      if (!owner || !/^[1-9]\d{0,9}$/.test(owner) || !gone(Number(owner))) continue
+      // Only a dead runner's marker is final. The newline shows that the group id was written completely.
+      const active = readMarker(join(path, "active"))
+      if (active !== undefined && (!/^[1-9]\d{1,9}\n$/.test(active) || !gone(-Number(active)))) continue
+      rmSync(path, { recursive: true, force: true })
+    } catch { /* unreadable or vanished: keep it and continue */ }
   }
 }
 

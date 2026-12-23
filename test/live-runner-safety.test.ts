@@ -92,12 +92,19 @@ test("configuration hashing detects bytes but never follows agent symlinks", () 
 test("cancelled login preparation cannot continue into worker work", async () => {
   const abort = new AbortController(); let finish!: () => void, continued = false
   const prepared = new Promise<void>(resolve => { finish = resolve })
-  const result = runPreflight(() => prepared, abort.signal).then(() => { continued = true })
-  abort.abort(new Error("interrupted")); await expect(result).rejects.toThrow("interrupted")
-  finish(); await Promise.resolve(); expect(continued).toBe(false)
+  let ended = false
+  const result = runPreflight(() => prepared, abort.signal).then(() => { continued = true }).finally(() => { ended = true })
+  abort.abort(new Error("interrupted")); await Bun.sleep(20); expect(ended).toBe(false)
+  finish(); await expect(result).rejects.toThrow("interrupted"); expect(continued).toBe(false)
   let started = false
   await expect(runPreflight(async () => { started = true }, abort.signal)).rejects.toThrow()
   expect(started).toBe(false)
+})
+
+test("a login check that never settles is waited for only up to the limit", async () => {
+  const abort = new AbortController(), start = Date.now(), result = runPreflight(() => new Promise<void>(() => {}), abort.signal, 200)
+  abort.abort(new Error("interrupted")); await expect(result).rejects.toThrow("interrupted")
+  expect(Date.now() - start).toBeGreaterThanOrEqual(190)
 })
 
 for (const args of [[], ["--engine", "v2"], ["--engine", "v3"], ["--only", "cross-engine,wrapper-fallback", "--max-prompts", "0"]])

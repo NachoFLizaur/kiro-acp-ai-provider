@@ -14,16 +14,17 @@ import {
   unlinkSync,
   writeFileSync
 } from "node:fs"
-import { hostname, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { randomBytes } from "node:crypto"
-import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
+import { checkAncestors, checkDirectory, checkedLocation, lastResortDirectory, prepareDirectory } from "./private-directory"
+import { isDeadOwner, ownerTag } from "./private-owner"
 import { getXdgDataHome } from "./session-storage"
 import { isInsideDirectory, openRegularFile, sameIdentity } from "./private-filesystem"
 
 const PACKAGE = "kiro-acp-ai-provider"
 const MARKER = "owner.json"
-interface Owner { package: string; pid: number; hostname: string; created: number; agent: string }
+interface Owner { package: string; owner: string; created: number; agent: string }
 
 function regular(path: string) {
   const { fd, info } = openRegularFile(path)
@@ -33,8 +34,8 @@ function regular(path: string) {
 }
 function owner(directory: string): Owner {
   const data = JSON.parse(regular(join(directory, MARKER)).bytes.toString()) as Owner
-  if (Object.keys(data).sort().join() !== "agent,created,hostname,package,pid" || data.package !== PACKAGE ||
-    !Number.isSafeInteger(data.pid) || data.pid <= 0 || typeof data.hostname !== "string" ||
+  if (Object.keys(data).sort().join() !== "agent,created,owner,package" || data.package !== PACKAGE ||
+    typeof data.owner !== "string" ||
     !Number.isFinite(data.created) ||
     data.created <= 0 ||
     typeof data.agent !== "string" ||
@@ -63,7 +64,7 @@ function remove(directory: string, name: string): void {
   for (const dir of dirs.reverse()) rmdirSync(dir)
 }
 
-/** Require same-host markers and ESRCH before sweeping so uncertain ownership retains files. */
+/** Require a dead owner in this PID scope before sweeping so uncertain ownership retains files. */
 export function sweepPrivateAgents(parent: string): void {
   try {
     checkAncestors(parent); checkDirectory(parent, true)
@@ -73,11 +74,7 @@ export function sweepPrivateAgents(parent: string): void {
         const directory = join(parent, entry)
         checkDirectory(directory, true)
         const data = owner(directory)
-        if (data.hostname !== hostname()) continue
-        try { process.kill(data.pid, 0); continue } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue
-        }
-        remove(directory, data.agent)
+        if (isDeadOwner(data.owner)) remove(directory, data.agent)
       } catch { /* ambiguous or changed entries are retained */ }
     }
   } catch { /* best effort */ }
@@ -97,12 +94,14 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
   if (typeof name !== "string" || !/^[a-zA-Z0-9_-]+$/.test(name)) throw new Error("Invalid private agent name")
   const bytes = Buffer.from(JSON.stringify(config, null, 2) + "\n")
   const excluded = workspace ? realpathSync.native(workspace) : undefined
+  const lastResort = excluded ? lastResortDirectory(excluded, "agents") : undefined
   const failures: string[] = []
   const attempt = (parent: string, retry = 0): PrivateAgent | undefined => {
     let directory: string | undefined
     try {
       const location = checkedLocation(parent)
-      if (excluded && isInsideDirectory(excluded, join(location.ancestor, ...location.missing)))
+      const checkedPath = join(location.ancestor, ...location.missing)
+      if (excluded && isInsideDirectory(excluded, checkedPath) && checkedPath !== lastResort)
         throw new Error("Private agent parent is inside the workspace")
       const canonical = prepareDirectory(parent)
       sweepPrivateAgents(canonical)
@@ -112,7 +111,7 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
       mkdirSync(kiro, { mode: 0o700 }); mkdirSync(agentsDirectory, { mode: 0o700 })
       const path = join(agentsDirectory, `${name}.json`)
       const markerBytes = Buffer.from(
-        JSON.stringify({ package: PACKAGE, pid: process.pid, hostname: hostname(), created: Date.now(), agent: name })
+        JSON.stringify({ package: PACKAGE, owner: ownerTag(), created: Date.now(), agent: name })
       )
       writeFileSync(join(directory, MARKER), markerBytes, { flag: "wx", mode: 0o400 })
       chmodSync(join(directory, MARKER), 0o400)
@@ -181,5 +180,7 @@ export function createPrivateAgent(config: Record<string, unknown>, workspace?: 
       if (result) return result
     } catch (error) { failures.push((error as Error).message) }
   }
-  throw new Error(`Could not create a private agent profile. ${failures.join("; ")}`)
+  throw new Error(
+    `Could not create a private agent profile. ${failures.join("; ")}. Set XDG_DATA_HOME to a private directory outside the workspace.`
+  )
 }

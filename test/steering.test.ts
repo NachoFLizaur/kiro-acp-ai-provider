@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
 import { KiroACPError, steeringInjectedContent, type ACPClient, type ACPSession, type PromptOptions, type SessionUpdate } from "../src/acp-client"
+import { consumeLostPrompt } from "../src/client-failure"
 import { SteeringLedger } from "../src/steering-ledger"
 import { InstructionDeliveryLedger } from "../src/delivery-ledger"
 import { LaneRouter } from "../src/lane-router"
@@ -75,6 +76,8 @@ function fixture(cwd: string, rounds = [["call1"]]) {
     loadSession: mock(async () => session),
     prompt: mock((options: PromptOptions) => {
       prompts.push(options)
+      // The real client notes here that the prompt was written.
+      consumeLostPrompt(config.client, options.sessionId)
       update = options.onUpdate
       if (!startTools) return Promise.resolve({ stopReason: "end_turn" })
       startTools = false

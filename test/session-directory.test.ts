@@ -24,6 +24,7 @@ for (const kind of ["file", "link", "non-empty", "mode"]) test(`existing ${kind}
   if (kind === "non-empty") { mkdirSync(h.path, { mode: 0o700 }); writeFileSync(join(h.path, "keep"), "keep") }
   if (kind === "mode") mkdirSync(h.path, { mode: 0o755 })
   expect(() => createSessionDirectory(h.workspace)).toThrow("Private session cwd")
+  expect(() => createSessionDirectory(h.workspace)).toThrow(h.path)
   expect(existsSync(h.path)).toBe(true)
 })
 

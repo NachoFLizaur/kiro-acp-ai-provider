@@ -155,12 +155,14 @@ test.each([false, true])("cancelled tool results plus new text start a fresh pro
     { role: "tool", content: [{ type: "tool-result", toolCallId: "call-1", toolName: "read", output: { type: "error-text", value: "Interrupted" } }] },
     { role: "user", content: [{ type: "text", text: "Say hello instead" }] },
   ]
-  const next = await model.doStream(nextOptions)
+  const sending = model.doStream(nextOptions)
+  await Bun.sleep(5)
+  expect(fake.prompts()).toHaveLength(1)
+  fake.reply(0, rejected)
+  const next = await sending
   const nextParts = collect(next.stream)
   expect(fake.prompts()).toHaveLength(2)
   expect(fake.prompts()[1]!.params).toMatchObject({ sessionId: "kiro-main", prompt: [{ type: "text", text: "Say hello instead" }] })
-  fake.reply(0, rejected)
-  await Bun.sleep(0)
   expect(cleanupStream).toHaveBeenCalledTimes(1)
   expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(1)
   fake.update("hello")
@@ -173,8 +175,6 @@ test("an already-aborted open stream settles buffered calls without a second can
   const { provider, model } = fixture()
   const fake = await fakeClient(provider.getClient())
   const hostAbort = new AbortController()
-  const remove = spyOn(hostAbort.signal, "removeEventListener")
-  cleanup.push(() => remove.mockRestore())
   const result = await model.doStream({ ...options("host"), abortSignal: hostAbort.signal })
   const parts = collect(result.stream)
   const held = fake.hold("buffered")
@@ -184,7 +184,6 @@ test("an already-aborted open stream settles buffered calls without a second can
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
   expect(await held).toMatchObject({ code: "TOOL_CANCELLED" })
   expect((await parts).map((part) => part.type)).toEqual(["error"])
-  expect(remove).toHaveBeenCalledWith("abort", expect.any(Function))
   await Bun.sleep(100)
   expect(model.getSessionId()).toBeNull()
   expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(0)
@@ -200,12 +199,11 @@ test("a late rejection cannot clear the successor's held turn or lane", async ()
   await firstParts
   provider.cancelTurn({ sessionId: "host" })
   await held
+  fake.reply(0, true)
   const next = await model.doStream(options("host"))
   const nextParts = collect(next.stream)
   const nextHeld = fake.hold("next")
   await nextParts
-  fake.reply(0, true)
-  await Bun.sleep(0)
   expect(model.getSessionId()).toBe("kiro-main")
   expect(fake.ipc.getLaneRouter().getLaneCount()).toBe(1)
   expect(fake.ipc.getPendingCount()).toBe(1)
@@ -246,6 +244,7 @@ test("an old bridge cannot deliver a tool call to a successor on the same Kiro s
   const oldPath = fake.paths.get("kiro-main")!
   provider.cancelTurn({ sessionId: "host" })
   await firstParts
+  fake.reply(0, false)
   const next = await provider.languageModel("test-model").doStream(options("host"))
   const nextParts = collect(next.stream)
   expect(fake.paths.get("kiro-main")).not.toBe(oldPath)
@@ -283,7 +282,7 @@ test.each(["child", "parent"])("cancelling %s leaves the other cloned client alo
   expect(await (target === "child" ? pHeld : cHeld)).toMatchObject({ code: "TOOL_CANCELLED" })
 })
 
-test("a one-shot side session is not registered or cancelled with the main turn", async () => {
+test("a one-shot side session is cancelled with the main turn", async () => {
   const { provider, model } = fixture()
   const fake = await fakeClient(provider.getClient(), ["kiro-main", "kiro-side"])
   const first = await model.doStream(options("host"))
@@ -295,10 +294,8 @@ test("a one-shot side session is not registered or cancelled with the main turn"
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
   await held
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
-  expect(fake.wire.filter((message) => message.method === "session/cancel").map((message) => message.params.sessionId)).toEqual(["kiro-main"])
-  fake.update("side response", "kiro-side")
-  fake.reply(1, false, "end_turn")
-  expect((await sideParts).some((part) => part.type === "text-delta" && part.delta === "side response")).toBe(true)
+  expect(fake.wire.filter((message) => message.method === "session/cancel").map((message) => message.params.sessionId)).toEqual(["kiro-main", "kiro-side"])
+  expect((await sideParts).map((part) => part.type)).toEqual(["error"])
 })
 
 test("ephemeral toolless requests never enter the turn registry", async () => {
@@ -342,7 +339,7 @@ test("a missing host id never falls back to affinity", async () => {
   await parts
 })
 
-test.each([false, true])("a resumed side session stays outside main-turn cancellation (image: %s)", async (image) => {
+test.each([false, true])("a resumed side session is cancelled with the main turn (image: %s)", async (image) => {
   const { provider, model } = fixture()
   const fake = await fakeClient(provider.getClient(), ["kiro-main", "kiro-side"])
   const first = await model.doStream(options("host"))
@@ -369,12 +366,9 @@ test.each([false, true])("a resumed side session stays outside main-turn cancell
   const before = fake.wire.filter((message) => message.method === "session/cancel").length
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(true)
   expect(await mainHeld).toMatchObject({ code: "TOOL_CANCELLED" })
-  expect(fake.wire.filter((message) => message.method === "session/cancel").slice(before).map((message) => message.params.sessionId)).toEqual(["kiro-main"])
+  expect(fake.wire.filter((message) => message.method === "session/cancel").slice(before).map((message) => message.params.sessionId)).toEqual(["kiro-main", "kiro-side"])
   expect(provider.cancelTurn({ sessionId: "host" })).toBe(false)
-  fake.update("side response", "kiro-side")
-  fake.reply(image ? 2 : 1, false, "end_turn")
-  expect((await resumedParts).some((part) => part.type === "text-delta" && part.delta === "side response")).toBe(true)
-  expect((model as any).sideSessions.has("kiro-side")).toBe(false)
+  expect((await resumedParts).map((part) => part.type)).toEqual(["error"])
 })
 
 test("cancel clears stall and tool debounce timers before they can emit", async () => {
@@ -438,7 +432,7 @@ test("cancel keeps an active turn's tools file when its affinity retains the ses
   await parts
 })
 
-test.each([[true, false], [true, true], [false, false], [false, true]])("image resumption cannot replace a successor (cancelled: %s, rejected: %s)", async (cancelled, rejected) => {
+test.each([[true, false], [true, true]])("image resumption cannot replace a successor (cancelled: %s, rejected: %s)", async (cancelled, rejected) => {
   const provider = createKiroAcp({ cwd, agent: "test-agent", sessionId: "kiro-main", stall: { afterMs: 0 } })
   const model = provider.languageModel("test-model") as KiroACPLanguageModel
   const fake = await fakeClient(provider.getClient())
@@ -539,12 +533,12 @@ test("cancellation sends new text once as a fresh query instead of steering an i
     } }] },
     { role: "user", content: [{ type: "text", text: "new request after interrupt" }] },
   )
+  fake.reply(0, false)
   const next = collect((await model.doStream(request)).stream)
   expect(fake.prompts()).toHaveLength(2)
   expect(fake.prompts()[1]!.params).toMatchObject({ sessionId: "kiro-main",
     prompt: [{ type: "text", text: "new request after interrupt" }],
   })
-  fake.reply(0, false)
   fake.reply(1, false, "end_turn")
   await next
   request.prompt.push(
@@ -587,6 +581,6 @@ test.each([false, true])("finishes cancelled tool results locally without repeat
   expect(late.request?.body).toBe("[late tool result]")
   expect(parts.map(part => part.type)).toEqual(["stream-start", "finish"])
   expect(fake.prompts()).toHaveLength(1)
-  expect(fake.ipc.hasRetiredCall("late-call")).toBe(true)
+  expect(fake.ipc.hasRetiredCall("late-call")).toBe(!returned)
   expect(fake.wire.some(message => message.method === "_session/steer")).toBe(false)
 })

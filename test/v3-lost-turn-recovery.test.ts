@@ -86,7 +86,8 @@ test("native completion before host settlement also follows the healthy same-ses
     const before = h.processes[0]!.messages.length
     const result = await h.model.doStream({ tools: h.tools, headers: h.headers, prompt: h.history })
     for await (const part of result.stream) expect(part.type).not.toBe("error")
-    expect((await h.held() as any).code).toBe("TOOL_CANCELLED")
+    expect(await h.held()).toEqual({ status: "success", result: "HOST_RESULT" })
+    expect(result.request?.body).toContain("HOST_RESULT")
     const messages = h.processes[0]!.messages.slice(before)
     expect(messages.filter(m => m.method === "session/prompt").map(m => m.params.sessionId)).toEqual([h.previous])
     expect(messages.some(m => m.method === "session/new" || m.method === "session/close")).toBe(false)

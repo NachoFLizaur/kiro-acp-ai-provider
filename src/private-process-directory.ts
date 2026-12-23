@@ -1,7 +1,9 @@
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, realpathSync, rmdirSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { isAbsolute, join, relative } from "node:path"
-import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
+import { join } from "node:path"
+import { checkAncestors, checkDirectory, checkedLocation, lastResortDirectory, prepareDirectory } from "./private-directory"
+import { isInsideDirectory } from "./private-filesystem"
+import { ownerTag, sweepAbandoned } from "./private-owner"
 import { getXdgDataHome } from "./session-storage"
 
 export interface PrivateProcessDirectory { directory: string; cleanup(): void }
@@ -9,6 +11,7 @@ export interface PrivateProcessDirectory { directory: string; cleanup(): void }
 /** Check canonical parents before creation so process cwd cannot inherit workspace config. */
 export function createPrivateProcessDirectory(workspace: string): PrivateProcessDirectory {
   const excluded = realpathSync.native(workspace)
+  const lastResort = lastResortDirectory(excluded, "processes")
   const failures: string[] = []
   const roots = [join(getXdgDataHome(), "kiro-acp-ai-provider", "processes"),
   ...[tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp"])].map(root =>
@@ -16,18 +19,15 @@ export function createPrivateProcessDirectory(workspace: string): PrivateProcess
   )
   ]
   for (const parent of roots) {
-    const created: string[] = []
     let directory: string | undefined
     try {
       const location = checkedLocation(parent)
-      const rel = relative(excluded, join(location.ancestor, ...location.missing))
-      if (
-        rel === "" ||
-        (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`))
-      )
+      const path = join(location.ancestor, ...location.missing)
+      if (isInsideDirectory(excluded, path) && path !== lastResort)
         throw new Error("Private process parent is inside the workspace")
       const canonical = prepareDirectory(parent)
-      directory = mkdtempSync(join(canonical, "process-"))
+      sweepAbandoned(canonical, "process-", rmdirSync)
+      directory = mkdtempSync(join(canonical, `process-${ownerTag()}-`))
       chmodSync(directory, 0o555)
       checkDirectory(directory, true)
       const identity = lstatSync(directory), ownDirectory = directory
@@ -49,8 +49,9 @@ export function createPrivateProcessDirectory(workspace: string): PrivateProcess
           /* retain unexpected content */
         }
       }
-      for (const path of created.reverse()) { try { rmdirSync(path) } catch { /* not empty */ } }
     }
   }
-  throw new Error(`Could not create a private process directory. ${failures.join("; ")}`)
+  throw new Error(
+    `Could not create a private process directory. ${failures.join("; ")}. Set XDG_DATA_HOME to a private directory outside the workspace.`
+  )
 }

@@ -24,8 +24,14 @@ test("effort values remain opaque and a late effort option is awaited", async ()
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     await h.client.start()
+    h.handle((m, p) => {
+      if (m.method !== "session/new") return
+      const mode = m.params._meta.kiro.modeId
+      p.notify("_kiro/tools/didChange", { sessionId: "cold", tags: [] })
+      p.reply(m.id, { sessionId: "cold", modes: { currentModeId: mode }, configOptions: [{ id: "mode", currentValue: mode }, v3ConfigOptions()[0]] })
+      return true
+    })
     const session = await h.client.createSession()
-    h.processes[0]!.notify("session/update", { sessionId: session.sessionId, update: { sessionUpdate: "config_option_update", configOptions: [v3ConfigOptions()[0]] } })
     timer = setTimeout(() => h.processes[0]!.notify("session/update", { sessionId: session.sessionId, update: { sessionUpdate: "config_option_update", configOptions: [
       { id: "effortLevel", currentValue: "Future/Burst!", options: [{ value: "Future/Burst!" }] },
     ] } }), 10)

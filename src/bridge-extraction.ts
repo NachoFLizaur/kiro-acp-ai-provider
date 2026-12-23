@@ -16,8 +16,9 @@ import {
   writeFileSync
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
-import { checkAncestors, checkDirectory, checkedLocation, prepareDirectory } from "./private-directory"
+import { join } from "node:path"
+import { checkAncestors, checkDirectory, prepareDirectory } from "./private-directory"
+import { ownerTag, sweepAbandoned } from "./private-owner"
 import { getXdgDataHome } from "./session-storage"
 import type { EmbeddedBridge } from "./bridge-launch"
 
@@ -79,26 +80,13 @@ function ensureBridge(path: string, source: Buffer, written?: () => void): void 
   if (!verifyFile(path, source)) throw new Error(`${path}: content mismatch after extraction`)
 }
 
-function removeRegular(path: string): void {
-  try {
-    const info = lstatSync(path)
-    if (info.isFile() && !info.isSymbolicLink()) unlinkSync(path)
-  } catch { /* best effort */ }
-}
-
-function cleanupOldBridges(directory: string, current: string, legacy: string): void {
-  try {
-    for (const name of readdirSync(directory)) {
-      const path = join(directory, name)
-      if (path !== current && /^mcp-bridge-.*\.mjs$/.test(name)) removeRegular(path)
-    }
-  } catch { /* best effort */ }
-  try {
-    const { ancestor, missing } = checkedLocation(legacy)
-    if (missing.length) return
-    checkDirectory(ancestor, true)
-    for (const name of ["mcp-bridge.mjs", "mcp-bridge.js"]) removeRegular(join(ancestor, name))
-  } catch { /* best effort */ }
+function removeAbandonedBridge(directory: string): void {
+  const names = readdirSync(directory)
+  for (const name of names) {
+    const info = lstatSync(join(directory, name))
+    if (!/^mcp-bridge-[a-f0-9]{64}\.mjs$/.test(name) || !info.isFile() || info.uid !== process.getuid!()) return
+  }
+  cleanupPaths(names.map(name => join(directory, name)), [directory])
 }
 
 /** Recheck directories before repair so unsafe cache paths cannot be overwritten. */
@@ -118,14 +106,11 @@ export function extractBridge(source: EmbeddedBridge): {
       const directory = prepareDirectory(path)
       const bridge = join(directory, `mcp-bridge-${sha256}.mjs`)
       ensureBridge(bridge, bytes, () => files.push(bridge))
-      cleanupOldBridges(directory, bridge, dirname(preferred))
       const verify = () => {
         try {
           checkDirectory(directory, true)
           checkAncestors(directory)
-          let repaired = false
-          ensureBridge(bridge, bytes, () => { repaired = true })
-          if (repaired) cleanupOldBridges(directory, bridge, dirname(preferred))
+          ensureBridge(bridge, bytes)
           return true
         } catch { return false }
       }
@@ -144,14 +129,16 @@ export function extractBridge(source: EmbeddedBridge): {
   if (preferredResult) return preferredResult
   const roots = new Set<string>()
   for (const root of process.platform === "win32" ? [tmpdir()] : [tmpdir(), "/tmp"]) {
-    let prefix = join(root, "kiro-acp-ai-provider-bridge-")
+    const name = "kiro-acp-ai-provider-bridge-"
+    let prefix = join(root, name)
     try {
       const canonical = realpathSync(root)
       if (roots.has(canonical)) continue
       roots.add(canonical)
-      prefix = join(canonical, "kiro-acp-ai-provider-bridge-")
+      prefix = join(canonical, name)
       checkAncestors(canonical)
-      const directory = mkdtempSync(prefix)
+      sweepAbandoned(canonical, name, removeAbandonedBridge)
+      const directory = mkdtempSync(`${prefix}${ownerTag()}-`)
       const result = attempt(directory, true, [directory])
       if (result) return result
     } catch (error) { recordFailure(prefix, error) }

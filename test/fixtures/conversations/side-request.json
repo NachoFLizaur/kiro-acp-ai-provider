@@ -1,0 +1,7 @@
+{"tools":["edit","glob","grep","question","read","shell","skill","subagent","webfetch","websearch","write","execute"],"sessions":{"ses_0001":{"x-opencode-session-id":"ses_0001","x-session-affinity":"ses_0001"}},"steps":[
+{"session":"ses_0001","add":[{"role":"system","content":"System prompt 1."},{"role":"user","content":[{"type":"text","text":"Question one."}]}],"kiro":[{"text":"Answer one."}]},
+{"session":"ses_0001","from":0,"keep":2,"add":[{"role":"assistant","content":[{"type":"text","text":"Answer one."}]},{"role":"user","content":[{"type":"text","text":"Name the topic in one word."}]}],"kiro":[{"text":"Side answer."}]},
+{"session":"ses_0001","from":1,"keep":3,"add":[{"role":"user","content":[{"type":"text","text":"Question two."}]}],"kiro":[{"text":"Answer two."}]},
+{"session":"ses_0001","from":2,"keep":4,"add":[{"role":"assistant","content":[{"type":"text","text":"Answer two."}]},{"role":"user","content":[{"type":"text","text":"A build finished."}]}],"kiro":[{"text":"Noted."}]},
+{"session":"ses_0001","from":3,"keep":6,"add":[{"role":"assistant","content":[{"type":"text","text":"Noted."}]},{"role":"user","content":[{"type":"text","text":"Question three."}]}],"kiro":[{"text":"Answer three."}]}
+]}

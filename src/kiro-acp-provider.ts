@@ -1,12 +1,15 @@
 import type { LanguageModelV3 } from "@ai-sdk/provider"
-import { ACPClient, type ACPClientOptions, type PermissionRequest, type PermissionDecision } from "./acp-client"
+import { ACPClient, endForGood, type ACPClientOptions, type PermissionRequest, type PermissionDecision } from "./acp-client"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-model"
 import type { KiroEffort } from "./kiro-effort"
 import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
-import { loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation } from "./session-storage"
+import {
+  claimConversation, loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation
+} from "./session-storage"
 import { observeSubClients } from "./subclient-lifecycle"
 import { engineFor } from "./kiro-engine"
+import { firstValidWindow } from "./replay-budget"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -15,6 +18,7 @@ import { engineFor } from "./kiro-engine"
 export interface KiroACPProviderSettings {
   cwd?: string
   engine?: "v2" | "v3"
+  /** @deprecated Has no effect. */
   model?: string
   agent?: string
   /** Adds blanket CLI trust only for agentless sessions; ignored with an agent. */
@@ -64,6 +68,7 @@ export interface KiroACPModelOverrides {
 export interface KiroACPProvider {
   (modelId: string, overrides?: KiroACPModelOverrides): LanguageModelV3
   languageModel(modelId: string, overrides?: KiroACPModelOverrides): LanguageModelV3
+  /** Stop every kiro-cli of this provider for good; later requests are refused. */
   shutdown(): Promise<void>
   getClient(): ACPClient
   getSessionId(): string | null
@@ -120,9 +125,11 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   // first toolless doStream so projects that never use toolless flows pay no
   // extra process cost. Stopped from provider.shutdown() if it was created.
   let ephemeralClient: ACPClient | null = null
+  let ended = false
   const getEphemeralClient = (): ACPClient => {
     if (!ephemeralClient) {
       ephemeralClient = new ACPClient(clientOptions)
+      if (ended) endForGood(ephemeralClient)
     }
     return ephemeralClient
   }
@@ -136,7 +143,14 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
   // one shared map per provider, never per model.
   const affinityPrompts = new Map<string, string[]>()
   const turns = new TurnRegistry()
+  const owners = new Map<string, string>()
   const affinityStore: AffinityHashStore = {
+    owner: (key, host) => {
+      const claim = (id: string) => owners.get(id) ?? owners.set(id, claimConversation(clientOptions.cwd, id, host)).get(id)!
+      // The forks of a fork are sent with its host id as their affinity.
+      if (claim(key) !== host) claim(host)
+      return claim(key)
+    },
     load: (key) => settings.sessionId || loadPersistedSession(clientOptions.cwd, key)
       ? loadPromptHashes(clientOptions.cwd, key) ?? undefined
       : undefined,
@@ -156,10 +170,11 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       client,
       sessionId: settings.sessionId,
       // Keep unknown windows absent; only v2 usage retains the 1M fallback.
-      contextWindow:
-        overrides?.contextWindow ??
-        settings.contextWindows?.[modelId] ??
+      contextWindow: firstValidWindow(
+        overrides?.contextWindow,
+        settings.contextWindows?.[modelId],
         settings.contextWindow,
+      ),
       // Explicit effort precedence: model override -> per-model setting -> provider.
       effort:
         overrides?.effort ??
@@ -188,13 +203,23 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     }
   }
 
-  provider.shutdown = async (): Promise<void> => {
+  const shutdown = async (): Promise<void> => {
     const owned = [...models]
     models.clear()
-    await Promise.allSettled(owned.map(model => model.shutdownSubClients()))
-    await Promise.all([client.stop(), ...(ephemeralClient ? [ephemeralClient.stop()] : [])])
+    ended = true
+    const clients = [client, ...(ephemeralClient ? [ephemeralClient] : [])]
+    clients.forEach(endForGood)
+    // A host may exit soon after this call, so every process is told at once.
+    const stopped = await Promise.allSettled([
+      ...clients.map(client => client.stop()),
+      Promise.allSettled(owned.map(model => model.shutdownSubClients())),
+    ])
     cancellationListeners.clear()
+    const failed = stopped.find(result => result.status === "rejected")
+    if (failed) throw failed.reason
   }
+  let ending: Promise<void> | undefined
+  provider.shutdown = () => ending ??= shutdown()
 
   provider.getClient = (): ACPClient => {
     return client

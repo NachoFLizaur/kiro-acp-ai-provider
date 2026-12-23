@@ -86,7 +86,7 @@ for (const engine of ["v2", "v3"] as const)
 for (const engine of ["v2", "v3"] as const)
   for (const shape of ["fork", "truncated", "cleared", "isolated-summary", "edited-query-only", "empty-pair", "empty-result-only", "identical", "overlap-summary"] as const)
     test(
-      ["fork", "isolated-summary", "edited-query-only"].includes(shape)
+      ["fork", "isolated-summary", "edited-query-only", "overlap-summary"].includes(shape)
         ? `${engine} retires the only refused anonymous owner without settling its result: ${shape}`
         : ["truncated", "cleared"].includes(shape)
           ? `${engine} resumes its original anonymous owner with ${shape} settled output`
@@ -97,7 +97,7 @@ for (const engine of ["v2", "v3"] as const)
         const user = (text: string): any => ({ role: "user", content: [{ type: "text", text }] })
         const olderResult = (value: string): any => ({ role: "tool", content: [{ type: "tool-result", toolCallId: "older", toolName: "echo", output: { type: "text", value } }] })
         const history = [user("old"), { role: "assistant", content: [{ type: "tool-call", toolCallId: "older", toolName: "echo", input: {} }] }, olderResult("r"), user("query")]
-        const refuses = ["fork", "isolated-summary", "edited-query-only"].includes(shape)
+        const refuses = ["fork", "isolated-summary", "edited-query-only", "overlap-summary"].includes(shape)
         let previous = "", promptId = 0, request: Promise<Response> | undefined, ready: ReturnType<typeof spyOn> | undefined, deliver: ReturnType<typeof spyOn> | undefined
         let discard: ReturnType<typeof spyOn> | undefined
         h.handle((message, proc) => {
@@ -162,7 +162,7 @@ for (const engine of ["v2", "v3"] as const)
           }
           expect(result.request?.body).toContain("Earlier tool call: echo")
           expect(deliver).not.toHaveBeenCalled()
-          if (shape !== "fork") expect(result.request?.body).toContain(shape === "isolated-summary" ? "replacement summary" : "query edited")
+          if (shape !== "fork") expect(result.request?.body).toContain(shape === "isolated-summary" ? "replacement summary" : shape === "overlap-summary" ? "summary" : "query edited")
           const promptSessions = h.processes.flatMap(proc => proc.messages).filter(message => message.method === "session/prompt").map(message => message.params.sessionId)
           expect(promptSessions).toHaveLength(2)
           expect(promptSessions[1]).not.toBe(previous)

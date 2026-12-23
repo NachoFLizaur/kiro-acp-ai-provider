@@ -13,6 +13,7 @@ import type {
 } from "./acp-client"
 import { createHash } from "node:crypto"
 import { isAbsolute, join } from "node:path"
+import { generateToollessAgentConfig } from "./agent-config"
 import { kiroChatLogPath } from "./kiro-log-hint"
 import { KiroACPError, KiroModeError } from "./acp-errors"
 import type { V3SessionEvent } from "./v3-session-registry"
@@ -54,9 +55,8 @@ type KiroUsageEvent =
 // Validate before summing so invalid or overflowing reports leave credits unknown.
 function creditMetering(value: unknown): SessionMetadata["meteringUsage"] {
   if (!Array.isArray(value)) return
-  const entries = value.filter(entry => record(entry) && entry.unit === "credit" &&
-    typeof entry.usage === "number" && Number.isFinite(entry.usage) && entry.usage >= 0)
-  if (!entries.length) return
+  const entries = value.filter(entry => record(entry) && entry.unit === "credit")
+  if (!entries.length || !entries.every(entry => Number.isFinite(entry.usage) && entry.usage >= 0)) return
   const total = entries.reduce((sum, entry) => sum + entry.usage, 0)
   return Number.isFinite(total) ? [{ unit: "credit", unitPlural: "credits", value: total }] : undefined
 }
@@ -98,7 +98,7 @@ export function inlineAgent(options: ACPClientOptions, mcpServers: AcpStdioMcpSe
     description: "Client-provided SDK agent",
     prompt: options.agentPrompt?.trim()
       ? options.agentPrompt
-      : "Follow the user's instructions using only the tools supplied by the client.",
+      : `${generateToollessAgentConfig({}).prompt} Use only the tools supplied by the client.`,
     tools: mcpServers.map(server => `@${server.name}`),
     includeMcpJson: false,
     mcpServers: {},
@@ -177,7 +177,8 @@ export function mergeSessionConfig(
   incoming: SessionConfigOption[]
 ): SessionConfigOption[] {
   const options = new Map(consumedConfig(previous).map(option => [option.id, option]))
-  if (incoming.some(option => option.id === "model")) options.delete("effortLevel")
+  const model = incoming.find(option => option.id === "model")
+  if (model && model.currentValue !== options.get("model")?.currentValue) options.delete("effortLevel")
   for (const option of consumedConfig(incoming)) options.set(option.id, { ...options.get(option.id), ...option })
   const result = [...options.values()]
   if (

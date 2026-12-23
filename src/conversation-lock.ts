@@ -1,10 +1,15 @@
 const queues = new WeakMap<object, Map<string, Promise<void>>>()
 
 /** Order unique aliases before mutation so overlapping requests cannot deadlock each other. */
-export function withConversationLocks<T>(owner: object, keys: readonly string[], action: () => Promise<T>): Promise<T> {
+export function withConversationLocks<T>(
+  owner: object,
+  keys: readonly string[],
+  action: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
   const ordered = [...new Set(keys)].sort()
   const enter = (index: number): Promise<T> =>
-    index === ordered.length ? action() : withConversationLock(owner, ordered[index], undefined, () => enter(index + 1))
+    index === ordered.length ? action() : withConversationLock(owner, ordered[index], signal, () => enter(index + 1))
   return enter(0)
 }
 

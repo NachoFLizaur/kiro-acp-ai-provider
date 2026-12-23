@@ -8,7 +8,7 @@ test("engine guidance matches the shipped default, fallback, identity and permis
     "On v3 and on v2 with an `agent`, Kiro does not load the workspace Kiro configuration (steering, skills, agents, `mcp.json`, hooks).",
     "Project instructions come from the host; for OpenCode, that means `AGENTS.md` and its `instructions` setting.",
     "not a promise of zero filesystem reads", 'engine: "v2"', 'engine: "v3"', "one warning per process", "Spawn errors, crashes, login failures and timeouts",
-    "A mapping from another engine is never loaded", "Old untagged mappings count as v2", "3.9.0", "3.10.2", "getEngineStatus()"])
+    "A mapping from another engine is never loaded", "Old untagged mappings count as v2", "3.9.0", "3.13.0", "getEngineStatus()"])
     expect(engines).toContain(text)
   expect(engines.match(/Kiro does not load the workspace Kiro configuration/g)).toHaveLength(1)
   expect(engines.match(/steering/g)).toHaveLength(1)

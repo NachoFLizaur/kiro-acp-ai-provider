@@ -24,11 +24,13 @@ export interface V3SessionEntry {
   bridgeGeneration?: string
   configEntries?: number
   configBytes?: number
+  configSince?: number
 }
 
 export interface V3RegistrationTicket { overflow: boolean }
 
 export const V3_FORGOTTEN_SESSION_LIMIT = 1024
+const CONFIG_WINDOW_MS = 60_000
 export const V3_NOTIFICATION_LIMITS = Object.freeze({
   entries: 256,
   bytes: 1_048_576,
@@ -139,6 +141,12 @@ export class V3SessionRegistry {
     else if (event.kind === "mode") {
       if (event.modeId !== entry.modeId) this.fail(entry.sessionId, "foreign-mode")
     } else if (event.kind === "config") {
+      const now = Date.now()
+      // Kiro resends the whole catalogue on every switch, so the input budget covers a minute, not a lifetime.
+      if (entry.configSince === undefined || Math.abs(now - entry.configSince) >= CONFIG_WINDOW_MS) {
+        entry.configSince = now
+        entry.configEntries = entry.configBytes = 0
+      }
       // Count raw updates before projection so discarded fields cannot bypass input budgets.
       const entries = (entry.configEntries ?? 0) + Math.max(1, event.configOptions.length)
       let bytes: number
@@ -259,6 +267,11 @@ export class V3SessionRegistry {
     if (entry) this.changed(entry)
   }
 
+  /** Drop a closed session without forgetting its id, so it can load again. */
+  release(entry: V3SessionEntry): void {
+    if (this.sessions.get(entry.sessionId) === entry) this.sessions.delete(entry.sessionId)
+  }
+
   get(sessionId: string): V3SessionEntry | undefined { return this.sessions.get(sessionId) }
 
   isReady(sessionId: string): boolean { return this.sessions.get(sessionId)?.status.kind === "ready" }
@@ -287,7 +300,12 @@ export class V3SessionRegistry {
   }
 
   clear(): void {
-    for (const sessionId of this.sessions.keys()) this.forget(sessionId)
+    // Healthy sessions stay loadable by the next process; unsafe ones stay refused.
+    for (const [sessionId, entry] of this.sessions) {
+      if (entry.status.kind === "failed" || entry.status.kind === "closing") { this.forget(sessionId); continue }
+      this.sessions.delete(sessionId)
+      this.changed(entry)
+    }
     this.creations.clear()
     this.clearBuffer()
     this.overflowed = false

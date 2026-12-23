@@ -618,28 +618,43 @@ function sendNotification(method: string, params: unknown): void {
 // File watcher for tool definitions
 // ---------------------------------------------------------------------------
 
-function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false, retireOnRemoval = false): void {
-  try {
-    let debounceTimer: ReturnType<typeof setTimeout> | null = null
+const TOOLS_FILE_CHECK_MS = 500
 
+function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent = false, retireOnRemoval = false): void {
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null, retired = false, checked = ""
+  const reload = () => {
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      try {
+        const raw = fs.readFileSync(toolsPath, "utf-8")
+        const parsed = JSON.parse(raw) as MCPToolsFile
+        if (Array.isArray(parsed.tools)) {
+          server.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
+        }
+      } catch (err) {
+        if (retireOnRemoval && (err as NodeJS.ErrnoException).code === "ENOENT") {
+          if (retired) return
+          retired = true
+          void server.close().finally(() => process.exit(0))
+          return
+        }
+        log("warn", `Failed to reload tools file: ${err}`)
+      }
+    }, 100)
+  }
+
+  // fs.watch can miss a change or report it many seconds late.
+  if (persistent || retireOnRemoval) setInterval(() => fs.stat(toolsPath, (err, stat) => {
+    if (err) { if (retireOnRemoval && err.code === "ENOENT") reload(); return }
+    if (!persistent) return
+    const version = `${stat.ino}:${stat.mtimeMs}:${stat.size}`
+    if (version !== checked) { checked = version; reload() }
+  }), TOOLS_FILE_CHECK_MS).unref()
+
+  try {
     fs.watch(persistent ? dirname(toolsPath) : toolsPath, (_event, filename) => {
       if (persistent && filename !== null && String(filename) !== basename(toolsPath)) return
-      if (debounceTimer) clearTimeout(debounceTimer)
-      debounceTimer = setTimeout(() => {
-        try {
-          const raw = fs.readFileSync(toolsPath, "utf-8")
-          const parsed = JSON.parse(raw) as MCPToolsFile
-          if (Array.isArray(parsed.tools)) {
-            server.updateTools(parsed.tools, parsed.ipcPort, parsed.ipcSecret)
-          }
-        } catch (err) {
-          if (retireOnRemoval && (err as NodeJS.ErrnoException).code === "ENOENT") {
-            void server.close().finally(() => process.exit(0))
-            return
-          }
-          log("warn", `Failed to reload tools file: ${err}`)
-        }
-      }, 100)
+      reload()
     })
 
     log("info", `Watching tools file for changes: ${toolsPath}`)
@@ -653,6 +668,8 @@ function watchToolsFile(toolsPath: string, server: MCPBridgeServer, persistent =
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
+  // Nobody may read the log any more; that is no reason to stop.
+  process.stderr.on("error", () => {})
   const { toolsPath, cwd, timeoutMs } = parseBridgeOptions(process.argv.slice(2))
   if (!toolsPath) {
     log("error", "Missing required --tools argument")
@@ -702,23 +719,15 @@ async function main(): Promise<void> {
     }
   })
 
-  rl.on("close", () => {
-    log("info", "stdin closed, shutting down")
+  const shutdown = (reason: string) => {
+    log("info", `${reason}, shutting down`)
     if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
     else process.exit(0)
-  })
-
-  process.on("SIGTERM", () => {
-    log("info", "Received SIGTERM, shutting down")
-    if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
-    else process.exit(0)
-  })
-
-  process.on("SIGINT", () => {
-    log("info", "Received SIGINT, shutting down")
-    if (toolsFile.refreshOnCall === true) void server.close().finally(() => process.exit(0))
-    else process.exit(0)
-  })
+  }
+  rl.on("close", () => shutdown("stdin closed"))
+  process.stdout.on("error", () => shutdown("stdout closed"))
+  process.on("SIGTERM", () => shutdown("Received SIGTERM"))
+  process.on("SIGINT", () => shutdown("Received SIGINT"))
 
   log("info", "MCP bridge server ready")
 }

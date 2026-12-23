@@ -1,0 +1,6 @@
+{"tools":["edit","glob","grep","question","read","shell","skill","subagent","webfetch","websearch","write","execute"],"sessions":{"ses_0001":{"x-opencode-session-id":"ses_0001","x-session-affinity":"ses_0001"}},"steps":[
+{"session":"ses_0001","add":[{"role":"system","content":"System prompt 1."},{"role":"user","content":[{"type":"text","text":"Read the readme."}]}],"kiro":[{"text":"Reading."},{"calls":[{"id":"call_0010","name":"read","input":{"path":"README.md"}}]}]},
+{"session":"ses_0001","from":0,"keep":2,"add":[{"role":"assistant","content":[{"type":"text","text":"Reading."},{"type":"tool-call","toolCallId":"call_0010","toolName":"read","input":{"path":"README.md"},"providerExecuted":false}]},{"role":"tool","content":[{"type":"tool-result","toolCallId":"call_0010","toolName":"read","output":{"type":"text","value":"Read file README.md, lines 1-3\n1: # Sample\n2: \n3: A small sample project."}}]}],"kiro":[{"text":"The project is a"},{"error":"Kiro connection closed"}]},
+{"session":"ses_0001","from":1,"keep":4,"add":[],"kiro":[{"text":"The project is a small sample."}]},
+{"session":"ses_0001","from":2,"keep":4,"add":[{"role":"assistant","content":[{"type":"text","text":"The project is a small sample."}]},{"role":"user","content":[{"type":"text","text":"What else?"}]}],"kiro":[{"text":"It has two helpers."}]}
+]}
