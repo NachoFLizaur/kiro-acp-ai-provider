@@ -196,9 +196,11 @@ const lateTurn = Symbol("late-turn")
 const requestedModel = Symbol("requested-model")
 /** The conversation's own session works on a turn, so the request gets a session of its own. */
 const besideTurn = Symbol("beside-turn")
+/** Calls whose results another request brought before this one arrived. Here they are history and resume nothing. */
+const answeredCalls = Symbol("answered-calls")
 type InternalCallOptions = LanguageModelV3CallOptions & {
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
-  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel; [besideTurn]?: boolean
+  [lockedClient]?: ACPClient; [answeredCalls]?: Set<string>; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel; [besideTurn]?: boolean
 }
 
 /** The key of a fork. A header cannot contain the separator, so no affinity of a host looks like one. */
@@ -226,6 +228,8 @@ interface PendingTurnState {
   settled?: { stopReason: string; metadata?: SessionMetadata }
   /** The model whose id, effort and window its prompt runs with. */
   model?: KiroACPLanguageModel
+  /** The calls whose results its host has already sent. */
+  brought?: string[]
   /** A session of its own was given the late results while this turn's session was busy. */
   usedBeside?: boolean
   affinityId?: string
@@ -2097,9 +2101,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const abort = new AbortController(), abortSignal = anyAbortSignal(options.abortSignal, abort.signal)
     if (host && (options.tools?.length || !getEphemeralClient)) turns?.track(abort, host, () => {})
     try {
-      const request: InternalCallOptions = this.interceptOptions({ ...options, abortSignal })
+      const request: InternalCallOptions = this.interceptOptions({ [answeredCalls]: new Set(), ...options, abortSignal } as InternalCallOptions)
       const key = affinityFromOptions(request)
-      if (key && !request[besideTurn]) turns?.starting.set(abortSignal, key)
+      const brought = this.extractToolResults(request.prompt).map(result => result.toolCallId).filter(id => !request[answeredCalls]?.has(id))
+      if (key) turns?.starting.set(abortSignal, { key, beside: request[besideTurn], brought })
       return await this.doStreamInner(request)
     } finally {
       turns?.release(abort)
@@ -2166,18 +2171,20 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   /** The turn that the conversation's session works on, with the calls that wait for the host; `own` when the request has their results. */
-  private openTurn(options: LanguageModelV3CallOptions, key: string, explicit: string | undefined):
+  private openTurn(options: InternalCallOptions, key: string, explicit: string | undefined):
     { own?: PendingTurnState; running: boolean; calls: string[] } | undefined {
     const child = this.childSessionKey(options)
     const clients = !(options.tools ?? []).length && this.config.getEphemeralClient ? [this.config.getEphemeralClient()]
       : child ? [...turnHolders.get(this.client) ?? []].flatMap(model => model.subClients.get(child)?.client ?? []) : [this.client]
     const models = clients.flatMap(client => [...turnHolders.get(client) ?? []])
     const results = models.length ? this.extractToolResults(options.prompt) : []
+    const starting = [...this.config.turns?.starting ?? []].flatMap(([signal, other]) => other.key === key && !signal.aborted ? [other] : [])
+    const open = models.flatMap(model => [...model.pendingTurns.values()]).filter(turn => !turn.settled)
+    for (const { brought = [] } of [...starting, ...open]) for (const id of brought) options[answeredCalls]?.add(id)
     const own = models.flatMap(model => model.findPendingTurnForResults(results, options)?.state ?? [])[0]
     if (own) return { own, running: true, calls: [] }
     const sessionId = explicit ?? loadPersistedSession(this.client.getCwd(), key)?.kiroSessionId
-    const starting = [...this.config.turns?.starting ?? []].some(([signal, other]) => other === key && !signal.aborted)
-    const running = starting || !!sessionId && clients.some(client => promptRunning(client, sessionId))
+    const running = starting.some(({ beside }) => !beside) || !!sessionId && clients.some(client => promptRunning(client, sessionId))
     const turn = sessionId ? models.flatMap(model => model.pendingTurns.get(sessionId) ?? [])[0] : undefined
     const live = turn && turn.settled?.stopReason !== "cancelled" && !turn.promptAbort.signal.aborted
     const calls = live ? [...turn.pendingToolCalls.keys()].filter(id => clients.some(client => client.getIPCServer()?.hasPendingCall(id))) : []
@@ -2891,14 +2898,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private findPendingTurnForResults(
     toolResults: Array<{ toolCallId: string }>,
-    options: LanguageModelV3CallOptions,
+    options: InternalCallOptions,
     turns: Iterable<readonly [string, PendingTurnState]> = this.pendingTurns,
   ): { sessionId: string; state: PendingTurnState } | null {
     const host = hostSessionFromOptions(options)
     const affinity = affinityFromOptions(options) || undefined
     const anonymousMatches: Array<{ sessionId: string; state: PendingTurnState }> = []
     for (const [sessionId, state] of turns) {
-      if (!toolResults.some(result => state.pendingToolCalls.has(result.toolCallId))) continue
+      if (!toolResults.some(({ toolCallId: id }) => state.pendingToolCalls.has(id) && !options[answeredCalls]?.has(id))) continue
       const ownerAffinity = (state.conversationAffinity ?? state.affinityId) || undefined
       if (host !== undefined || state.hostSessionId !== undefined) {
         if (host !== state.hostSessionId) continue
@@ -3954,7 +3961,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (recovers) {
             const { turns } = this.config
             try {
-              if (affinityId) turns?.starting.set(promptAbort.signal, affinityId)
+              if (affinityId) turns?.starting.set(promptAbort.signal, { key: affinityId, brought: this.extractToolResults(options.prompt).map(result => result.toolCallId) })
               const partial = recoveryText
                 ? `${recoveryTextTruncated ? "[Earlier partial response truncated.]\n" : ""}${recoveryText}`
                 : undefined
@@ -4599,6 +4606,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       this.pendingTurns.delete(sessionId)
     }
 
+    turn.brought = this.extractToolResults(options.prompt).map(result => result.toolCallId)
     // Earlier rounds' results remain in the prompt.
     const toolResults = this.extractToolResults(options.prompt, turn.pendingToolCalls)
       .filter((r) => turn.pendingToolCalls.has(r.toolCallId))

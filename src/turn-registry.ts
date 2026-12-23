@@ -11,8 +11,8 @@ interface Turn {
 
 export class TurnRegistry {
   private readonly turns = new Map<AbortController, Turn>()
-  /** The conversation of every request that was accepted for its own session and has not sent its prompt yet. */
-  readonly starting = new Map<AbortSignal, string>()
+  /** Every accepted request that has not sent its prompt yet, with the calls whose results it brings. */
+  readonly starting = new Map<AbortSignal, { key: string; beside?: boolean; brought: string[] }>()
 
   track(abort: AbortController, sessionId: string, cancel: () => void): Turn {
     const turn = this.turns.get(abort) ?? { sessionId, cancel, calls: new Set<string>() }

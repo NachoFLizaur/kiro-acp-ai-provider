@@ -20,8 +20,8 @@ export interface OpenPrompt {
   say(text: string): void
   end(stopReason?: string): void
   fail(message: string): void
-  /** Ask the host for a tool; resolves with what Kiro gets back. */
-  call(id: string): Promise<any>
+  /** Ask the host for a tool; resolves with what Kiro gets back. With `more`, another call of the same step follows. */
+  call(id: string, more?: boolean): Promise<any>
 }
 
 type Settings = Pick<KiroACPProviderSettings, "sessionId">
@@ -32,7 +32,7 @@ export async function openTurns(engine: "v2" | "v3", headers: Record<string, str
   const h = v3Harness({ engine }), ready = spyOn(ACPClient.prototype, "waitForSessionTools").mockResolvedValue(true)
   const listeners = new Set<(id: string) => void>()
   const prompts: OpenPrompt[] = [], cancelled: string[] = [], pending: Promise<unknown>[] = [], modes = new Map<FakeACPProcess, string>()
-  const state = { confirm: true }, lost = new Set<string>()
+  const state: { confirm: boolean; steering?: Promise<unknown> } = { confirm: true }, steered: string[] = [], lost = new Set<string>()
   let releaseSetup = () => {}
   h.handle((message, process) => {
     const session = message.params?.sessionId
@@ -43,6 +43,15 @@ export async function openTurns(engine: "v2" | "v3", headers: Record<string, str
         prompt.cancelled = true
         if (state.confirm) prompt.end("cancelled")
       }
+      return true
+    }
+    if (message.method === "_session/steer") {
+      const content = message.params.message
+      steered.push(content)
+      void Promise.resolve(state.steering).then(() => {
+        process.reply(message.id, { queued: true })
+        process.notify("session/update", { sessionId: session, update: { sessionUpdate: "session_info_update", _meta: { kiro: { kind: "steering_injected", content } } } })
+      })
       return true
     }
     if (message.method === "session/set_config_option") {
@@ -62,11 +71,11 @@ export async function openTurns(engine: "v2" | "v3", headers: Record<string, str
       say: text => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
       end: (stopReason = "end_turn") => finish(() => process.reply(message.id, { stopReason })),
       fail: text => finish(() => process.error(message.id, -32000, text)),
-      call(id) {
+      call(id, more) {
         const file = JSON.parse(readFileSync(path, "utf8")), { name: serverName } = process.loaded.get(session)![0]
         if (engine === "v3") {
           update({ sessionUpdate: "tool_call", toolCallId: `kiro-${id}`, toolName: "read", rawInput: {}, _meta: { kiro: { serverName } } })
-          update({ sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } })
+          if (!more) update({ sessionUpdate: "session_info_update", _meta: { kiro: { kind: "context_usage" } } })
         }
         const answer = fetch(`http://127.0.0.1:${file.ipcPort}/tool/pending`, {
           method: "POST", headers: { authorization: `Bearer ${file.ipcSecret}` },
@@ -125,7 +134,7 @@ export async function openTurns(engine: "v2" | "v3", headers: Record<string, str
     return { prompt: got, answer }
   }
   return {
-    cwd: h.cwd, state, prompts, cancelled, send, arrived, ask, askForTool,
+    cwd: h.cwd, state, prompts, cancelled, steered, send, arrived, ask, askForTool,
     onCancelled: (listener: (id: string) => void) => { listeners.add(listener) },
     cancelTurn: (sessionId = headers["x-opencode-session-id"]!) => provider.cancelTurn({ sessionId }),
     /** The sessions of all prompts, named in the order of their first use. */
