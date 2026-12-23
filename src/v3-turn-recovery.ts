@@ -1,5 +1,5 @@
 import { KiroACPConnectionError, KiroACPError, KiroModeError } from "./acp-errors"
-import { clearPersistedSession, loadPersistedSession } from "./session-storage"
+import { clearPersistedSession, loadPersistedSession, type ClearBoundary } from "./session-storage"
 import type { ACPSession } from "./acp-client"
 import type { IPCServer } from "./ipc-server"
 import { V3_FORGOTTEN_SESSION_LIMIT, type V3SessionRegistry } from "./v3-session-registry"
@@ -25,7 +25,16 @@ type RetirementListener = (sessionId: string, keepTurn: boolean) => void
 const listeners = new WeakMap<object, Set<WeakRef<RetirementListener>>>()
 const closing = new WeakMap<object, Map<string, Promise<void>>>()
 
-const refusals = new WeakMap<object, Map<string, { replacement?: string }>>()
+interface Refusal {
+  /** The session that stands in for the refused one in calls without an affinity. */
+  replacement?: string
+  /** Known from a saved record only: conversations with an affinity may still try the explicit session. */
+  saved?: boolean
+  /** The clear that the replaced sessions had. */
+  cleared?: ClearBoundary
+}
+
+const refusals = new WeakMap<object, Map<string, Refusal>>()
 
 const loads = new WeakMap<object, Map<string, SessionLoad>>()
 
@@ -49,12 +58,12 @@ export function shareSessionLoad(
 }
 
 /** Remember a refused explicit id, and the session that replaced it for calls without an affinity. */
-export function rememberRefusal(owner: object, sessionId: string, replacement?: string): void {
-  const refused = refusals.get(owner) ?? new Map<string, { replacement?: string }>()
-  refused.set(sessionId, { replacement }); refusals.set(owner, refused)
+export function rememberRefusal(owner: object, sessionId: string, refusal: Refusal = {}): void {
+  const refused = refusals.get(owner) ?? new Map<string, Refusal>()
+  refused.set(sessionId, refusal); refusals.set(owner, refused)
 }
 
-export function refusedSession(owner: object, sessionId: string): { replacement?: string } | undefined {
+export function refusedSession(owner: object, sessionId: string): Refusal | undefined {
   return refusals.get(owner)?.get(sessionId)
 }
 

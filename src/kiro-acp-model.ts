@@ -1320,7 +1320,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (!scoped && !missing && (!(err instanceof KiroACPConnectionError) || err.reason !== "agent-isolation"))
           throw err
         replacedSessionId = explicit
-        rememberRefusal(this.client, this.config.sessionId!)
+        this.refuseExplicit(affinityId)
         if (scoped) {
           if (toolsFilePath) {
             toolsFilePath = this.client.createSessionToolsFilePath(randomBytes(4).toString("hex"));
@@ -1394,7 +1394,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     if (affinityId) {
       this.persistSessionBinding(session.sessionId, affinityId)
-    } else if (fresh !== true && this.config.sessionId) rememberRefusal(this.client, this.config.sessionId, session.sessionId)
+    } else if (fresh !== true) this.refuseExplicit(undefined, session.sessionId)
 
     return { session, created: true, replacedSessionId }
   }
@@ -1411,7 +1411,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     if (saved?.supersededSessionId === requested) return
     const { id: engine, scopedTools } = engineFor(this.client)
-    const refused = refusedSession(this.client, requested) ?? (affinityId ? undefined : this.savedReplacement(requested))
+    const known = refusedSession(this.client, requested)
+    const refused = affinityId ? known?.saved ? undefined : known : known ?? this.savedReplacement(requested)
     const current = refused ? (affinityId ? undefined : refused.replacement) : requested
     if (!current) return
     const id = scopedTools ? this.client.getSessionReplacement(current) : current
@@ -1432,18 +1433,36 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (saved && ((saved.engine ?? "v2") !== id || saved.agentName !== this.storedAgentName())) return {}
     read.add(requested)
     if (!saved) return
-    rememberRefusal(this.client, requested, saved.kiroSessionId)
-    if (saved.cleared && scopedTools)
-      this.client.setClearPrefix(requested, { prefix: saved.clearPrefix, start: saved.clearStart })
+    rememberRefusal(this.client, requested, { replacement: saved.kiroSessionId, saved: true,
+      ...(saved.cleared && scopedTools ? { cleared: { prefix: saved.clearPrefix, start: saved.clearStart } } : {}) })
     return refusedSession(this.client, requested)
+  }
+
+  /** Give the explicit session up; what only calls without an affinity know stays with them. */
+  private refuseExplicit(affinityId: string | undefined, replacement?: string): void {
+    const requested = this.config.sessionId
+    if (!requested) return
+    const known = refusedSession(this.client, requested), cleared = this.explicitClear().boundary
+    rememberRefusal(this.client, requested, {
+      replacement: affinityId && known?.saved ? known.replacement : replacement,
+      ...(known?.saved && !affinityId ? { saved: true } : {}), ...(cleared ? { cleared } : {})
+    })
+  }
+
+  /** The session behind the explicit id for calls without an affinity, and the clear that holds for it. */
+  private explicitClear(): { id?: string; boundary?: ClearBoundary } {
+    const requested = this.config.sessionId
+    if (!requested || !engineFor(this.client).scopedTools) return {}
+    const known = refusedSession(this.client, requested)
+    const id = this.client.getSessionReplacement(known?.replacement ?? requested), boundary = this.client.getClearPrefix(id)
+    return { id, boundary: boundary === undefined ? known?.cleared : boundary ?? {} }
   }
 
   /** Remember, once it was prompted, the session that stands in for the explicit one. */
   private saveReplacement(sessionId: string): void {
     const requested = this.config.sessionId
     if (!requested || requested === sessionId) return
-    const { id, scopedTools } = engineFor(this.client)
-    const boundary = scopedTools ? this.client.getClearPrefix(this.client.getSessionReplacement(requested)) : undefined
+    const { id } = engineFor(this.client), { boundary } = this.explicitClear()
     persistReplacement(this.client.getCwd(), requested, {
       kiroSessionId: sessionId, agentName: this.storedAgentName(), engine: id,
       seen: rememberedSeen(this.client, sessionId),
@@ -1572,7 +1591,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           return { session, created: false, restore }
         } catch (error) {
           signal?.throwIfAborted()
-          if (candidate === explicit) rememberRefusal(this.client, this.config.sessionId!)
+          if (candidate === explicit) this.refuseExplicit(affinityId)
           await retireSession(this.client, candidate, { affinityId })
           replacedSessionId = candidate
           restore = undefined
@@ -1593,8 +1612,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       await this.ensureSessionMode(session)
       if (path) this.sessionToolsFiles.set(session.sessionId, { filePath: path, toolNames: names, generation })
       if (affinityId) this.persistSessionBinding(session.sessionId, affinityId)
-      else if (!fresh && !preferredSessionId && this.config.sessionId)
-        rememberRefusal(this.client, this.config.sessionId, session.sessionId)
+      else if (!fresh && !preferredSessionId) this.refuseExplicit(undefined, session.sessionId)
       return { session, created: true, replacedSessionId }
     } catch (error) {
       if (provisional) await retireSession(this.client, provisional.sessionId, { affinityId, keepTurn: false })
@@ -2113,12 +2131,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const explicit = this.explicitFor(options, key)
     const unrelated = !!explicit && !!record && record.kiroSessionId !== explicit
     const saved = unrelated ? null : record
+    const alias = affinity ? {} : this.explicitClear()
     const id = saved
       ? this.client.getSessionReplacement(saved.kiroSessionId)
-      : this.config.sessionId
-        ? this.client.getSessionReplacement(this.config.sessionId)
-        : undefined
-    const cached = id ? this.client.getClearPrefix(id) : undefined
+      : alias.id ?? (this.config.sessionId ? this.client.getSessionReplacement(this.config.sessionId) : undefined)
+    const cached = alias.boundary ?? (id ? this.client.getClearPrefix(id) : undefined)
     const marker =
       key && !unrelated && (!saved || saved.engine === "v3")
         ? loadClearBoundary(this.client.getCwd(), key, explicit) : undefined
@@ -2447,7 +2464,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     if (reset && engineFor(this.client).scopedTools && this.config.sessionId) {
       const current = affinityId ? undefined : this.explicitSession()
-      rememberRefusal(this.client, this.config.sessionId)
+      this.refuseExplicit(affinityId)
       for (const id of new Set([this.config.sessionId, ...(current ? [current] : [])]))
         await retireSession(this.client, id, { affinityId, keepTurn: false })
     }
@@ -4013,7 +4030,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const waiting = cancelledPromptEnd(this.client, target, options.abortSignal), end = waiting && await waiting
         if (end === "aborted") return this.cancelledStreamResult()
         if (end === "timeout") {
-          if (explicit) rememberRefusal(this.client, this.config.sessionId!)
+          if (explicit) this.refuseExplicit(affinityId)
           if (!engineFor(this.client).scopedTools) this.client.discardCancelledPrompt(target)
           // Not awaited: a Kiro that ignored the cancel may ignore the close too.
           void this.discardUnsentSession(target, affinityId).catch(() => {})
@@ -4364,7 +4381,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   private async discardUnsentSession(sessionId: string, affinityId: string | undefined): Promise<void> {
     const requested = this.config.sessionId
     if (requested && refusedSession(this.client, requested)?.replacement === sessionId)
-      rememberRefusal(this.client, requested)
+      this.refuseExplicit(affinityId)
     if (engineFor(this.client).scopedTools)
       return retireSession(this.client, sessionId, { affinityId, keepTurn: false })
     if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId)
