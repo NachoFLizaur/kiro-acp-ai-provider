@@ -129,7 +129,7 @@ test("only one teardown runs at a time", async () => {
   expect(most).toBe(1)
 })
 
-test("the shutdown bound covers a provider that stops its sub-clients and then its own client", () => {
+test("the shutdown bound covers the providers and then the other clients", () => {
   const closeSessions = 1000, graceful = 12000, signals = 2 * 1000
   expect(fixture().settleMs).toBeGreaterThan(2 * (closeSessions + graceful + signals))
 })

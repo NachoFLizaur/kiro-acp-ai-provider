@@ -37,8 +37,8 @@ test("the README gives the longest time a shutdown can take", () => {
   const client = source("acp-client.ts")
   const signals = 2 * constant(client, "PROCESS_CLOSE_TIMEOUT_MS")
   const one = constant(client, "STOP_CLOSE_TIMEOUT_MS") + constant(client, "STOP_TIMEOUT_MS") + signals
-  // Subagent processes stop before the main one.
-  expect(section("## Provider Methods")).toContain(`can take up to ${2 * one / 1000} s`)
+  expect(section("## Provider Methods")).toContain(`about 10 s on v3, ${one / 1000} s if it hangs`)
+  expect(section("## Provider Methods")).toContain("`shutdown()` is final")
 })
 
 test("the README says what v2 with an agent reads and removes in the workspace", () => {
@@ -54,7 +54,7 @@ test("the README explains how unlisted model ids are refused on each engine", ()
   expect(refusal).toContain("listModels()")
   expect(refusal).toMatch(/v3 refuses any other id before the prompt/)
   expect(refusal).toMatch(/list is not ready in time[^.]*`"model-options-unavailable"`/)
-  expect(refusal).toMatch(/v3 only[^.]*`"model-not-confirmed"`/)
+  expect(refusal).toMatch(/does not confirm gives\s+`"model-not-confirmed"`/)
   expect(refusal).toMatch(/v2 checks the id only when Kiro sends a list/)
 })
 

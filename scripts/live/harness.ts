@@ -110,7 +110,7 @@ export function bridgeCalls(h: Observations, client: ACPClient, sid: string): Br
   return executed
 }
 
-/** One client stops within 15 s: 1 s to close sessions, 12 s to end by itself, 1 s per signal. A provider stops its sub-clients first, so 30 s, plus a margin. */
+/** The providers stop first, then the other clients, each round within 15 s: 1 s to close sessions, 12 s to end by itself, 1 s per signal. So 30 s, plus a margin. */
 export const SETTLE_MS = 35000
 
 export class Harness {
