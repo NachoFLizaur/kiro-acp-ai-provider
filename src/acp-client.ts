@@ -1000,6 +1000,9 @@ export class ACPClient {
         proc.once("close", () => clearTimeout(timer))
       } else {
         rejectPending()
+        // What is left open here is the error output, which a child of kiro-cli can keep.
+        const timer = setTimeout(() => { proc.stdout?.destroy(); proc.stderr?.destroy() }, PROCESS_CLOSE_TIMEOUT_MS)
+        proc.once("close", () => clearTimeout(timer))
       }
     })
 

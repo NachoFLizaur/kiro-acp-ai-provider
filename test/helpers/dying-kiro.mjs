@@ -20,7 +20,11 @@ for (;;) {
     if (DYING === "hang") { writeSync(2, "prompt started\n"); hang() }
     if (DYING === "deaf") { closeSync(0); hang() }
     if (DYING === "orphan") writeFileSync(DYING_MARKER, String(spawn("sleep", ["60"], { stdio: ["ignore", "inherit", "inherit"] }).pid))
+    const late = DYING === "orphan-errors-late", errors = late || DYING === "orphan-errors"
+    if (errors) writeFileSync(DYING_MARKER, String(spawn("sleep", ["60"], { stdio: ["ignore", "ignore", "inherit"] }).pid))
     say(sessionId, "partial")
+    // The host sees the end of the output well before the end of the process.
+    if (late) { closeSync(1); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100) }
     process.kill(process.pid, "SIGKILL")
   }
   for (let end; (end = text.indexOf("\n")) >= 0;) {
