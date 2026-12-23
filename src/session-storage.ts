@@ -165,7 +165,7 @@ export function replacePersistedSessions(
   try { names = readdirSync(directory) }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") failed.push(directory) }
   for (const name of names) {
-    if (!/^[a-zA-Z0-9_~-]+\.json$/.test(name)) continue
+    if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_~-]*\.json$/.test(name)) continue
     try {
       const data = readSessionRecord(join(directory, name))
       const key = data.affinityId ?? name.slice(0, -5)
@@ -217,7 +217,69 @@ export function replacePersistedSessions(
       changed.push(key)
     } catch { failed.push(key) }
   }
+  // A clear that moved nothing is given up as a whole, so an explicit id stays where it was.
+  if (!failed.length || changed.length)
+    failed.push(...rebindReplacements(cwd, previous, replacement, agentName, !records.size))
   return changed
+}
+
+/** No conversation record starts with "~", so an explicit id cannot collide with an affinity. */
+function getReplacementPath(cwd: string, explicit: string): string {
+  return join(getSessionDir(cwd), `~${sessionHash(explicit).slice(0, 32)}.json`)
+}
+
+/** Save the session that replaced an explicit id for calls without an affinity; false when it was not saved. */
+export function persistReplacement(
+  cwd: string,
+  explicit: string,
+  record: Omit<PersistedSession, "lastUsed" | "affinityId" | "supersededSessionId">
+): boolean {
+  try {
+    const path = getReplacementPath(cwd, explicit)
+    mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 })
+    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    const data: PersistedSession = { ...record, lastUsed: Date.now(), affinityId: null, supersededSessionId: explicit }
+    writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 })
+    renameSync(temporary, path)
+    return true
+  } catch { return false }
+}
+
+/** The replacement does not expire: the explicit session would come back without the newer messages. */
+export function loadReplacement(cwd: string, explicit: string): PersistedSession | null {
+  try {
+    const data = JSON.parse(readStored(getReplacementPath(cwd, explicit))) as PersistedSession | null
+    return data?.supersededSessionId === explicit && data.kiroSessionId && typeof data.kiroSessionId === "string"
+      ? data : null
+  } catch { return null }
+}
+
+/**
+ * Point explicit ids at the session that a clear created and return those that still name the old one.
+ * With `unsaved` nothing names it yet, and the new record is an extra that may fail.
+ */
+function rebindReplacements(
+  cwd: string,
+  previous: string,
+  replacement: string,
+  agentName: string | undefined,
+  unsaved: boolean
+): string[] {
+  const explicit = new Set<string>()
+  let names: string[] = []
+  try { names = readdirSync(getSessionDir(cwd)) } catch {}
+  for (const name of names) {
+    if (!/^~[a-f0-9]{32}\.json$/.test(name)) continue
+    try {
+      const data = JSON.parse(readStored(join(getSessionDir(cwd), name))) as PersistedSession | null
+      if (data?.kiroSessionId === previous && data.engine === "v3" && data.supersededSessionId)
+        explicit.add(data.supersededSessionId)
+    } catch {}
+  }
+  const rebind = (id: string) =>
+    persistReplacement(cwd, id, { kiroSessionId: replacement, agentName, engine: "v3", cleared: true })
+  if (!explicit.size && unsaved) rebind(previous)
+  return [...explicit].filter(id => !rebind(id))
 }
 
 /** Check clear ownership before saving hashes so unrelated mappings stay untouched; false when no marker was saved. */

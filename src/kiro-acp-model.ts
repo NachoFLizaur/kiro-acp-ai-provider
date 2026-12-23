@@ -37,6 +37,8 @@ import {
   loadClearBoundary,
   dropClearBoundary,
   replacedByClear,
+  loadReplacement,
+  persistReplacement,
   type ClearBoundary
 } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
@@ -176,6 +178,8 @@ const modelDeliveries = new WeakMap<ReadableStream<LanguageModelV3StreamPart>, (
 /** Finished calls of interrupted turns, so a repeated request cannot restart one. */
 const interruptedResults = new WeakMap<ACPClient, Set<string>>()
 const preparedClearPrompts = new WeakMap<LanguageModelV3Prompt, ClearBoundary>()
+/** Explicit ids whose saved replacement a client already knows; from then on its own memory decides. */
+const readReplacements = new WeakMap<ACPClient, Set<string>>()
 const forkedContinuation = Symbol("forked-continuation")
 const supersededLegacySession = Symbol("superseded-legacy-session")
 /** The affinity the host uses for a turn that runs without it, so its next result is matched. */
@@ -1399,7 +1403,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId) : null
     if (saved?.supersededSessionId === requested) return
     const { id: engine, scopedTools } = engineFor(this.client)
-    const refused = refusedSession(this.client, requested)
+    const refused = refusedSession(this.client, requested) ?? (affinityId ? undefined : this.savedReplacement(requested))
     const current = refused ? (affinityId ? undefined : refused.replacement) : requested
     if (!current) return
     const id = scopedTools ? this.client.getSessionReplacement(current) : current
@@ -1409,6 +1413,33 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if ((saved.engine ?? "v2") !== engine || scopedTools && saved.agentName !== this.storedAgentName()) return
     }
     return id
+  }
+
+  private savedReplacement(requested: string): { replacement?: string } | undefined {
+    const read = readReplacements.get(this.client) ?? new Set<string>()
+    readReplacements.set(this.client, read)
+    if (read.has(requested)) return
+    const saved = loadReplacement(this.client.getCwd(), requested), { id, scopedTools } = engineFor(this.client)
+    // The engine can still change while the client starts, so a mismatch is not remembered.
+    if (saved && ((saved.engine ?? "v2") !== id || saved.agentName !== this.storedAgentName())) return {}
+    read.add(requested)
+    if (!saved) return
+    rememberRefusal(this.client, requested, saved.kiroSessionId)
+    if (saved.cleared && scopedTools)
+      this.client.setClearPrefix(requested, { prefix: saved.clearPrefix, start: saved.clearStart })
+    return refusedSession(this.client, requested)
+  }
+
+  /** Remember, once it was prompted, the session that stands in for the explicit one. */
+  private saveReplacement(sessionId: string): void {
+    const requested = this.config.sessionId
+    if (!requested || requested === sessionId) return
+    const { id, scopedTools } = engineFor(this.client)
+    const boundary = scopedTools ? this.client.getClearPrefix(this.client.getSessionReplacement(requested)) : undefined
+    persistReplacement(this.client.getCwd(), requested, {
+      kiroSessionId: sessionId, agentName: this.storedAgentName(), engine: id,
+      ...(boundary ? { cleared: true, clearPrefix: boundary.prefix, clearStart: boundary.start } : {})
+    })
   }
 
   private persistSessionBinding(sessionId: string, affinityId: string): void {
@@ -4189,6 +4220,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       })
       trackPrompt(this.client, sessionId, promptPromise, promptAbort.signal)
       const sent = wasSent()
+      if (sent && !sessionAffinity && !detached) this.saveReplacement(sessionId)
       if (sent && late && detached === !!late.detached) this.dropParkedTurn(late)
       const replayed = replayLostTurns(
         this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
