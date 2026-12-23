@@ -43,7 +43,7 @@ import {
   persistSeen,
   type ClearBoundary
 } from "./session-storage"
-import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
+import { diverged, hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
 import type { MCPToolDefinition, MCPToolsFile } from "./mcp-bridge-tools"
 import type { IPCContentBlock, PendingToolCall } from "./ipc-server"
 import type { LaneRouter } from "./lane-router"
@@ -70,7 +70,7 @@ import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, reme
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLocks } from "./conversation-lock"
-import { cancelledPromptEnd, trackPrompt } from "./cancelled-prompts"
+import { cancelledPromptEnd, promptRunning, trackPrompt } from "./cancelled-prompts"
 import { anyAbortSignal } from "./abort-signals"
 import {
   observeSessionRetirement,
@@ -193,10 +193,15 @@ const lockedClient = Symbol("locked-client")
 const lateTurn = Symbol("late-turn")
 /** The model a request came through. Another one that holds its turn uses its id, effort and window for a new prompt. */
 const requestedModel = Symbol("requested-model")
+/** The conversation's own session works on a turn, so the request gets a session of its own. */
+const besideTurn = Symbol("beside-turn")
 type InternalCallOptions = LanguageModelV3CallOptions & {
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
-  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel
+  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel; [besideTurn]?: boolean
 }
+
+const namesCall = (prompt: LanguageModelV3Prompt, ids: string[]): boolean => prompt.some(({ content }) =>
+  Array.isArray(content) && content.some(part => "toolCallId" in part && ids.includes(part.toolCallId)))
 
 interface TurnCarry {
   events: CarriedEvent[]
@@ -2109,18 +2114,53 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const affinity = affinityFromOptions(options), explicit = this.explicitFor(options, affinity)
     const recorded =
       explicit && affinity ? loadPersistedSession(this.client.getCwd(), affinity)?.kiroSessionId === explicit : false
+    const { affinityPrompts: prompts, affinityStore: store } = this.config
+    const key = affinity && !(options.tools ?? []).length ? `${affinity}:ephemeral` : affinity ?? "", before = prompts.get(key)
     const intercepted = interceptSessionAffinity(
       options,
       this.config.affinityPrompts,
       this.config.affinityStore,
       explicit ? (recorded ? "recorded" : "unrecorded") : undefined
     )
-    const affinityId = affinityFromOptions(intercepted)
-    if (affinityId && intercepted.headers?.["x-session-reset"] === "true") {
-      this.steeringLedger.reset(`affinity:${affinityId}`)
-    }
     debugLogIntercept(this.modelId, options, intercepted)
+    const reset = intercepted.headers?.["x-session-reset"] === "true"
+    const turn = before && options.headers?.["x-session-reset"] !== "true" ? this.openTurn(options, key, explicit) : undefined
+    if (before && turn) {
+      const history = prompts.get(key)!, slot = `\0beside:${key}`, served = prompts.get(slot)
+      const messages = options.prompt.filter(message => message.role !== "system"), next = messages[served?.length ?? 0]
+      const moved = !!served && next?.role === "assistant" && !diverged(served, history) && diverged(served, before)
+      // The first message alone proves nothing: the host removes an old image from it, also for a summary.
+      const begins = (old: string[] = []) => history[0] !== old[0] &&
+        (messages.length === 1 || messages[1].role !== "user" && history[1] !== old[1])
+      const replaced = begins(before) && begins(served) && turn.calls.length > 0 && !namesCall(options.prompt, turn.calls)
+      const beside = turn.own ? turn.own.detached === true : reset ? !moved && !replaced : turn.running
+      // A compacted history that brings the results of the turn takes over with the next request.
+      if (beside || turn.own && reset && begins(before)) {
+        prompts.set(slot, history).set(key, before)
+        if (key === affinity) store?.save(key, before)
+        return beside ? { ...intercepted, [besideTurn]: true } as InternalCallOptions : intercepted
+      }
+    }
+    if (reset) this.steeringLedger.reset(`affinity:${key}`)
     return intercepted
+  }
+
+  /** The turn that the conversation's session works on, with the calls that wait for the host; `own` when the request has their results. */
+  private openTurn(options: LanguageModelV3CallOptions, key: string, explicit: string | undefined):
+    { own?: PendingTurnState; running: boolean; calls: string[] } | undefined {
+    const child = this.childSessionKey(options)
+    const clients = !(options.tools ?? []).length && this.config.getEphemeralClient ? [this.config.getEphemeralClient()]
+      : child ? [...turnHolders.get(this.client) ?? []].flatMap(model => model.subClients.get(child)?.client ?? []) : [this.client]
+    const models = clients.flatMap(client => [...turnHolders.get(client) ?? []])
+    const results = models.length ? this.extractToolResults(options.prompt) : []
+    const own = models.flatMap(model => model.findPendingTurnForResults(results, options)?.state ?? [])[0]
+    if (own) return { own, running: true, calls: [] }
+    const sessionId = explicit ?? loadPersistedSession(this.client.getCwd(), key)?.kiroSessionId
+    const running = !!sessionId && clients.some(client => promptRunning(client, sessionId))
+    const turn = sessionId ? models.flatMap(model => model.pendingTurns.get(sessionId) ?? [])[0] : undefined
+    const live = turn && turn.settled?.stopReason !== "cancelled" && !turn.promptAbort.signal.aborted
+    const calls = live ? [...turn.pendingToolCalls.keys()].filter(id => clients.some(client => client.getIPCServer()?.hasPendingCall(id))) : []
+    return running || calls.length ? { running, calls } : undefined
   }
 
   // Subagents, and toolless calls with an affinity, run on other clients that ignore the configured id.
@@ -2454,6 +2494,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
     }
 
+    if ((options as InternalCallOptions)[besideTurn]) return this.startFreshPrompt(options)
     // Session reset: clear persisted mapping so acquireSession() creates a fresh session
     const reset = options.headers?.["x-session-reset"] === "true"
     if (reset && affinityId) {
@@ -4042,8 +4083,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   ): Promise<LanguageModelV3StreamResult> {
     const restartingProcess = hasLostProcess(this.client)
     const affinityId = affinityFromOptions(options)
-    let beside = false
     const separated = (options as InternalCallOptions)[forkedContinuation] === true
+    let beside = !separated && (options as InternalCallOptions)[besideTurn] === true
     const explicit = reset ? undefined : this.explicitSession(affinityId)
     if (!reset && !separated && !preferredSessionId && (affinityId || explicit)) {
       const saved = explicit || !affinityId ? undefined : loadPersistedSession(this.client.getCwd(), affinityId)

@@ -134,7 +134,7 @@ A conversation sent with `x-session-affinity` is resumed automatically within 24
 
 An explicit `sessionId` works on both engines and takes precedence over a saved conversation, unless that conversation has already replaced it. If it does not load under the SDK's agent, or Kiro no longer knows it, the history is replayed in a new session, which is used from then on, also after a restart, and the caller gets no error. v3 does this for every failed load; v2 reports other load errors.
 
-Subagents, and toolless calls with an affinity such as title generation, do not use the explicit session. A request sent beside an open turn of the same session gets its own temporary session. One that rewrites the history, such as a revert, instead cancels the open turn on v3; on v2 that turn keeps waiting while the conversation goes on in a new session.
+Subagents, and toolless calls with an affinity such as title generation, do not use the explicit session. A request sent during an open turn of the same session, such as a summary or a revert, gets its own temporary session, and the turn goes on unless the conversation then continues from the rewritten history. A compacted history takes the conversation over at once, or after the turn if it brings the results of the open tool calls.
 
 You can switch a conversation to another provider's model and back: messages Kiro has not seen are sent as context with your next message, and very long gaps are shortened.
 

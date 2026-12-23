@@ -25,6 +25,10 @@ export interface ReplayStep {
   kiro?: KiroEvent[]
   /** Interrupt after Kiro's events: by the request's signal, by the host session id, or by one after the other. */
   interrupt?: "signal" | "turn" | "signal and turn"
+  /** Leave the request open under this name after Kiro's events, so that the next steps run beside it. */
+  hold?: string
+  /** Play the rest of a held request and wait for its end; `kiro` and `interrupt` belong to that request. */
+  finish?: string
   /** Stop the provider and create a new one, as a host restart does. */
   restart?: boolean
   injectContext?: string
@@ -151,7 +155,9 @@ export async function replayRequests(
     await provider.shutdown()
   }
   try {
+    const held = new Map<string, (step: ReplayStep) => Promise<void>>()
     for (const step of steps) {
+      if (step.finish !== undefined) { await held.get(step.finish)!(step); continue }
       if (step.restart) { await stop(); models.clear(); open.clear(); provider = create() }
       if (step.injectContext !== undefined) {
         arrived = undefined
@@ -180,20 +186,29 @@ export async function replayRequests(
       const waiting = [...open].filter(item => !item.ready)
       while (!finished && !(turn = arrived ?? waiting.find(item => item.ready && !item.ended)))
         await new Promise<void>(resolve => { wake = resolve })
-      if (turn) await play(turn, step.kiro ?? [], step.interrupt !== undefined)
-      if (step.interrupt) {
-        const last = step.kiro?.at(-1), pause = new Promise(resolve => setTimeout(resolve, last && "calls" in last ? 1000 : 20))
-        await Promise.race([run, pause])
-        if (step.interrupt !== "turn") {
-          abort.abort()
-          await run
+      const { headers } = step
+      const complete = async (step: ReplayStep) => {
+        if (turn && !turn.ended) await play(turn, step.kiro ?? [], step.interrupt !== undefined)
+        if (step.interrupt) {
+          const last = step.kiro?.at(-1), pause = new Promise(resolve => setTimeout(resolve, last && "calls" in last ? 1000 : 20))
+          await Promise.race([run, pause])
+          if (step.interrupt !== "turn") {
+            abort.abort()
+            await run
+          }
+          if (step.interrupt !== "signal") (direct ? turns.cancel.bind(turns) : provider.cancelTurn)({ sessionId: headers!["x-opencode-session-id"]! })
         }
-        if (step.interrupt !== "signal") (direct ? turns.cancel.bind(turns) : provider.cancelTurn)({ sessionId: step.headers!["x-opencode-session-id"]! })
+        await run
+        // Let the end of the prompt settle before the host sends anything else.
+        await new Promise(resolve => setTimeout(resolve, 5))
+        log.results.push(result)
       }
-      await run
-      // Let the end of the prompt settle before the host sends anything else.
-      await new Promise(resolve => setTimeout(resolve, 5))
-      log.results.push(result)
+      if (step.hold === undefined) await complete(step)
+      else {
+        if (turn) await play(turn, step.kiro ?? [], true)
+        await new Promise(resolve => setTimeout(resolve, 5))
+        held.set(step.hold, complete)
+      }
     }
     return log
   } finally {

@@ -5,6 +5,7 @@ import { readReplayFile, replayRequests } from "./helpers/request-replay"
 // `expected.json` holds the prompts sent before missed messages and unclaimed results were handled.
 const directory = new URL("./fixtures/conversations/", import.meta.url), path = new URL("expected.json", directory)
 const expected: Record<string, Record<string, string[][]>> = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {}
+// A summary was written while the turn still ran; its prompts were recorded once it no longer ended that turn.
 const names = readdirSync(directory).filter(name => name !== "expected.json").map(name => name.replace(".json", "")).sort()
 
 const file = (path: string, text: string) => ({ call: `Earlier tool call: read {"path":"${path}"}`, output: `Tool output:\nRead file ${path}, lines ${text}` })

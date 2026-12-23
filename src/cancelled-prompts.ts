@@ -15,6 +15,11 @@ export function trackPrompt(client: object, sessionId: string, sent: Promise<unk
   void sent.then(forget, forget)
 }
 
+/** Whether a prompt of this session runs that nobody has cancelled. */
+export function promptRunning(client: object, sessionId: string): boolean {
+  return clients.get(client)?.get(sessionId)?.signal.aborted === false
+}
+
 /** Wait, bounded, until Kiro ends a cancelled prompt; undefined when none is open or it still runs. */
 export function cancelledPromptEnd(
   client: object,
