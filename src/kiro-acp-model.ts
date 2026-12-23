@@ -2130,7 +2130,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     const host = hostSessionFromOptions(options), source = affinityFromOptions(options)
     // A host sends a fork with the affinity of its source: the first host id keeps that key, another one gets its own.
-    if (host && source && (this.config.affinityStore?.owner?.(source.replace(/:ephemeral$/, ""), host) ?? host) !== host)
+    if (host && source && (this.config.affinityStore?.owner?.(source, host) ?? host) !== host)
       options = { ...options, headers: { ...options.headers, "x-session-affinity": `${source}\0${host}` } }
     options = this.applyClearBoundary(options)
     if (!this.config.affinityPrompts) return options

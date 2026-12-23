@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
-import { readFileSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { dirname } from "node:path"
 import { getSessionFilePath, loadPersistedSession, loadPromptHashes } from "../src/session-storage"
 import { assistant, call, headers as main, result, user } from "./helpers/ordinary-sequences"
 import { engines, openTurns } from "./open-turn-fixture"
@@ -157,6 +158,37 @@ for (const engine of engines) {
       await h.ask(task, "ok", { headers: old })
       await h.restart()
       expect((await h.ask([...task, assistant("ok"), user("next")], "ok", { headers: old })).text).toBe("next")
+    } finally { await h.dispose() }
+  }, 15_000)
+
+  test(`${engine}: a session saved by 3.3.2 stays with its conversation, although a fork asks first`, async () => {
+    const h = await openTurns(engine), id = "ses_0123456789abcdefABCDEF0123", own = { "x-session-affinity": id, "x-opencode-session-id": id }
+    try {
+      // That version saved nothing else, so the conversation is replayed once and then goes on.
+      const path = getSessionFilePath(h.cwd, id)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, JSON.stringify({ kiroSessionId: "saved-by-3.3.2", lastUsed: Date.now() - 1000 }))
+      expect(existsSync(record(h.cwd, id))).toBe(false)
+      const headers = { ...own, "x-opencode-session-id": "ses_fork" }
+      expect((await h.ask(forked, "fork answer", { headers })).text).toContain("User: one")
+      expect(JSON.parse(readFileSync(record(h.cwd, id), "utf8")).hostSessionId).toBe(id)
+      expect((await h.ask(task, "ok", { headers: own })).text).toContain("User: one")
+      await h.restart()
+      expect((await h.ask([...task, assistant("ok"), user("next")], "ok", { headers: own })).text).toBe("next")
+      expect((await h.ask(again, "ok", { headers })).text).toBe("fork again")
+      expect(h.sessions()).toBe("ABBA")
+    } finally { await h.dispose() }
+  }, 15_000)
+
+  test(`${engine}: the conversations "job" and "job:ephemeral" both keep their own name`, async () => {
+    const h = await openTurns(engine), named = (id: string) => ({ headers: { "x-session-affinity": id, "x-opencode-session-id": id } })
+    try {
+      await h.ask(one, "answer one", named("job"))
+      await h.ask(one, "answer one", named("job:ephemeral"))
+      expect(existsSync(getSessionFilePath(h.cwd, "job:ephemeral"))).toBe(true)
+      expect((await h.ask(task, "ok", named("job"))).text).toBe("task")
+      expect((await h.ask(task, "ok", named("job:ephemeral"))).text).toBe("task")
+      expect(h.sessions()).toBe("ABAB")
     } finally { await h.dispose() }
   }, 15_000)
 
