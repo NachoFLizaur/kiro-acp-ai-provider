@@ -2360,7 +2360,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             const next = !this.answeredTurn(options.prompt, turn) && (trailing || unseen.length)
               ? { ...continued, prompt: [...options.prompt, lateResultsMessage(unseen)] }
               : continued
-            const own = held || (turn.detached || !turn.affinityId) && this.client.sessionUsable(turn.sessionId, "prompt") &&
+            const own = held || turn.detached && this.client.sessionUsable(turn.sessionId, "prompt") &&
               !sessionPrompting(this.client, turn.sessionId)
             return this.startFreshPrompt(
               this.withoutCancelledResults(next) ?? next, false, own ? turn.sessionId : undefined)

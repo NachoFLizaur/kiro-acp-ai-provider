@@ -182,13 +182,64 @@ for (const owner of [undefined, "native-a"]) for (const ids of [headers, { "x-se
         const { sessionId, prompt } = h.prompts.at(-1)
         expect(prompt[0].text.split("HOST_RESULT")).toHaveLength(2)
         expect(chosen).toEqual(["other"])
-        const separate = way === "a busy session" || way === "a lost session"
+        const separate = way === "a busy session" || way === "a lost session" ||
+          way === "a failed attempt" && !owner && !ids["x-session-affinity"]
         expect(separate ? ![own, "native-b"].includes(sessionId) : sessionId === own).toBe(true)
         finish(); await tick()
         expect(h.prompts.map((sent: any) => sent.sessionId)).not.toContain("native-b")
       } finally { finish(); set.mockRestore(); await h.dispose() }
     })
   }
+
+const hostOnly = { "x-opencode-session-id": "host" }
+
+for (const ids of [{}, hostOnly] as Record<string, string>[]) for (const picked of [false, true])
+  test(`a late result without an affinity stays out of a session another conversation opened, ids=${Object.keys(ids).length}, new model=${picked}`, async () => {
+    const h = await switched(false, ids)
+    try {
+      const own = h.prompts[0].sessionId
+      const opener = new KiroACPLanguageModel("model", { client: h.client, sessionId: own, turns: h.turns, stall: { afterMs: 0 } })
+      for await (const _ of (await opener.doStream({ tools, headers: { "x-opencode-session-id": "second" }, prompt: [say("unrelated")] })).stream) {}
+      expect(h.prompts[1].sessionId).toBe(own)
+      h.chosen.length = 0
+      const parts = await h.read(picked ? h.other : h.model, history)
+      expect(h.prompts).toHaveLength(3)
+      expect(h.prompts[2].sessionId).not.toBe(own)
+      expect(h.prompts[2].prompt[0].text).toContain("task")
+      expect(h.prompts[2].prompt[0].text.split("HOST_RESULT")).toHaveLength(2)
+      expect(h.chosen).toEqual(picked ? ["other", "high"] : [])
+      expect(parts.at(-1)).toMatchObject({ type: "finish", ...(picked ? { usage: { raw: { contextWindow: 9_000 } } } : {}) })
+    } finally { await h.dispose() }
+  })
+
+test("late results of two turns without an affinity arrive together after others went on with their sessions", async () => {
+  const h = await heldCallsFixture("v3", ["c1"])
+  const read = async (model: KiroACPLanguageModel, prompt: any[], ids: Record<string, string> = hostOnly) => {
+    for await (const _ of (await model.doStream({ tools, headers: ids, prompt })).stream) {}
+  }
+  try {
+    await read(h.model, [say("first task")])
+    h.settle(); await tick()
+    let second = 0
+    h.next((message, process) => {
+      if (second) return process.reply(message.id, { stopReason: "end_turn" })
+      second = message.id
+      h.announce(["c2"], process); void h.hold("c2")
+    })
+    await read(h.model, [say("first task"), say("second task")])
+    h.processes[0]!.reply(second, { stopReason: "end_turn" }); await tick()
+    const sessions = h.prompts.map((sent: any) => sent.sessionId)
+    expect(new Set(sessions).size).toBe(2)
+    for (const sessionId of sessions) await read(
+      new KiroACPLanguageModel("model", { client: h.client, sessionId, turns: h.turns, stall: { afterMs: 0 } }),
+      [say("unrelated")], { "x-opencode-session-id": "second" })
+    await read(h.model, [say("first task"), calls("c1"), results({ c1: { type: "text", value: "RESULT_1" } }),
+      say("second task"), calls("c2"), results({ c2: { type: "text", value: "RESULT_2" } })])
+    expect(h.prompts).toHaveLength(5)
+    expect(sessions).not.toContain(h.prompts[4].sessionId)
+    for (const value of ["RESULT_1", "RESULT_2"]) expect(h.prompts[4].prompt[0].text.split(value)).toHaveLength(2)
+  } finally { await h.dispose() }
+})
 
 test("a subagent's late result runs with the requested model although that one already has a process for it", async () => {
   const child = { ...main, "x-opencode-session-id": "ses_child", "x-parent-session-id": "ses_main" }
