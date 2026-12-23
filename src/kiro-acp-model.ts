@@ -191,9 +191,11 @@ const conversationOwner = Symbol("conversation-owner")
 const lockedClient = Symbol("locked-client")
 /** The ended turn whose late results a prompt carries. */
 const lateTurn = Symbol("late-turn")
+/** The model a request came through. Another one that holds its turn uses its id, effort and window for a new prompt. */
+const requestedModel = Symbol("requested-model")
 type InternalCallOptions = LanguageModelV3CallOptions & {
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
-  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState
+  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel
 }
 
 interface TurnCarry {
@@ -213,6 +215,8 @@ interface PendingTurnState {
   promptAbort: AbortController
   carry: TurnCarry
   settled?: { stopReason: string; metadata?: SessionMetadata }
+  /** The model whose id, effort and window its prompt runs with. */
+  model?: KiroACPLanguageModel
   /** A session of its own was given the late results while this turn's session was busy. */
   usedBeside?: boolean
   affinityId?: string
@@ -1163,11 +1167,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   // Check capacity before estimating so unknown v3 windows cannot produce input estimates.
-  private turnUsage(chars: number, metadata: SessionMetadata | undefined): LanguageModelV3Usage {
+  private turnUsage(
+    chars: number,
+    metadata: SessionMetadata | undefined,
+    contextWindow = this.config.contextWindow
+  ): LanguageModelV3Usage {
     if (!engineFor(this.client).scopedTools)
-      return estimateUsage(chars, metadata?.contextUsagePercentage, this.config.contextWindow ?? 1_000_000)
-    const configured = this.config.contextWindow !== undefined
-    const window = configured ? this.config.contextWindow : metadata?.contextWindow
+      return estimateUsage(chars, metadata?.contextUsagePercentage, contextWindow ?? 1_000_000)
+    const configured = contextWindow !== undefined
+    const window = configured ? contextWindow : metadata?.contextWindow
     const usage = estimateUsage(chars, metadata?.contextUsagePercentage, window)
     usage.raw = {
       outputEstimated: true,
@@ -1691,21 +1699,21 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Update the session only after setModel resolves, preserving its model list.
    * Rejections propagate and prevent the prompt; no instance cache bypasses this.
    */
-  private async ensureModel(session: ACPSession): Promise<void> {
-    if (engineFor(this.client).config) await this.client.waitForModelOption(session.sessionId, this.modelId)
+  private async ensureModel(session: ACPSession, modelId = this.modelId): Promise<void> {
+    if (engineFor(this.client).config) await this.client.waitForModelOption(session.sessionId, modelId)
     // Validate before the current-id shortcut so an advertised catalogue cannot be bypassed.
     const advertised = session.models?.availableModels
-    if (advertised?.length && !advertised.some(model => model.modelId === this.modelId)) {
-      throw new KiroACPError(`Unknown model id: ${JSON.stringify(this.modelId)}`, -1, { reason: "unknown-model" })
+    if (advertised?.length && !advertised.some(model => model.modelId === modelId)) {
+      throw new KiroACPError(`Unknown model id: ${JSON.stringify(modelId)}`, -1, { reason: "unknown-model" })
     }
-    if (session.models?.currentModelId === this.modelId) return
+    if (session.models?.currentModelId === modelId) return
 
-    await this.client.setModel(session.sessionId, this.modelId)
+    await this.client.setModel(session.sessionId, modelId)
     if (engineFor(this.client).config) return
     if (session.models) {
-      session.models.currentModelId = this.modelId
+      session.models.currentModelId = modelId
     } else {
-      session.models = { currentModelId: this.modelId, availableModels: [] }
+      session.models = { currentModelId: modelId, availableModels: [] }
     }
   }
 
@@ -2244,7 +2252,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     if (engineFor(this.client).scopedTools)
       options = this.applyClearBoundary(options)
     const holder = this.turnHolder(options)
-    if (holder !== this) return holder.doStreamUnlocked(options)
+    if (holder !== this) {
+      const handed: InternalCallOptions = { ...options, [requestedModel]: this }
+      return holder.doStreamUnlocked(handed)
+    }
     const affinityId = affinityFromOptions(options)
     const isChild = typeof options.headers?.["x-parent-session-id"] === "string"
     if (isChild) {
@@ -2349,7 +2360,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             const next = !this.answeredTurn(options.prompt, turn) && (trailing || unseen.length)
               ? { ...continued, prompt: [...options.prompt, lateResultsMessage(unseen)] }
               : continued
-            const own = held || turn.detached && this.client.sessionUsable(turn.sessionId, "prompt") &&
+            const own = held || (turn.detached || !turn.affinityId) && this.client.sessionUsable(turn.sessionId, "prompt") &&
               !sessionPrompting(this.client, turn.sessionId)
             return this.startFreshPrompt(
               this.withoutCancelledResults(next) ?? next, false, own ? turn.sessionId : undefined)
@@ -2931,7 +2942,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     // Captured once per stream: the cleanup callbacks below run long after this
     // call returns, when other concurrent requests may have changed shared state.
-    const affinityId = affinityFromOptions(options)
+    const affinityId = affinityFromOptions(options), model = (options as InternalCallOptions)[requestedModel] ?? this
 
     let streamStarted = false
     let textStarted = false
@@ -3499,11 +3510,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
 
       const metadata = this.client.getMetadata(sessionId)
-      this.rememberReplayWindow(metadata)
+      model.rememberReplayWindow(metadata)
       writePart({
         type: "finish",
         finishReason: { unified: "tool-calls", raw: "tool_use" },
-        usage: this.turnUsage(outputCharCount, metadata),
+        usage: this.turnUsage(outputCharCount, metadata, model.config.contextWindow),
       }, true)
 
       removeAbortListener()
@@ -3754,7 +3765,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             : initialSettled
               ? initialSettled.metadata
               : this.client.getMetadata(sessionId)
-          this.rememberReplayWindow(metadata)
+          model.rememberReplayWindow(metadata)
           const creditEntry = findCreditEntry(metadata)
 
           // DUAL EMISSION (deliberate): attach the SAME
@@ -3831,7 +3842,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           writePart({
             type: "finish",
             finishReason: mapStopReason(result.stopReason),
-            usage: this.turnUsage(outputCharCount, metadata),
+            usage: this.turnUsage(outputCharCount, metadata, model.config.contextWindow),
             providerMetadata: {
               kiro: metadata
                 ? {
@@ -4074,6 +4085,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const sessionAffinity = affinityFromOptions(options)
     const detached = (options as InternalCallOptions)[forkedContinuation] === true
+    const model = (options as InternalCallOptions)[requestedModel] ?? this
     let acquired: Awaited<ReturnType<KiroACPLanguageModel["acquireSession"]>> | undefined
     try {
       acquired = await this.acquireSession(
@@ -4090,8 +4102,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const retry = () => { this.retireReplacedBridge(previous) }
         void this.pendingTurns.get(previous)?.promptPromise.then(retry, retry)
       }
-      await this.ensureModel(acquired.session)
-      await this.ensureEffort(acquired.session, this.resolveRequestedEffort(options))
+      await this.ensureModel(acquired.session, model.modelId)
+      await this.ensureEffort(acquired.session, model.resolveRequestedEffort(options))
       this.assertHistoryCurrent(acquired.session.sessionId)
       const lane = this.sessionToolsFiles.get(acquired.session.sessionId)
       if (engineFor(this.client).scopedTools && lane?.generation)
@@ -4141,13 +4153,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         (!!replacedSessionId && hasLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
       if (beside || detached) this.sideSessions.add(session.sessionId)
       if (options.abortSignal?.aborted) return await cancelled()
-      this.rememberReplayWindow({
+      model.rememberReplayWindow({
         sessionId: session.sessionId,
         contextWindow: this.client.getContextWindow?.(session.sessionId)
       })
       const replayWindow = {
-        contextWindow: this.config.contextWindow,
-        reportedContextWindow: this.reportedContextWindow
+        contextWindow: model.config.contextWindow,
+        reportedContextWindow: model.reportedContextWindow
       }
 
       const steeringKey = sessionAffinity ? `affinity:${sessionAffinity}` : `session:${session.sessionId}`
@@ -4302,6 +4314,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             continuationHistory:
               !hostSessionFromOptions(options) && !affinityId ? continuationHistory(options.prompt) : null,
             detached,
+            model,
             stalledMs: state.stalledMs,
             stallHint: state.stallHint,
             stallReason: state.stallReason,
@@ -4517,6 +4530,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const request = options, endedEarly = new Error("The prompt ended before its tool results were sent")
     const continued: InternalCallOptions = {
       ...options,
+      [requestedModel]: turn.model,
       [forkedContinuation]: turn.detached,
       [conversationOwner]: turn.conversationAffinity,
       headers: { ...options.headers, "x-session-affinity": turn.affinityId }
@@ -4732,6 +4746,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           conversationAffinity: turn.conversationAffinity,
           continuationHistory: turn.continuationHistory,
           detached: turn.detached,
+          model: turn.model,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
