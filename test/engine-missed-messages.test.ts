@@ -51,18 +51,17 @@ for (const engine of ["v2", "v3"] as const) {
       "Resume the conversation above: continue the task from where it left off. Do not start it over.")
   }, 15_000)
 
-  test(`${engine}: a failed request and a real exchange leave only the exchange to tell`, async () => {
+  test(`${engine}: a failed request is told with the exchange that followed it`, async () => {
     const h = sessionFixture(engine), model: any = h.model({ affinityPrompts: new Map() }), ids = affinity("chat")
     try {
       await turn(model, { headers: ids, prompt: one.slice(0, 1) })
       const failed = [...one, user("never sent")], exchanged = [...failed, assistant("Error: no model"), ...other]
       const setup = spyOn(model, "ensureModel").mockRejectedValue(new Error("no model"))
       await turn(model, { headers: ids, prompt: failed })
-      // The mark stays when the failed request had missed messages of its own.
       await turn(model, { headers: ids, prompt: [...exchanged, user("failed too")] })
       setup.mockRestore()
       const { body } = await turn(model, { headers: ids, prompt: [...exchanged, user("failed too"), assistant(), user("back")] })
-      expect(body).toBe(`${missed(...told, "User: failed too")}back`)
+      expect(body).toBe(`${missed("User: never sent", "Assistant: Error: no model", ...told, "User: failed too")}back`)
     } finally { await h.dispose() }
   })
 

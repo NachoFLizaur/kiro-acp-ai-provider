@@ -191,11 +191,9 @@ const conversationOwner = Symbol("conversation-owner")
 const lockedClient = Symbol("locked-client")
 /** The ended turn whose late results a prompt carries. */
 const lateTurn = Symbol("late-turn")
-/** Shared by every model a request passes through: whether some session was given it. */
-const requestTrace = Symbol("request-trace")
 type InternalCallOptions = LanguageModelV3CallOptions & {
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
-  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState; [requestTrace]?: { served: boolean }
+  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState
 }
 
 interface TurnCarry {
@@ -1499,18 +1497,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     )
   }
 
-  /** A request that no session was given stays unsent, as before, and must not look like someone else's exchange. */
-  private noteUnsent(options: LanguageModelV3CallOptions): void {
-    if (endedForGood(this.client)) return
-    const affinityId = affinityFromOptions(options)
-    const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
-    const sessionId = this.explicitFor(options, affinityId) ??
-      (saved && engineFor(this.client).scopedTools ? this.client.getSessionReplacement(saved) : saved)
-    if (!sessionId) return
-    const compared = this.compareSeen(sessionId, affinityId, options.prompt)
-    if (compared && !compared.missed) this.markSeen(sessionId, affinityId, options.prompt)
-  }
-
   private persistSessionBinding(sessionId: string, affinityId: string): void {
     if (this.explicitSession(affinityId) === sessionId && !loadClearBoundary(this.client.getCwd(), affinityId, sessionId))
       dropClearBoundary(this.client.getCwd(), affinityId)
@@ -2221,15 +2207,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
     if (endedForGood(this.client)) throw new KiroACPConnectionError("The provider was shut down")
-    if ((options as InternalCallOptions)[requestTrace]) return this.doStreamLocked(options)
-    const traced = { ...options, [requestTrace]: { served: false } }
-    try { return await this.doStreamLocked(traced) }
-    finally { if (!traced[requestTrace].served) this.noteUnsent(options) }
-  }
-
-  private async doStreamLocked(
-    options: LanguageModelV3CallOptions,
-  ): Promise<LanguageModelV3StreamResult> {
     if (!engineFor(this.client).scopedTools) return this.doStreamUnlocked(options)
     try {
       options.abortSignal?.throwIfAborted()
@@ -4346,9 +4323,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       })
       trackPrompt(this.client, sessionId, promptPromise, promptAbort.signal)
       const sent = wasSent()
-      const trace = (options as InternalCallOptions)[requestTrace]
       if (sent) {
-        if (trace) trace.served = true
         const seen = this.markSeen(sessionId, sessionAffinity, options.prompt)
         // A refused prompt has not told Kiro what it missed, so the next one tells it again.
         if (told) void promptPromise.catch(() => {
@@ -4590,10 +4565,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const unsent = engineFor(this.client).scopedTools && !alreadySettled && !turn.promptAbort.signal.aborted &&
         this.pendingTurns.get(sessionId) === turn && !turn.failure &&
         turn.settled && turn.settled.stopReason !== "cancelled"
-      if (!unsent) {
-        if (continued[requestTrace]) continued[requestTrace].served = true
-        this.markSeen(sessionId, turn.affinityId, options.prompt)
-      }
+      if (!unsent) this.markSeen(sessionId, turn.affinityId, options.prompt)
       attachPromise(unsent ? Promise.reject(endedEarly) : turn.promptPromise)
 
       return {
@@ -4772,10 +4744,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       signal: promptAbort.signal,
     })
     trackPrompt(this.client, sessionId, followUpPromise, promptAbort.signal)
-    if (wasSent()) {
-      if (continued[requestTrace]) continued[requestTrace].served = true
-      this.markSeen(sessionId, turn.affinityId, options.prompt)
-    }
+    if (wasSent()) this.markSeen(sessionId, turn.affinityId, options.prompt)
 
     const followedUp = midRun.map(message =>
       this.steeringLedger.record(steeringKey, message, this.client, sessionId, "carried")
