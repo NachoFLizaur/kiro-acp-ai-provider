@@ -39,6 +39,7 @@ import {
   replacedByClear,
   loadReplacement,
   persistReplacement,
+  persistSeen,
   type ClearBoundary
 } from "./session-storage"
 import { hashPromptMessages, interceptSessionAffinity, type AffinityHashStore } from "./session-affinity"
@@ -64,7 +65,8 @@ import {
   callOwner, cancelledAlone, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
 } from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
-import { boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
+import { compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen } from "./seen-history"
+import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLocks } from "./conversation-lock"
 import { cancelledPromptEnd, trackPrompt } from "./cancelled-prompts"
@@ -188,9 +190,11 @@ const conversationOwner = Symbol("conversation-owner")
 const lockedClient = Symbol("locked-client")
 /** The ended turn whose late results a prompt carries. */
 const lateTurn = Symbol("late-turn")
+/** Shared by every model a request passes through: whether some session was given it. */
+const requestTrace = Symbol("request-trace")
 type InternalCallOptions = LanguageModelV3CallOptions & {
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
-  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState
+  [lockedClient]?: ACPClient; [lateTurn]?: PendingTurnState; [requestTrace]?: { served: boolean }
 }
 
 interface TurnCarry {
@@ -734,7 +738,8 @@ export function formatConversationReplay(
   query?: number[],
   historyStart = 0,
   window: ReplayWindow = {},
-  instructions = true
+  instructions = true,
+  missed?: { end: number; rest: string }
 ): string {
   const systemParts: string[] = []
   const historyParts: ReplayEntry[] = []
@@ -906,6 +911,7 @@ export function formatConversationReplay(
     }
   }
 
+  if (missed) return boundMissed(historyParts.filter(entry => entry.index < missed.end), missed.rest, window)
   const footer = midTurn
     ? "Resume the conversation above: continue the task from where it left off. Do not start it over."
     : `Resume and act on the following message.\n\n${joinUserMessageText(queryMessages)}`
@@ -971,6 +977,7 @@ function imageFollowUpText(toolResults: HostToolResult[]): string {
 }
 
 const lateResults = new WeakSet<LanguageModelV3Message>()
+const partialAnswers = new WeakSet<LanguageModelV3Message>()
 const cancelledResultParts = new WeakSet<object>()
 
 function lateResultsMessage(toolResults: HostToolResult[]): Extract<LanguageModelV3Message, { role: "user" }> {
@@ -1110,6 +1117,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.sessionToolsFiles.delete(sessionId)
     this.sideSessions.delete(sessionId)
     this.promptAborts.delete(sessionId)
+    forgetSeen(this.client, sessionId)
     if (!keepTurn) cancelLostTurns(this.client, sessionId)
     const turn = this.pendingTurns.get(sessionId)
     if (keepTurn) {
@@ -1438,8 +1446,40 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const boundary = scopedTools ? this.client.getClearPrefix(this.client.getSessionReplacement(requested)) : undefined
     persistReplacement(this.client.getCwd(), requested, {
       kiroSessionId: sessionId, agentName: this.storedAgentName(), engine: id,
+      seen: rememberedSeen(this.client, sessionId),
       ...(boundary ? { cleared: true, clearPrefix: boundary.prefix, clearStart: boundary.start } : {})
     })
+  }
+
+  /** Only the host's own messages count, so the session's next history starts with them. */
+  private markSeen(sessionId: string, affinityId: string | undefined, prompt: LanguageModelV3Prompt): void {
+    const seen = describeHistory(prompt.filter(message => !lateResults.has(message) && !partialAnswers.has(message)))
+    rememberSeen(this.client, sessionId, seen)
+    if (affinityId) persistSeen(this.client.getCwd(), affinityId, sessionId, seen)
+    else if (this.config.sessionId && this.explicitSession() === sessionId) this.saveReplacement(sessionId)
+  }
+
+  private compareSeen(sessionId: string, affinityId: string | undefined, prompt: LanguageModelV3Prompt) {
+    const cwd = this.client.getCwd()
+    const saved = affinityId ? loadPersistedSession(cwd, affinityId)
+      : this.config.sessionId ? loadReplacement(cwd, this.config.sessionId) : null
+    return compareSeen(
+      prompt,
+      [rememberedSeen(this.client, sessionId), saved?.kiroSessionId === sessionId ? saved.seen : undefined],
+      index => prompt[index].role === "user" && !isToolMediaMessage(prompt, index),
+      userQueryIndexes(prompt)[0] ?? 0
+    )
+  }
+
+  /** A request that no session was given stays unsent, as before, and must not look like someone else's exchange. */
+  private noteUnsent(options: LanguageModelV3CallOptions): void {
+    const affinityId = affinityFromOptions(options)
+    const saved = affinityId ? loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId : undefined
+    const sessionId = this.explicitFor(options, affinityId) ??
+      (saved && engineFor(this.client).scopedTools ? this.client.getSessionReplacement(saved) : saved)
+    if (!sessionId) return
+    const compared = this.compareSeen(sessionId, affinityId, options.prompt)
+    if (compared && !compared.missed) this.markSeen(sessionId, affinityId, options.prompt)
   }
 
   private persistSessionBinding(sessionId: string, affinityId: string): void {
@@ -1711,6 +1751,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       })
     } finally {
       this.cleanupAfterStream(session.sessionId, affinityId)
+      // The summary may tell of any message, so nothing counts as missed until the next request.
+      forgetSeen(this.client, session.sessionId)
+      if (affinityId) persistSeen(this.client.getCwd(), affinityId, session.sessionId, undefined)
     }
   }
 
@@ -2149,6 +2192,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * the rewritten headers unchanged.
    */
   private async doStreamInner(
+    options: LanguageModelV3CallOptions,
+  ): Promise<LanguageModelV3StreamResult> {
+    if ((options as InternalCallOptions)[requestTrace]) return this.doStreamLocked(options)
+    const traced = { ...options, [requestTrace]: { served: false } }
+    try { return await this.doStreamLocked(traced) }
+    finally { if (!traced[requestTrace].served) this.noteUnsent(options) }
+  }
+
+  private async doStreamLocked(
     options: LanguageModelV3CallOptions,
   ): Promise<LanguageModelV3StreamResult> {
     if (!engineFor(this.client).scopedTools) return this.doStreamUnlocked(options)
@@ -4083,13 +4135,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         trailing?.role === "tool" ||
         (trailing?.role === "user" && isToolMediaMessage(options.prompt, options.prompt.length - 1))
       // Results nobody waits for go with their question and calls, never as the question alone.
+      const missed = created || reset
+        ? undefined
+        : this.compareSeen(session.sessionId, sessionAffinity, options.prompt)?.missed
       const hasHistory = (reset || created || unmatched && (recoveringCrash || unanswered.length > 0)) &&
         hasReplayableHistory(options.prompt)
 
       if (hasHistory) {
         const lostCall = options.prompt.findLastIndex(message => message.role === "assistant" &&
           message.content.some(part => part.type === "tool-call" && lostResults.includes(part.toolCallId)))
-        const historyStart =
+        let historyStart =
           created || reset
             ? 0
             : Math.max(
@@ -4099,6 +4154,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
                     (lostCall < 0 || index < lostCall)
                 )
               )
+        // Of a turn the session has not seen, the messages before the last one are part of the task too.
+        for (let index = historyStart - 1; missed && index >= missed.start; index--) {
+          const { role, content } = options.prompt[index]
+          if (role === "assistant" && !content.some(part => part.type === "tool-call")) break
+          if (role === "user" && !isToolMediaMessage(options.prompt, index)) historyStart = index
+        }
+        if (missed) missed.end = Math.min(missed.end, historyStart)
         const instructed = created || reset || recoveringCrash || !!systemPrompt && this.client.needsInstructions(
           session.sessionId, systemPrompt, { highWater: INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT })
         // Replay placeholders do not carry the current query's image bytes.
@@ -4130,6 +4192,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             : userText
           promptBlocks = [{ type: "text", text: compositeText }]
         }
+      }
+
+      if (missed && missed.start < missed.end) {
+        const rest = promptBlocks.map(block => block.text ?? "").join("\n")
+        const images = promptBlocks.filter(block => block.type === "image").length
+        const context = formatConversationReplay(
+          options.prompt, query, missed.start, { ...replayWindow, images }, false, { end: missed.end, rest })
+        const [first, ...others] = promptBlocks
+        if (context) promptBlocks = first?.type === "text"
+          ? [{ ...first, text: `${context}\n\n${first.text}` }, ...others]
+          : [{ type: "text", text: context }, ...promptBlocks]
       }
 
       const sessionId = session.sessionId
@@ -4220,7 +4293,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       })
       trackPrompt(this.client, sessionId, promptPromise, promptAbort.signal)
       const sent = wasSent()
-      if (sent && !sessionAffinity && !detached) this.saveReplacement(sessionId)
+      const trace = (options as InternalCallOptions)[requestTrace]
+      if (sent) {
+        if (trace) trace.served = true
+        this.markSeen(sessionId, sessionAffinity, options.prompt)
+      }
       if (sent && late && detached === !!late.detached) this.dropParkedTurn(late)
       const replayed = replayLostTurns(
         this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
@@ -4336,15 +4413,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       return
     }
     const signal = anyAbortSignal(options.abortSignal, abort.signal)
-    const replay = partial
-      ? {
-        ...options,
-        prompt: [
-          ...options.prompt,
-          { role: "assistant" as const, content: [{ type: "text" as const, text: partial }] }
-        ]
-      }
-      : options
+    const answer = { role: "assistant" as const, content: [{ type: "text" as const, text: partial ?? "" }] }
+    partialAnswers.add(answer)
+    const replay = partial ? { ...options, prompt: [...options.prompt, answer] } : options
     try { return await withConversationLocks(this.client, this.conversationKeys(options), () => {
         this.assertHistoryCurrent(sessionId)
         return this.startFreshPrompt({ ...replay, abortSignal: signal }, true, undefined, budget - 1, images)
@@ -4460,6 +4531,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const unsent = engineFor(this.client).scopedTools && !alreadySettled && !turn.promptAbort.signal.aborted &&
         this.pendingTurns.get(sessionId) === turn && !turn.failure &&
         turn.settled && turn.settled.stopReason !== "cancelled"
+      if (!unsent) {
+        if (continued[requestTrace]) continued[requestTrace].served = true
+        this.markSeen(sessionId, turn.affinityId, options.prompt)
+      }
       attachPromise(unsent ? Promise.reject(endedEarly) : turn.promptPromise)
 
       return {
@@ -4630,6 +4705,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       ...midRun.flatMap(message => message.parts),
     ]
 
+    const wasSent = watchPromptSend(this.client, sessionId)
     followUpPromise = this.client.prompt({
       sessionId,
       prompt: followUpBlocks,
@@ -4637,6 +4713,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       signal: promptAbort.signal,
     })
     trackPrompt(this.client, sessionId, followUpPromise, promptAbort.signal)
+    if (wasSent()) {
+      if (continued[requestTrace]) continued[requestTrace].served = true
+      this.markSeen(sessionId, turn.affinityId, options.prompt)
+    }
 
     const followedUp = midRun.map(message =>
       this.steeringLedger.record(steeringKey, message, this.client, sessionId, "carried")

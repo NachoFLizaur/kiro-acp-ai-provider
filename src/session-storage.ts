@@ -14,6 +14,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { basename, isAbsolute, join } from "node:path"
 import { homedir } from "node:os"
 import { openRegularFile } from "./private-filesystem"
+import type { SeenHistory } from "./seen-history"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -29,6 +30,7 @@ export interface PersistedSession {
   cleared?: true
   clearPrefix?: string[]
   clearStart?: string
+  seen?: SeenHistory
 }
 
 export interface ClearBoundary { prefix?: string[]; start?: string }
@@ -126,6 +128,7 @@ export function persistSession(
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const previous = engine === "v3" ? loadPersistedSession(cwd, affinityId) : null
     const retained = previous?.kiroSessionId === sessionId ? previous : undefined
+    const { kiroSessionId, seen } = previous ?? loadPersistedSession(cwd, affinityId) ?? {}
     const data: PersistedSession = {
       kiroSessionId: sessionId,
       lastUsed: Date.now(),
@@ -142,10 +145,24 @@ export function persistSession(
           ...(retained.clearStart ? { clearStart: retained.clearStart } : {})
         }
         : {}),
+      ...(seen && kiroSessionId === sessionId ? { seen } : {}),
     }
     const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 })
     renameSync(tmpPath, filePath)
+  } catch {
+    // Best-effort
+  }
+}
+
+/** Save what a session was given, only while the conversation still uses it; its last use stays unchanged. */
+export function persistSeen(cwd: string, affinityId: string, sessionId: string, seen: SeenHistory | undefined): void {
+  try {
+    const data = loadPersistedSession(cwd, affinityId)
+    if (data?.kiroSessionId !== sessionId) return
+    const path = getSessionFilePath(cwd, affinityId), temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    writeFileSync(temporary, JSON.stringify({ ...data, seen }), { mode: 0o600 })
+    renameSync(temporary, path)
   } catch {
     // Best-effort
   }
@@ -190,7 +207,7 @@ export function replacePersistedSessions(
       const current = ownsRecord(stored, key) ? stored : null
       if (existsSync(path) && (current?.kiroSessionId !== previous || current.engine !== "v3")) continue
       mkdirSync(directory, { recursive: true, mode: 0o700 })
-      const { clearPrefix: _prefix, clearStart: _start, ...preserved } = data
+      const { clearPrefix: _prefix, clearStart: _start, seen: _seen, ...preserved } = data
       const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
       writeFileSync(
         temporary,
