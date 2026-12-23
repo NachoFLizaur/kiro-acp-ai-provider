@@ -22,11 +22,8 @@ export interface KiroACPProviderSettings {
   env?: Record<string, string>
   clientInfo?: { name: string; version: string; title?: string }
   sessionId?: string
-  /**
-   * Max context window in tokens, applied to every model from this provider.
-   * Used when no per-call `contextWindow` override and no matching
-   * `contextWindows[modelId]` entry is given. Falls back to 1_000_000.
-   */
+  /** Known context window in tokens, used after per-call and per-model overrides.
+   * Missing windows keep the 1M usage estimate but use a fixed replay character cap. */
   contextWindow?: number
   /** Per-model context windows keyed by model id, e.g. relayed from a host's model catalog (models.dev). Used when no per-call `contextWindow` override is given. */
   contextWindows?: Record<string, number>
@@ -135,14 +132,11 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     const model = new KiroACPLanguageModel(modelId, {
       client,
       sessionId: settings.sessionId,
-      // Resolution order: explicit per-call override → per-model relay map
-      // (e.g. host catalog from models.dev) → provider-level setting → 1M
-      // flat fallback for unknown model ids.
+      // Keep unknown windows absent; usage estimates retain their separate 1M fallback.
       contextWindow:
         overrides?.contextWindow ??
         settings.contextWindows?.[modelId] ??
-        settings.contextWindow ??
-        1_000_000,
+        settings.contextWindow,
       // Explicit effort precedence: model override -> per-model setting -> provider.
       effort:
         overrides?.effort ??

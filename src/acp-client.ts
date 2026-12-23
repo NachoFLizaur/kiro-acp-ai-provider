@@ -129,6 +129,7 @@ export interface AvailableTool {
 export interface SessionMetadata {
   sessionId: string
   contextUsagePercentage?: number
+  contextWindow?: number
   meteringUsage?: Array<{ unit: string; unitPlural: string; value: number }>
   turnDurationMs?: number
 }
@@ -990,6 +991,11 @@ export class ACPClient {
     return this.metadata.get(sessionId)
   }
 
+  /** Read the reported context size from cached state. */
+  getContextWindow(sessionId: string): number | undefined {
+    return this.metadata.get(sessionId)?.contextWindow
+  }
+
   getAllMetadata(): SessionMetadata[] {
     return [...this.metadata.values()]
   }
@@ -1627,9 +1633,11 @@ export class ACPClient {
     if (!sessionId) return
 
     this.instructionDelivery.recordUsage(sessionId, params.contextUsagePercentage as number | undefined)
+    /* Validate reports before caching; invalid or missing windows disable this report and leave the replay fallback in control. */
     this.metadata.set(sessionId, {
       sessionId,
       contextUsagePercentage: params.contextUsagePercentage as number | undefined,
+      contextWindow: typeof params.contextWindow === "number" && Number.isSafeInteger(params.contextWindow) && params.contextWindow > 0 ? params.contextWindow : undefined,
       meteringUsage: params.meteringUsage as SessionMetadata["meteringUsage"],
       turnDurationMs: params.turnDurationMs as number | undefined,
     })
