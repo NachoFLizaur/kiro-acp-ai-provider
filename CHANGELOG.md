@@ -8,6 +8,110 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file was introduced after 3.1.0 was published; the 3.1.0 entry below is
 retroactive and earlier releases are recorded by their git tags only.
 
+## [4.0.0] - 2026-12-23
+
+### Added
+
+- Kiro's v3 engine, now the default (see Changed). `engine: "v2"` or `"v3"` forces
+  one, also in `listModels()`. `getEngineStatus()` on the client says which engine
+  runs and why it fell back.
+- On v3: credits and context usage, compact and clear through `executeCommand()`,
+  and long text results in pages, up to 500,000 characters.
+- `provider.cancelTurn({ sessionId })` cancels a conversation's Kiro turn, also
+  while a tool runs. `provider.onToolCallCancelled()` reports the unfinished tool
+  calls that were cancelled. Forks and subagents go on.
+- Text messages sent while a tool runs reach Kiro in the same turn. They used to
+  get lost (#13).
+- `verifyAuth()` and `verifyAuthAsync()` accept `env`.
+
+### Changed
+
+- **v3 is the default engine.** If the installed kiro-cli can't run it, the SDK
+  falls back to v2 with one warning. `engine: "v3"` fails with the cause instead.
+  v2 no longer gets new features from Kiro.
+- **Without an `agent`, Kiro's own tools are denied on v3**, and `trustAllTools`
+  has no effect. Set `engine: "v2"` to keep the old behaviour. After a fallback
+  to v2 they're allowed once per request, unless `onPermission` decides otherwise.
+- **Kiro no longer loads the workspace's Kiro configuration** (steering, skills,
+  agents, `mcp.json`, hooks) on v3, and on v2 with an `agent`. Project
+  instructions come from the host. For OpenCode that is `AGENTS.md` and its
+  `instructions` setting. The SDK no longer writes to `.kiro/agents`. v2 with an
+  `agent` removes old generated files there on macOS and Linux.
+- **`provider.shutdown()` is final.** Later requests are refused, so create a new
+  provider to go on. Every call waits until all of its kiro-cli processes have
+  stopped, including those of subagents. On v3 it takes about 10 seconds, or 15 if
+  one hangs.
+- **`doGenerate` rejects when its prompt failed or was cancelled**, instead of
+  returning an empty or partial answer. Errors in a stream keep their Kiro class,
+  `code` and `data`. A tool's error reaches Kiro as an error, not as a successful
+  result.
+- Host tools without an `agent` are refused (`KIRO_TOOLS_REQUIRE_AGENT_REASON`).
+- Without `onPermission`, the SDK no longer picks "always allow". It allows its
+  own tools once per call and refuses the rest, or allows it once on v2 without
+  an `agent`. On v3 `onPermission` can only refuse.
+- `mcpTimeout` is the one time limit for a tool call, 45 minutes by default
+  instead of 30. The SDK no longer writes it to your Kiro settings. To remove the
+  old value: `kiro-cli settings --delete mcp.noInteractiveTimeout`.
+- A model id that Kiro doesn't list or refuses is an error. v2 used to go on with
+  another model. The `model` provider setting is deprecated, because it never had
+  an effect.
+- Conversations saved by an earlier version are replayed once in a new session
+  on v3, and on v2 with an `agent`. A relative `XDG_DATA_HOME` is ignored.
+- kiro-cli is looked up only in absolute `PATH` entries, without the workspace,
+  the host's current directory and their `node_modules/.bin` folders.
+- A message from Kiro over 8 MiB, or more than 16 MiB of unread output, ends the
+  request with an error.
+- On v3 the input tokens are unknown without a configured or reported context
+  window.
+- For direct users of the client and the types: on v3 use `waitForSessionTools()`
+  instead of `waitForToolsReady()`, and take the new session id from the result
+  of clear. Clear and `setEffort()` can return `success: false`. `agentInfo` is
+  optional. `KiroACPProvider` and `IPCServer` have new required methods.
+  `createIPCServer()` waits 45 minutes for a result instead of 5.
+
+### Fixed
+
+- When a conversation goes to another provider's model and comes back, Kiro is
+  told what was said meanwhile, also about messages it had refused or never
+  received.
+- A message sent right after an interrupt no longer runs beside the cancelled
+  prompt.
+- A summary that OpenCode writes while a turn runs, or a side question like `/btw`,
+  no longer cancels or takes over that turn.
+- A fork gets its own Kiro session and leaves its source alone.
+- After a compaction, the summary reaches Kiro.
+- Credits on v2 cover every request of a turn, not only the first (#22).
+- Conversations running at the same time no longer end up in each other's Kiro
+  session, and a title request no longer takes over the saved one.
+- A conversation keeps its Kiro session when the host restarts. If Kiro can't load
+  it anymore, the new one gets the history.
+- Replayed history includes tool calls and results, and is cut to fit the context
+  window, or to 262,144 characters if that is unknown.
+- When a prompt ends with several user messages, all of them reach Kiro.
+- An explicit `sessionId` also works without `x-session-affinity`, and is replaced
+  with a replay when Kiro no longer knows it.
+- An error in `onPermission`, `onUpdate` or `onExtension`, or a kiro-cli that dies
+  while the SDK writes to it, ended the host process or left the request without
+  an answer. The host now keeps running. A request that is open when kiro-cli dies
+  no longer waits forever.
+- A new session waits for its own tools before the first prompt.
+- Images that OpenCode sends after a tool result reach Kiro, and the model then
+  continues its task instead of starting over.
+- A subagent's kiro-cli is no longer stopped while its tool is still running.
+- `start()` calls at the same time share one process, and `stop()` cancels a
+  start.
+- The tool bridge comes only from the package. When it wasn't next to the SDK's
+  module, the SDK also looked in the workspace.
+- Stall notices mention overload only when kiro-cli's log does, and find that log
+  on Linux when `XDG_RUNTIME_DIR` is set.
+
+### Thanks
+
+- @WikDra: images from tool results (#21), subagents (#24) and sessions after a restart (#26)
+- @nypyp: the quieter stall notice (#15), and work on replay and per-session tools
+- @Real-Gecko: waiting for a session's tools (#8) and prompts during an open turn (#12)
+- @malte-terodde-ernstings: parallel sessions getting mixed up (#10)
+
 ## [3.3.2] - 2026-10-16
 
 ### Fixed
@@ -181,7 +285,8 @@ These issues are pre-existing, with fixes planned for the next release:
 See the [v3.0.0 tag](https://github.com/NachoFLizaur/kiro-acp-ai-provider/releases/tag/v3.0.0)
 and its commit history for the changes in this release.
 
-[3.3.2]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.1...HEAD
+[4.0.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.2...v4.0.0
+[3.3.2]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.1...v3.3.2
 [3.3.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.0...v3.3.1
 [3.3.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.1.1...v3.2.0
