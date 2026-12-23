@@ -30,11 +30,11 @@ export function rememberedSeen(client: object, sessionId: string): SeenHistory |
 export function forgetSeen(client: object, sessionId: string): void { clients.get(client)?.delete(sessionId) }
 
 /** The largest seen part that this history starts with; an edited or shortened history has none. */
-function seenCount(prompt: LanguageModelV3Prompt, marks: Array<SeenHistory | undefined>): number | undefined {
+function largestSeen(prompt: LanguageModelV3Prompt, marks: Array<SeenHistory | undefined>): SeenHistory | undefined {
   const hashes = hashPromptMessages(prompt)
-  const counts = marks.flatMap(mark => mark && Number.isSafeInteger(mark.count) && mark.count > 0 &&
-    mark.count <= hashes.length && digest(hashes.slice(0, mark.count)) === mark.digest ? [mark.count] : [])
-  return counts.length ? Math.max(...counts) : undefined
+  return marks.filter(mark => mark && Number.isSafeInteger(mark.count) && mark.count > 0 &&
+    mark.count <= hashes.length && digest(hashes.slice(0, mark.count)) === mark.digest)
+    .sort((a, b) => b!.count - a!.count)[0]
 }
 
 function answers(message: LanguageModelV3Prompt[number]): boolean {
@@ -52,14 +52,14 @@ export function compareSeen(
   marks: Array<SeenHistory | undefined>,
   isUserMessage: (index: number) => boolean,
   queryStart: number
-): { missed?: { start: number; end: number } } | undefined {
-  const count = seenCount(prompt, marks)
-  if (count === undefined) return
+): { seen: SeenHistory; missed?: { start: number; end: number } } | undefined {
+  const seen = largestSeen(prompt, marks)
+  if (!seen) return
   const lastAnswer = prompt.findLastIndex(answers)
   let position = 0
   for (const [index, message] of prompt.entries()) {
-    if (message.role === "system" || position++ < count || !isUserMessage(index)) continue
-    return index < lastAnswer && index < queryStart ? { missed: { start: index, end: queryStart } } : {}
+    if (message.role === "system" || position++ < seen.count || !isUserMessage(index)) continue
+    return index < lastAnswer && index < queryStart ? { seen, missed: { start: index, end: queryStart } } : { seen }
   }
-  return {}
+  return { seen }
 }

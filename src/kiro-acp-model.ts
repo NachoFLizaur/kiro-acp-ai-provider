@@ -65,7 +65,7 @@ import {
   callOwner, cancelledAlone, cancelLostTurns, lostTurn, rememberCallOwner, rememberLostTurn, replayLostTurns, type CallOwner
 } from "./lost-turns"
 import { clientEnvironment } from "./client-environment"
-import { compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen } from "./seen-history"
+import { compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { withConversationLocks } from "./conversation-lock"
@@ -1471,9 +1471,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   /** Only the host's own messages count, so the session's next history starts with them. */
-  private markSeen(sessionId: string, affinityId: string | undefined, prompt: LanguageModelV3Prompt): void {
+  private markSeen(sessionId: string, affinityId: string | undefined, prompt: LanguageModelV3Prompt): SeenHistory {
     const seen = describeHistory(prompt.filter(message => !lateResults.has(message) && !partialAnswers.has(message)))
-    rememberSeen(this.client, sessionId, seen)
+    this.setSeen(sessionId, affinityId, seen)
+    return seen
+  }
+
+  private setSeen(sessionId: string, affinityId: string | undefined, seen: SeenHistory | undefined): void {
+    if (seen) rememberSeen(this.client, sessionId, seen)
+    else forgetSeen(this.client, sessionId)
     if (affinityId) persistSeen(this.client.getCwd(), affinityId, sessionId, seen)
     else if (this.config.sessionId && this.explicitSession() === sessionId) this.saveReplacement(sessionId)
   }
@@ -1770,8 +1776,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     } finally {
       this.cleanupAfterStream(session.sessionId, affinityId)
       // The summary may tell of any message, so nothing counts as missed until the next request.
-      forgetSeen(this.client, session.sessionId)
-      if (affinityId) persistSeen(this.client.getCwd(), affinityId, session.sessionId, undefined)
+      this.setSeen(session.sessionId, affinityId, undefined)
     }
   }
 
@@ -4152,9 +4157,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         trailing?.role === "tool" ||
         (trailing?.role === "user" && isToolMediaMessage(options.prompt, options.prompt.length - 1))
       // Results nobody waits for go with their question and calls, never as the question alone.
-      const missed = created || reset
+      const compared = created || reset
         ? undefined
-        : this.compareSeen(session.sessionId, sessionAffinity, options.prompt)?.missed
+        : this.compareSeen(session.sessionId, sessionAffinity, options.prompt)
+      const missed = compared?.missed
+      let told = false
       const hasHistory = (reset || created || unmatched && (recoveringCrash || unanswered.length > 0)) &&
         hasReplayableHistory(options.prompt)
 
@@ -4217,6 +4224,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const context = formatConversationReplay(
           options.prompt, query, missed.start, { ...replayWindow, images }, false, { end: missed.end, rest })
         const [first, ...others] = promptBlocks
+        told = context !== ""
         if (context) promptBlocks = first?.type === "text"
           ? [{ ...first, text: `${context}\n\n${first.text}` }, ...others]
           : [{ type: "text", text: context }, ...promptBlocks]
@@ -4313,7 +4321,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const trace = (options as InternalCallOptions)[requestTrace]
       if (sent) {
         if (trace) trace.served = true
-        this.markSeen(sessionId, sessionAffinity, options.prompt)
+        const seen = this.markSeen(sessionId, sessionAffinity, options.prompt)
+        // A refused prompt has not told Kiro what it missed, so the next one tells it again.
+        if (told) void promptPromise.catch(() => {
+          if (!promptAbort.signal.aborted && rememberedSeen(this.client, sessionId) === seen)
+            this.setSeen(sessionId, sessionAffinity, compared?.seen)
+        })
       }
       if (sent && late && detached === !!late.detached) this.dropParkedTurn(late)
       const replayed = replayLostTurns(
