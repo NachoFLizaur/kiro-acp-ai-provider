@@ -57,7 +57,7 @@ export class FakeACPProcess extends EventEmitter {
     }
     this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n")
   }
-  error(id: number, code: number, message: string) { this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n") }
+  error(id: number, code: number, message: string, data?: unknown) { this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } }) + "\n") }
   notify(method: string, params: unknown) { this.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n") }
   exit(code: number) { this.stdout.end(); this.emit("exit", code, null); this.emit("close", code, null) }
   kill() { this.exit(0); return true }

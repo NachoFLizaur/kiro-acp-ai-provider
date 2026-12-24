@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import type { SharedV3Warning } from "@ai-sdk/provider"
 import type { ContentBlock } from "./acp-client"
+import { KiroACPError } from "./acp-errors"
 
 /** A part of a host message or tool result; the part itself is the key of its document. */
 export interface PdfPart {
@@ -17,6 +18,8 @@ export interface PdfTarget {
   /** Whether the running Kiro takes documents. */
   supported: boolean
   images: Array<{ data?: unknown }>
+  /** Why Kiro refused the file with this hash before; an empty hash asks about the model. */
+  refusal?(hash: string): string | undefined
 }
 
 export interface PdfSelection {
@@ -24,6 +27,8 @@ export interface PdfSelection {
   texts: ReadonlyMap<object, string>
   /** The accepted PDFs, each once. */
   documents: ContentBlock[]
+  /** The document names of the accepted PDFs by hash. */
+  names: ReadonlyMap<string, string>
   /** One for each refused part. */
   warnings: SharedV3Warning[]
   /** Estimated room of the accepted PDFs, in characters of a replay. */
@@ -37,6 +42,8 @@ const MAX_NAME_CHARS = 120
 const UNKNOWN_PAGES = 10
 /** Models that get nothing of a PDF and do not say so. */
 const BLIND_MODELS = new Set(["deepseek-3.2", "minimax-m2.1", "glm-5", "qwen3-coder-next"])
+
+const blindReason = (modelId: string) => `the model ${modelId} cannot read PDFs`
 
 /** Check only the declared type, as this runs several times per request. */
 export function isPdf({ mediaType, url }: PdfPart): boolean {
@@ -95,9 +102,17 @@ function readPdf({ data, url }: PdfPart): Buffer | string {
   return bytes.length > MAX_DOCUMENT_BYTES ? "it is larger than 4.5 MB" : bytes
 }
 
+function hashOf(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex")
+}
+
 function estimateReplayChars(bytes: Buffer, modelId: string): number {
   const pages = bytes.toString("latin1").match(/\/Type\s*\/Page(?![A-Za-z])/g)?.length ?? UNKNOWN_PAGES
   return pages * (modelId.startsWith("claude-") ? 1_600 : 4_500) * 4
+}
+
+function pdfWarning(details: string): SharedV3Warning {
+  return { type: "unsupported", feature: "PDF input", details }
 }
 
 /**
@@ -105,19 +120,21 @@ function estimateReplayChars(bytes: Buffer, modelId: string): number {
  * Those that a new session needs again come last, and one that no longer fits is only named.
  */
 export function selectPdfs(
-  parts: PdfPart[], { modelId, engine, supported, images }: PdfTarget, again: PdfPart[] = []
+  parts: PdfPart[], { modelId, engine, supported, images, refusal }: PdfTarget, again: PdfPart[] = []
 ): PdfSelection {
   const texts = new Map<object, string>(), names = new Map<string, string>()
   const documents: ContentBlock[] = [], warnings: SharedV3Warning[] = []
   const blocked = !supported
     ? `${engine === "v2" ? "Kiro v2" : "this Kiro engine"} does not support PDFs`
-    : BLIND_MODELS.has(modelId) ? `the model ${modelId} cannot read PDFs` : undefined
+    : BLIND_MODELS.has(modelId) ? blindReason(modelId) : refusal?.("")
   let chars = parts.length + again.length > 0 ? images.reduce((sum, { data }) => sum + base64Length(data), 0) : 0
   let replayChars = 0
   const attach = (part: PdfPart, bytes: Buffer): string | undefined => {
-    const hash = createHash("sha256").update(bytes).digest("hex")
+    const hash = hashOf(bytes)
     let name = names.get(hash)
     if (!name) {
+      const refused = refusal?.(hash)
+      if (refused) return refused
       const size = base64Length(bytes)
       const full = documents.length >= MAX_DOCUMENTS ? `a message can carry at most ${MAX_DOCUMENTS} PDFs`
         : chars + size > MAX_PROMPT_BASE64_CHARS ? "the PDFs and images of this message are too large together" : undefined
@@ -138,8 +155,142 @@ export function selectPdfs(
     const reason = typeof read === "string" ? read : attach(part, read)
     if (reason === undefined) continue
     texts.set(part, refusedPdf(part, reason))
-    warnings.push({ type: "unsupported", feature: "PDF input",
-      details: `The PDF "${shownName(part)}" was not sent to the model: ${reason}.` })
+    warnings.push(pdfWarning(`The PDF "${shownName(part)}" was not sent to the model: ${reason}.`))
   }
-  return { texts, documents, warnings, replayChars }
+  return { texts, documents, names, warnings, replayChars }
+}
+
+/** What a logical turn sent and what Kiro refused of it; tool results and recoveries keep the same one. */
+export interface PdfTurn {
+  sessionId?: string
+  modelId?: string
+  /** The PDFs this turn sent to its session: document names by hash. */
+  sent: Map<string, string>
+  /** The session held PDFs or images before this turn. */
+  earlier?: boolean
+  /** Those of them that Kiro has not answered to yet. */
+  unproven: Set<string>
+  /**
+   * After a rejection there is at most one try with the same files, then a last one without the refused ones.
+   * Output of that last one opens the turn again: each further rejection refuses another file, so they end.
+   */
+  step: "open" | "retry" | "last"
+  refused: Map<string, string>
+  /** What the next prompt says about PDFs of earlier messages. */
+  note?: { text: string; warning: SharedV3Warning }
+  rejection?: unknown
+}
+
+/** Base64 characters that a session was sent, as Kiro keeps every copy. */
+export interface SessionMedia {
+  pdfChars: number
+  imageChars: number
+  /** Counted from what Kiro replayed, so it may be incomplete. */
+  loaded: boolean
+}
+
+export const RECOVERY_EXHAUSTED = "session-recovery-exhausted"
+const MAX_MARKS = 1_000
+/** Refused files, and with an empty hash refused models, that need no further try. */
+const marks = new WeakMap<object, Map<string, string>>()
+
+export function newPdfTurn(): PdfTurn {
+  return { sent: new Map(), unproven: new Set(), step: "open", refused: new Map() }
+}
+
+/** Find the PDFs among older ones, the newest first, that this turn sent and the given ones do not cover. */
+export function sentPdfs(turn: PdfTurn, given: PdfPart[], older: PdfPart[]): PdfPart[] {
+  const missing = new Set(turn.sent.keys())
+  const covers = (part: PdfPart): boolean => {
+    if (missing.size === 0) return false
+    const bytes = readPdf(part)
+    return typeof bytes !== "string" && missing.delete(hashOf(bytes))
+  }
+  given.forEach(covers)
+  return older.filter(covers)
+}
+
+export function pdfRefusal(owner: object, modelId: string, turn: PdfTurn): (hash: string) => string | undefined {
+  return hash => turn.refused.get(hash) ?? marks.get(owner)?.get(`${modelId}\0${hash}`)
+}
+
+interface Rejection { reason: string; name?: string; cause?: "pages" | "model" | "type" | "malformed" }
+
+// The document name is ours, so it can be shown; the rest of the message may repeat the file.
+const REJECTED_NAME = /^(?:Document |Unsupported file type: )?['"]([A-Za-z0-9-]{1,60}-[0-9a-f]{8})(?:\.pdf)?['"]/
+
+function readRejection(error: unknown): Rejection | undefined {
+  if (!(error instanceof KiroACPError) || error.code !== -32000) return
+  const { message } = error, type = (error.data as { errorType?: unknown } | undefined)?.errorType
+  if (type === "BedrockValidationError")
+    return /^Improperly formed request\.(?: \(Request ID: [^)]*\))?$/.test(message)
+      ? { reason: "Kiro could not read it; the file may be damaged", cause: "malformed" } : undefined
+  if (type !== "DocumentValidationError" && !(type === "ImageValidationError" && /pdf/i.test(message))) return
+  const name = REJECTED_NAME.exec(message)?.[1]
+  if (/does not support document/i.test(message)) return { reason: "", cause: "model", name }
+  if (/^Unsupported file type/i.test(message)) return { reason: "", cause: "type", name }
+  if (/page limit|PDF pages/i.test(message)) return { reason: "it has too many pages", cause: "pages", name }
+  if (/exceeds maximum size/i.test(message)) return { reason: "Kiro says that it is too large", name }
+  if (/^Password protected/i.test(message)) return { reason: "it is protected with a password", name }
+  if (/^Too many documents/i.test(message)) return { reason: "too many PDFs were sent together", name }
+  if (/valid pdf file/i.test(message)) return { reason: "Kiro says that it is damaged or not a PDF", name }
+  return { reason: "Kiro rejected it", name }
+}
+
+/** Choose the next step after an error about a PDF; false when the error is about something else. */
+export function rejectPdfs(owner: object, turn: PdfTurn, error: unknown, media: SessionMedia | undefined): boolean {
+  // Every stream of a turn sees the error of its one prompt.
+  if (turn.rejection === error) return true
+  const found = readRejection(error)
+  // The same unclear answer without the files clears them.
+  if (turn.step === "last" && found?.cause === "malformed") for (const [hash, reason] of turn.refused)
+    if (reason.startsWith(found.reason)) marks.get(owner)?.delete(`${turn.modelId}\0${hash}`)
+  if (!found || turn.sent.size === 0 && !media?.pdfChars) return false
+  if (turn.step === "last") return true
+  turn.rejection = error
+  const { sent, unproven, earlier, modelId = "" } = turn
+  const named = found.name === undefined ? undefined : [...sent].find(([, name]) => name === found.name)?.[0]
+  if (found.cause === "pages" && !found.name && sent.size > 0 && earlier && turn.step === "open") {
+    turn.step = "retry"
+    return true
+  }
+  turn.step = "last"
+  const byModel = found.cause === "model" || found.cause === "type"
+  // Without earlier files, an unknown name can only be one of these.
+  const older = found.name !== undefined && named === undefined && (earlier || !!media?.loaded)
+  const files = named !== undefined && !byModel ? [named] : older && !byModel ? []
+    : [...!byModel && unproven.size > 0 ? unproven : sent.keys()]
+  const certain = sent.size === 1 && !earlier && !media?.loaded && !media?.imageChars
+  // The next request to "auto" can go to another model.
+  const lasting = modelId === "auto" ? [] : found.cause === "model" ? [""] : named !== undefined ? [named] : certain ? files : []
+  const refused = marks.get(owner) ?? new Map<string, string>()
+  marks.set(owner, refused)
+  const cause = byModel ? blindReason(modelId) : found.reason
+  const reason = lasting.length > 0 && !byModel ? `${cause}; sending the same file again will not help` : cause
+  for (const hash of files) turn.refused.set(hash, reason)
+  for (const hash of lasting) refused.set(`${modelId}\0${hash}`, reason)
+  while (refused.size > MAX_MARKS) refused.delete(refused.keys().next().value!)
+  if (files.length > 0 && !older) return true
+  const subject = found.name ? `The earlier PDF "${found.name}"` : "An earlier PDF"
+  turn.note = found.cause === "malformed"
+    ? { text: "Kiro refused the conversation with its earlier PDFs. Attach or open them again if they are needed.",
+        warning: pdfWarning("Kiro refused the conversation with its earlier PDFs.") }
+    : { text: `${subject} in this conversation can no longer be read (${cause}). Attach or open it again if it is needed.`,
+        warning: pdfWarning(`${subject} in this conversation can no longer be read: ${cause}.`) }
+  return true
+}
+
+/** Whether Kiro itself answered with this error; the SDK's own errors have no RPC code. */
+export function isKiroReply(error: unknown): error is KiroACPError {
+  return error instanceof KiroACPError && error.code !== undefined && error.code !== -1
+}
+
+/** Kiro's text can repeat the file, so errors about PDFs use only our own. */
+export function pdfError(error: KiroACPError, last: boolean): KiroACPError {
+  const errorType = (error.data as { errorType?: unknown } | undefined)?.errorType
+  const message = !last ? "Kiro refused a PDF of this conversation. Send the message again to go on without it."
+    : `Session recovery limit exceeded: ${readRejection(error) ? "Kiro rejected the request again without its PDFs"
+      : "Kiro could not answer without the PDFs either. Send the message again."}`
+  return new KiroACPError(message, error.code, {
+    ...(typeof errorType === "string" ? { errorType } : {}), ...(last ? { reason: RECOVERY_EXHAUSTED } : {}) })
 }

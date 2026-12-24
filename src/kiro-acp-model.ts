@@ -22,6 +22,7 @@ import {
   KIRO_NOT_LOGGED_IN_REASON,
   KIRO_TOOLS_REQUIRE_AGENT_REASON,
   NOT_LOGGED_IN_MESSAGE,
+  isKiroNotLoggedInError,
   endedForGood,
   type ACPClient,
   type ACPSession,
@@ -70,7 +71,11 @@ import {
 import { clientEnvironment } from "./client-environment"
 import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type HistoryRange, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
-import { isPdf, isPdfLink, selectPdfs, unavailablePdf, type PdfPart, type PdfSelection } from "./pdf-documents"
+import {
+  isKiroReply, isPdf, isPdfLink, newPdfTurn, pdfError, pdfRefusal, RECOVERY_EXHAUSTED, rejectPdfs, selectPdfs, sentPdfs,
+  unavailablePdf,
+  type PdfPart, type PdfSelection, type PdfTurn
+} from "./pdf-documents"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { sumCredits } from "./kiro-quota"
 import { withConversationLocks } from "./conversation-lock"
@@ -201,7 +206,10 @@ const requestedModel = Symbol("requested-model")
 const besideTurn = Symbol("beside-turn")
 /** Calls whose results another request brought before this one arrived. Here they are history and resume nothing. */
 const answeredCalls = Symbol("answered-calls")
+/** The PDFs of the turn that a prompt continues or repeats. */
+const pdfTurn = Symbol("pdf-turn")
 type InternalCallOptions = LanguageModelV3CallOptions & {
+  [pdfTurn]?: PdfTurn
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
   [lockedClient]?: ACPClient; [answeredCalls]?: Set<string>; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel; [besideTurn]?: boolean
 }
@@ -231,6 +239,7 @@ interface PendingTurnState {
   settled?: { stopReason: string; metadata?: SessionMetadata }
   /** The model whose id, effort and window its prompt runs with. */
   model?: KiroACPLanguageModel
+  pdfs: PdfTurn
   /** The calls whose results its host has already sent. */
   brought?: string[]
   /** A session of its own was given the late results while this turn's session was busy. */
@@ -718,14 +727,17 @@ function queryFiles(prompt: LanguageModelV3Prompt, query = userQueryIndexes(prom
     message.role === "user" && indexes.has(index) ? messageFiles(message.content) : [])
 }
 
-/** What a new session needs besides the given PDFs: the user's own since the last finished answer. */
-function repeatedPdfs(prompt: LanguageModelV3Prompt, given: PdfPart[]): PdfPart[] {
+/** What a new session needs besides the given PDFs: the user's own since the last finished answer, then what the turn sent before. */
+function repeatedPdfs(prompt: LanguageModelV3Prompt, given: PdfPart[], turn: PdfTurn): PdfPart[] {
   const isUser = (index: number) => prompt[index].role === "user" && !isToolMediaMessage(prompt, index)
   const last = prompt.findLastIndex((_, index) => isUser(index))
   const start = prompt.findLastIndex((message, index) => index < last && message.role === "assistant" &&
     !message.content.some(part => part.type === "tool-call"))
-  return queryFiles(prompt, [...prompt.keys()].filter(index => index > start && isUser(index)))
-    .filter(part => isPdf(part) && !given.includes(part))
+  const filesOf = (from: number, to: number): PdfPart[] =>
+    queryFiles(prompt, [...prompt.keys()].filter(index => index > from && index <= to && isUser(index)))
+      .filter(part => isPdf(part) && !given.includes(part))
+  const own = filesOf(start, last)
+  return [...own, ...sentPdfs(turn, [...given, ...own], filesOf(-1, start).reverse())]
 }
 
 // kiro-cli keeps assistant/tool history; only fresh user messages belong in the query.
@@ -1881,6 +1893,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }],
         onUpdate: () => {},
       })
+    } catch (error) {
+      if (!rejectPdfs(this.client, newPdfTurn(), error, this.client.getSessionMedia?.(session.sessionId))) throw error
+      await retireSession(this.client, session.sessionId, { affinityId })
+      throw pdfError(error as KiroACPError, false)
     } finally {
       this.cleanupAfterStream(session.sessionId, affinityId)
       // The summary may tell of any message, so nothing counts as missed until the next request.
@@ -2481,6 +2497,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               {
                 ...this.markCancelledResults(options, id => cancelledAlone(this.client, id)),
                 abortSignal: signal,
+                [pdfTurn]: turn.pdfs,
                 [forkedContinuation]: turn.detached,
                 [conversationOwner]: turn.conversationAffinity,
                 headers: { ...options.headers, "x-session-affinity": turn.affinityId }
@@ -2524,6 +2541,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               ...options,
               abortSignal: signal,
               [lateTurn]: turn,
+              [pdfTurn]: turn.pdfs,
               [forkedContinuation]: turn.detached,
               [conversationOwner]: turn.conversationAffinity,
               headers: { ...options.headers, "x-session-affinity": turn.affinityId }
@@ -3080,6 +3098,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     recoverPrompt?: (error: unknown, partial?: string) => Promise<LanguageModelV3StreamResult | undefined>
     recoverAfterOutput?: boolean
     warnings?: SharedV3Warning[]
+    pdfs?: PdfTurn
     /** Calls whose results the caller already sent before this prompt. */
     handedOver?: string[]
     /** Called when tool calls are flushed to save/update pending turn state. */
@@ -3111,6 +3130,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       initialCarry,
       initialSettled,
       savePendingTurn,
+      pdfs = newPdfTurn(),
     } = params
 
     // Captured once per stream: the cleanup callbacks below run long after this
@@ -3730,8 +3750,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     let gaveAnswer = false
-    const onToolCall = (pendingCall: PendingToolCall): void => {
+    const noteAnswer = (): void => {
       gaveAnswer = true
+      if (pdfs.step === "last") pdfs.step = "open"
+      pdfs.unproven.clear()
+    }
+    const onToolCall = (pendingCall: PendingToolCall): void => {
+      noteAnswer()
       if (!engineFor(this.client).scopedTools && !this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       trackedTurn?.calls.add(pendingCall.callId)
       if (promptAbort.signal.aborted) {
@@ -3757,7 +3782,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const onUpdate = (update: SessionUpdate): void => {
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "agent_message_chunk" &&
-        String((update.content as { text?: unknown } | undefined)?.text ?? "").trim() !== "") gaveAnswer = true
+        String((update.content as { text?: unknown } | undefined)?.text ?? "").trim() !== "") noteAnswer()
       if (
         update.sessionUpdate === "tool_call_update" &&
         typeof update.toolCallId === "string" &&
@@ -4078,11 +4103,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
         .catch(async (err: unknown) => {
           const waiting = this.pendingTurns.get(sessionId)
+          // The replay without the refused PDFs is the last one, whatever Kiro answers to it.
+          const exhausted = pdfs.step === "last" && pdfs.rejection !== err && isKiroReply(err) && !isKiroNotLoggedInError(err)
+          const rejected = engineFor(this.client).scopedTools &&
+            rejectPdfs(this.client, pdfs, err, this.client.getSessionMedia?.(sessionId))
           if (waiting?.promptAbort === promptAbort) this.rememberLostTurn(waiting, err)
           if (engineFor(this.client).scopedTools && streamClosed && waiting?.promptAbort === promptAbort &&
             !promptAbort.signal.aborted &&
             !this.discardedTurns.has(promptAbort) &&
-            sessionNeedsRecovery(this.client, sessionId, err)
+            (rejected || sessionNeedsRecovery(this.client, sessionId, err))
           ) {
             await retireSession(this.client, sessionId, { affinityId: waiting.affinityId })
             waiting.failure = err
@@ -4093,15 +4122,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
           // A stopped client closes its sessions, so an interrupted one loads again in the next process.
           const stopped = promptAbort.signal.aborted && !this.client.isRunning() && !hasLostProcess(this.client)
-          const recovers = !streamClosed && !!params.recoverPrompt && !promptAbort.signal.aborted &&
+          const recovers = !exhausted && !streamClosed && !!params.recoverPrompt && !promptAbort.signal.aborted &&
             (err instanceof KiroModeError || params.recoverAfterOutput || !modelOutput)
           // A recovery retires the session itself, while it keeps the conversation busy.
           if (
             !recovers &&
             engineFor(this.client).scopedTools &&
-            modelOutput &&
-            !stopped &&
-            sessionNeedsRecovery(this.client, sessionId, err)
+            (rejected || exhausted || modelOutput && !stopped && sessionNeedsRecovery(this.client, sessionId, err))
           ) {
             await retireSession(this.client, sessionId, { affinityId })
           }
@@ -4185,7 +4212,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             })
           }
 
-          writePart({ type: "error", error: buildStreamError(err, this.client.getCwd(), clientEnvironment(this.client)) })
+          const error = buildStreamError(err, this.client.getCwd(), clientEnvironment(this.client))
+          writePart({ type: "error", error: isKiroReply(err) && !isKiroNotLoggedInError(error) &&
+            (exhausted || pdfs.rejection === err) ? pdfError(err, exhausted) : error })
 
           removeAbortListener()
 
@@ -4299,6 +4328,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const sessionAffinity = affinityFromOptions(options)
     const detached = (options as InternalCallOptions)[forkedContinuation] === true
     const model = (options as InternalCallOptions)[requestedModel] ?? this
+    const turnPdfs = (options as InternalCallOptions)[pdfTurn] ?? newPdfTurn()
+    options = { ...options, [pdfTurn]: turnPdfs } as InternalCallOptions
     let acquired: Awaited<ReturnType<KiroACPLanguageModel["acquireSession"]>> | undefined
     try {
       acquired = await this.acquireSession(
@@ -4413,8 +4444,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // Only a replay shows unanswered results again.
       const again = hasHistory ? media : { images: [], documents: [] }, files = queryFiles(options.prompt, query)
       const documents = [...files.filter(isPdf), ...again.documents]
-      const repeated = hasHistory && (created || reset) ? repeatedPdfs(options.prompt, documents) : []
-      const pdfs = this.selectPdfs(documents, [...files.filter(isImageFile), ...again.images], model, repeated)
+      const repeated = hasHistory && (created || reset) ? repeatedPdfs(options.prompt, documents, turnPdfs) : []
+      const pdfs = this.selectPdfs(
+        documents, [...files.filter(isImageFile), ...again.images], model, turnPdfs, repeated)
       const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes, pdfs.texts)
 
       if (hasHistory) {
@@ -4489,6 +4521,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           : [{ type: "text", text: context }, ...promptBlocks]
       }
 
+      const { note } = turnPdfs
+      turnPdfs.note = undefined
+      if (note) promptBlocks.push({ type: "text", text: note.text })
+
       const sessionId = session.sessionId
       const sessionGeneration = engineFor(this.client).scopedTools
         ? this.client.getSessionGeneration(sessionId)
@@ -4512,7 +4548,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         initialOutputCharCount: 0,
         streamSegment: 0,
         options,
-        warnings: pdfs.warnings,
+        warnings: note ? [...pdfs.warnings, note.warning] : pdfs.warnings,
+        pdfs: turnPdfs,
         initialCarry: written && { ...written, events: written.events.filter(event => event.type === "update") },
         recoverPrompt: engineFor(this.client).scopedTools
           ? (error, partial) =>
@@ -4535,6 +4572,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               !hostSessionFromOptions(options) && !affinityId ? continuationHistory(options.prompt) : null,
             detached,
             model,
+            pdfs: turnPdfs,
             stalledMs: state.stalledMs,
             stallHint: state.stallHint,
             stallReason: state.stallReason,
@@ -4568,6 +4606,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const deliveryToken = deliversInstructions
         ? this.client.openInstructionDelivery(sessionId, systemPrompt!)
         : undefined
+      this.noteSentPdfs(sessionId, turnPdfs, pdfs, model)
       const wasSent = watchPromptSend(this.client, sessionId)
       const promptPromise = this.client.prompt({
         sessionId,
@@ -4640,14 +4679,25 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   /** The model that serves the turn decides, not the one that received the call. */
   private selectPdfs(
-    parts: PdfPart[], images: Array<{ data?: unknown }>, model: KiroACPLanguageModel, again?: PdfPart[]
+    parts: PdfPart[], images: Array<{ data?: unknown }>, model: KiroACPLanguageModel, turn: PdfTurn, again?: PdfPart[]
   ): PdfSelection {
     return selectPdfs(parts, {
       modelId: model.modelId,
       engine: engineFor(this.client).id,
       supported: this.client.acceptsDocuments?.() === true,
       images,
+      refusal: pdfRefusal(this.client, model.modelId, turn),
     }, again)
+  }
+
+  private noteSentPdfs(sessionId: string, turn: PdfTurn, { names }: PdfSelection, model: KiroACPLanguageModel): void {
+    if (turn.sessionId !== sessionId) {
+      const media = this.client.getSessionMedia?.(sessionId)
+      const earlier = !!media && media.pdfChars + media.imageChars > 0
+      Object.assign(turn, { sessionId, sent: new Map(), unproven: new Set(), earlier })
+    }
+    turn.modelId = model.modelId
+    for (const [hash, name] of names) { turn.sent.set(hash, name); turn.unproven.add(hash) }
   }
 
   // -------------------------------------------------------------------------
@@ -4703,17 +4753,19 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     abort: AbortController,
     error: unknown,
     budget = 1, media?: ResultMedia, partial?: string): Promise<LanguageModelV3StreamResult | undefined> {
-    if (!sessionNeedsRecovery(this.client, sessionId, error)) return
+    // The steps of the turn bound rejections, so they leave the budget alone.
+    const rejected = (options as InternalCallOptions)[pdfTurn]?.rejection === error
+    if (!rejected && !sessionNeedsRecovery(this.client, sessionId, error)) return
     this.assertHistoryCurrent(sessionId)
     const pending = this.pendingTurns.get(sessionId)
     if (pending?.promptAbort === abort) this.pendingTurns.delete(sessionId)
     const affinity = affinityFromOptions(options)
     await retireSession(this.client, sessionId, { affinityId: affinity })
     this.steeringLedger.reset(affinity ? `affinity:${affinity}` : `session:${sessionId}`)
-    if (budget <= 0) {
+    if (!rejected && budget <= 0) {
       if (error instanceof KiroModeError && error.modeCause === "foreign-permission")
         throw new KiroACPError("Session recovery limit exceeded after two unsafe sessions", -1, {
-          reason: "session-recovery-exhausted"
+          reason: RECOVERY_EXHAUSTED
         })
       return
     }
@@ -4723,7 +4775,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const replay = partial ? { ...options, prompt: [...options.prompt, answer] } : options
     try { return await withConversationLocks(this.client, this.conversationKeys(options), () => {
         this.assertHistoryCurrent(sessionId)
-        return this.startFreshPrompt({ ...replay, abortSignal: signal }, true, undefined, budget - 1, media)
+        return this.startFreshPrompt({ ...replay, abortSignal: signal }, true, undefined, rejected ? budget : budget - 1, media)
       }, signal) }
     catch (recoveryError) { if (signal.aborted) return this.cancelledStreamResult(); throw recoveryError }
   }
@@ -4763,6 +4815,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const continued: InternalCallOptions = {
       ...options,
       [requestedModel]: turn.model,
+      [pdfTurn]: turn.pdfs,
       [forkedContinuation]: turn.detached,
       [conversationOwner]: turn.conversationAffinity,
       headers: { ...options.headers, "x-session-affinity": turn.affinityId }
@@ -4781,7 +4834,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       .filter((r) => !this.client.getIPCServer()?.hasRetiredCall(r.toolCallId))
 
     const model = turn.model ?? this, given = resultMedia(toolResults)
-    const selected = this.selectPdfs(given.documents, given.images, model)
+    const selected = this.selectPdfs(given.documents, given.images, model, turn.pdfs)
     // Check if any tool results contain images, or PDFs that can be sent
     const hasMedia = selected.documents.length > 0 || toolResults.some(r => r.content?.some(b => b.type === "image"))
     const midRun = midRunUserMessages(options.prompt)
@@ -4797,6 +4850,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         options,
         initialStall: { stalledMs: turn.stalledMs, hint: turn.stallHint, reason: turn.stallReason },
         warnings: selected.warnings,
+        pdfs: turn.pdfs,
         initialCarry: turn.carry,
         initialSettled: turn.settled,
         recoverPrompt: engineFor(this.client).scopedTools
@@ -4956,7 +5010,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // A result can be cancelled while it is written, and messages sent meanwhile bring their own files.
     const files = midRun.flatMap(message => messageFiles(message.content))
     const pdfs = files.length === 0 && documents.length === given.documents.length ? selected
-      : this.selectPdfs([...documents, ...files.filter(isPdf)], [...imageBlocks, ...files.filter(isImageFile)], model)
+      : this.selectPdfs([...documents, ...files.filter(isPdf)], [...imageBlocks, ...files.filter(isImageFile)], model, turn.pdfs)
 
     const { readable, onUpdate, onToolCall, attachPromise } = this.createPromptStream({
       sessionId,
@@ -4969,6 +5023,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         : undefined,
       handedOver: toolResults.map(result => result.toolCallId),
       warnings: pdfs.warnings,
+      pdfs: turn.pdfs,
       recoverAfterOutput: engineFor(this.client).scopedTools,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
@@ -4988,6 +5043,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           continuationHistory: turn.continuationHistory,
           detached: turn.detached,
           model: turn.model,
+          pdfs: turn.pdfs,
           stalledMs: state.stalledMs,
           stallHint: state.stallHint,
           stallReason: state.stallReason,
@@ -5022,6 +5078,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       ...pdfs.documents,
     ]
 
+    this.noteSentPdfs(sessionId, turn.pdfs, pdfs, model)
     const wasSent = watchPromptSend(this.client, sessionId)
     followUpPromise = this.client.prompt({
       sessionId,

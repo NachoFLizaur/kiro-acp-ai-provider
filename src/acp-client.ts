@@ -44,6 +44,7 @@ import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
+import type { SessionMedia } from "./pdf-documents"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
 import {
   checkEngineCompatibility,
@@ -502,6 +503,7 @@ export class ACPClient {
   private starting?: { signal: AbortSignal; result: Promise<InitializeResult> }
   private kiroVersion = "unknown"
   private embeddedContext = false
+  private readonly sessionMedia = new Map<string, SessionMedia>()
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
@@ -829,6 +831,7 @@ export class ACPClient {
     this.stderrBuffer = ""
     this.kiroVersion = "unknown"
     this.embeddedContext = false
+    this.sessionMedia.clear()
 
     // Validate cwd is an absolute path to an existing directory
     const cwd = this.options.cwd
@@ -1487,6 +1490,7 @@ export class ACPClient {
       ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, true)
       : undefined
     if (entry && effectivePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, effectivePath)
+    if (entry) this.sessionMedia.set(sessionId, { pdfChars: 0, imageChars: 0, loaded: true })
     try {
       const result = await this.sendRequest(
         "session/load",
@@ -1717,6 +1721,7 @@ export class ACPClient {
     this.promptCallbacks.delete(sessionId)
     this.promptTokens.delete(sessionId)
     this.metadata.delete(sessionId)
+    this.sessionMedia.delete(sessionId)
     this.sessionUsage.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
     this.sessionBridgePaths.delete(sessionId)
@@ -1865,6 +1870,7 @@ export class ACPClient {
     }
 
     try {
+      if (engineFor(this).scopedTools) for (const block of prompt) this.countMedia(sessionId, block)
       // No timeout — tool execution can take arbitrarily long.
       // The abort signal is the proper cancellation mechanism.
       const result = await this.sendRequest(
@@ -2276,6 +2282,21 @@ export class ACPClient {
    * @internal */
   acceptsDocuments(): boolean {
     return engineFor(this).scopedTools && this.embeddedContext
+  }
+
+  private countMedia(sessionId: string, block: unknown): void {
+    if (!isRecord(block)) return
+    const { type, data, resource } = block as unknown as ContentBlock
+    const media = this.sessionMedia.get(sessionId) ?? { pdfChars: 0, imageChars: 0, loaded: false }
+    if (type === "image" && typeof data === "string") media.imageChars += data.length
+    if (type === "resource" && typeof resource?.blob === "string") media.pdfChars += resource.blob.length
+    this.sessionMedia.set(sessionId, media)
+  }
+
+  /** Read how much media a v3 session holds, rejected and repeated files included.
+   * @internal */
+  getSessionMedia(sessionId: string): Readonly<SessionMedia> | undefined {
+    return this.sessionMedia.get(sessionId)
   }
 
   // -------------------------------------------------------------------------
@@ -3176,6 +3197,9 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
+    // A load replays earlier prompts before its session is ready.
+    if (update.sessionUpdate === "user_message_chunk" && this.v3Sessions.get(sessionId ?? "")?.status.kind === "loading")
+      this.countMedia(sessionId!, update.content)
     if (engineFor(this).scopedTools && (!sessionId || !this.outputUsable(sessionId))) return
     if (
       !engineFor(this).scopedTools && this.options.agent && sessionId && this.sessionMcpEntries.has(sessionId) &&
