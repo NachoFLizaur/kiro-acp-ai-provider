@@ -483,6 +483,9 @@ const STALL_AFTER_MS_DEFAULT = 300_000
 // Shortest limit while v2 writes a tool call, which is silent for minutes when healthy.
 const TOOL_CALL_STALL_AFTER_MS = 600_000
 
+// Longer delays make setTimeout fire at once.
+const MAX_TIMER_MS = 2_147_483_647
+
 // Updates that end the silence after a `tool_call_chunk`.
 const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"])
 
@@ -3329,7 +3332,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       clearStallTimer()
       if (!stallEnabled || streamClosed) return
       const limit = writingToolCall ? Math.max(stallAfterMs, TOOL_CALL_STALL_AFTER_MS) : stallAfterMs
-      stallTimer = setTimeout(onStallTick, limit)
+      stallTimer = setTimeout(onStallTick, Math.min(limit, MAX_TIMER_MS))
     }
 
     /**

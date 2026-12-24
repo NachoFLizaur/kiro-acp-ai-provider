@@ -161,6 +161,16 @@ test("a turn counts as silent after 300 seconds by default", async () => {
   await f.finish()
 })
 
+for (const [afterMs, delays] of [
+  [3_000_000_000, [2_147_483_647]], [Number.MAX_VALUE, [2_147_483_647]], [Infinity, []], [NaN, []],
+] as const) test(`afterMs ${afterMs} arms ${delays.length ? "the longest possible timer" : "no timer"}`, async () => {
+  const f = fixture("v2", { afterMs }), { prompt } = await f.start()
+  expect(f.timers.delays()).toEqual([...delays])
+  await prompt.update("tool_call_chunk", chunk)
+  expect(f.timers.delays()).toEqual([...delays])
+  await f.finish()
+})
+
 const chunk = { toolCallId: "write", title: "Write", kind: "edit" }
 
 test("silence while Kiro writes a tool call is not a stall", async () => {
