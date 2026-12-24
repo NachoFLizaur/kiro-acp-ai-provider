@@ -108,7 +108,7 @@ const kiro = createKiroAcp({
   },
   mcpTimeout: 45,                 // Time limit for one tool call, in minutes (default: 45)
   stall: {                        // Stall watchdog (see Stall detection below)
-    afterMs: 10_000,              // Silence threshold in ms (default: 10_000; 0 disables)
+    afterMs: 300_000,             // Silence threshold in ms (default: 300_000; 0 disables)
     live: "reasoning",            // "reasoning" (default) shows a live notice while stalled; "off" shows nothing
   },
   sessionId: "previous-id",       // Resume an existing session
@@ -187,13 +187,13 @@ When the model backend is overloaded, `kiro-cli` retries silently and the stream
 ```typescript
 const kiro = createKiroAcp({
   stall: {
-    afterMs: 10_000,    // default; a turn counts as stalled after 10s without output
+    afterMs: 300_000,   // default; a turn counts as stalled after 300s without output
     live: "reasoning",  // default; set to "off" to keep the transcript clean
   },
 })
 ```
 
-- **`afterMs`** (default `10_000`): how long `kiro-cli` may stay silent during a turn before it counts as stalled. The timer starts when the prompt (or a batch of tool results) is sent, resets on every update from `kiro-cli`, and is cleared when the turn finishes, errors, or hands tool calls back to your application. `0` turns stall detection off: no live notice and no `status` metadata.
+- **`afterMs`** (default `300_000`): how long `kiro-cli` may stay silent during a turn before it counts as stalled. The timer starts when the prompt (or a batch of tool results) is sent, resets on every update from `kiro-cli`, and is cleared when the turn finishes, errors, or hands tool calls back to your application. `0` turns stall detection off: no live notice and no `status` metadata.
 - **`live`** (default `"reasoning"`): streams a small reasoning fragment, separate from the model's own reasoning, while the turn is stalled. It opens with a neutral notice ("still waiting for output"). It mentions overload only when kiro-cli's log gives an overload reason such as `ModelOverloaded` during this silence, and quotes other reasons plainly ("kiro-cli logged Io"). It closes with `output resumed after Ns`, or `turn ended after Ns without further output`, followed by the reason in parentheses if one is known. With `"off"`, the stall is only recorded in the metadata below.
 
 Whenever a turn stalled (regardless of `live`), the turn's final `text-end` or `reasoning-end` part carries `providerMetadata.kiro.status` next to the credits:

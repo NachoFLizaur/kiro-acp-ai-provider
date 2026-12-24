@@ -42,10 +42,10 @@ export interface KiroACPProviderSettings {
    * Stall watchdog: how long kiro-cli may stay silent during a turn before
    * the turn counts as stalled, and whether to narrate the stall live.
    *
-   * - `afterMs` (default `10_000`): silence threshold in ms; `0` disables
+   * - `afterMs` (default `300_000`): silence threshold in ms; `0` disables
    *   the watchdog entirely.
    * - `live` (default `"reasoning"`): `"reasoning"` streams a reasoning
-   *   fragment while the turn is stalled (`Kiro: no output for 10s - ...`,
+   *   fragment while the turn is stalled (`Kiro: no output for 300s - ...`,
    *   refreshed every `afterMs`, closed with `output resumed after Ns`);
    *   `"off"` streams nothing.
    *

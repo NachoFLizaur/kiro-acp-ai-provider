@@ -270,7 +270,7 @@ interface SubClientEntry {
  */
 export interface KiroACPStallSettings {
   /**
-    * Silence (ms) after which a turn counts as stalled. Default: 10_000.
+    * Silence (ms) after which a turn counts as stalled. Default: 300_000.
    * `0` disables the watchdog: no live fragments, no `kiro.status` metadata.
    */
   afterMs?: number
@@ -475,7 +475,10 @@ function creditsProviderMetadata(
 // ---------------------------------------------------------------------------
 
 /** Default silence before a turn counts as stalled (ms). */
-const STALL_AFTER_MS_DEFAULT = 10_000
+const STALL_AFTER_MS_DEFAULT = 300_000
+
+// Updates that end the silence after a `tool_call_chunk`.
+const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"])
 
 /** Stall summary attached as `kiro.status` on the turn's final part ends. */
 interface StallStatus {
@@ -3307,6 +3310,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let noticeReason: string | undefined = undefined
     // Turn-level reasons survive output; notice wording must not reuse them.
     let windowReason: string | undefined = undefined
+    // Kiro sends no output between the start of a tool call and the complete call.
+    let writingToolCall = false
 
     const clearStallTimer = (): void => {
       if (stallTimer) {
@@ -3317,7 +3322,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const armStallTimer = (): void => {
       clearStallTimer()
-      if (!stallEnabled || streamClosed) return
+      if (!stallEnabled || streamClosed || writingToolCall) return
       stallTimer = setTimeout(onStallTick, stallAfterMs)
     }
 
@@ -3621,6 +3626,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         return
       }
       // kiro-cli invoking a tool is output; the flush that follows stops the watchdog.
+      writingToolCall = false
       noteActivity()
       bufferedToolCalls.push(pendingCall)
 
@@ -3716,12 +3722,14 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         return
       }
 
+      const updateType = update.sessionUpdate
+      if (updateType === "tool_call_chunk") writingToolCall = true
+      else if (OUTPUT_UPDATES.has(updateType)) writingToolCall = false
+
       // Every session/update is activity, whatever its kind. Settling the
       // stall window first keeps the notice fragment closed before the real
       // block below opens or continues.
       noteActivity()
-
-      const updateType = update.sessionUpdate
 
       if (updateType === "agent_message_chunk") {
         const text = (update.content as { text?: string } | undefined)?.text
