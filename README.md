@@ -158,9 +158,9 @@ Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled?.(c
 
 The exported `interceptSessionAffinity` helper resets affinity when the first normalized non-system message differs from its stored fingerprint.
 
-The `x-session-reset: true` header starts a new session for the conversation. The SDK implements revert/fork by replay rather than calling native fork/truncate APIs. Replay is bounded after escaping and framing: oldest history goes first, cuts are marked, and retained tool calls stay with their results. The budget is four characters per token of the configured context window, or of the window Kiro reported; with a known window, history gets at most half of it, and attached images or text outside ASCII can leave it less. Without one, the limit is 262,144 characters. System instructions and the current query are never cut: if they do not fit, the request is refused with `data.reason === "replay-protected-content-too-large"`. If the shortened history still does not fit, the reason is `"replay-window-too-small"`. In both cases nothing is sent.
+The `x-session-reset: true` header starts a new session for the conversation. The SDK implements revert/fork by replay rather than calling native fork/truncate APIs. Replay is bounded after escaping and framing: oldest history goes first, cuts are marked, and retained tool calls stay with their results. The budget is four characters per token of the configured context window, or of the window Kiro reported; with a known window, history gets at most half of it, and attached images, PDFs or text outside ASCII can leave it less. Without one, the limit is 262,144 characters. System instructions and the current query are never cut: if they do not fit, the request is refused with `data.reason === "replay-protected-content-too-large"`. If the shortened history still does not fit, the reason is `"replay-window-too-small"`. In both cases nothing is sent.
 
-Earlier messages are sent as `<context>` in order; images/files in history use placeholders. Current-query images are attached natively. Healthy sessions continue without replay, and idle ones are loaded again after kiro-cli stops or crashes. A v3 session that becomes unusable, or was still answering when kiro-cli crashed or its client was stopped, is replaced by a new one with the history replayed; `shutdown()` keeps it.
+Earlier messages are sent as `<context>` in order; images, PDFs and other files in history use placeholders. Images of the current query, and PDFs of all user messages since the last finished answer, are attached natively. Healthy sessions continue without replay, and idle ones are loaded again after kiro-cli stops or crashes. A v3 session that becomes unusable, or was still answering when kiro-cli crashed or its client was stopped, is replaced by a new one with the history replayed; `shutdown()` keeps it.
 
 Without `x-opencode-session-id` or `x-session-affinity`, tool results resume the waiting turn only when the history is the one the session saw, possibly with older messages dropped or older tool output cleared or shortened. A history with an edited message or a summary is replayed in a new session. The waiting turn is then cancelled if it is the only one whose pending calls match; otherwise it keeps waiting.
 
@@ -174,7 +174,7 @@ Both engines unregister only a stream's own tool handler, so late cleanup cannot
 
 ### Mid-run messages
 
-Text-only messages sent while tools run go into the same turn, including in subagents. Confirmed messages are not sent again. If steering is unavailable or a message is not used before the turn ends, it goes with the next prompt. Messages with images or files also wait for the next prompt, unless a tool-image follow-up is already needed. Images are attached; other files use a file-type placeholder.
+Text-only messages sent while tools run go into the same turn, including in subagents. Confirmed messages are not sent again. If steering is unavailable or a message is not used before the turn ends, it goes with the next prompt. Messages with images or files also wait for the next prompt, unless a follow-up with images or PDFs from tools is already needed. Images and PDFs are attached; other files use a file-type placeholder.
 
 ### MCP Timeout
 
@@ -354,6 +354,39 @@ kiro-cli's MCP tool result path doesn't reliably handle large images; the user-m
 
 > **Note**: This adds another prompt, a synthetic continuation in Kiro's history and some latency. Text-only results use the normal bridge path.
 
+## PDF Support
+
+On v3, PDFs in user messages and tool results go to Kiro as documents, and Kiro reads them itself. PDFs from tools use the same follow-up prompt as images. The data can be bytes, base64 or a data URL. The SDK does not fetch links, and it does not send other document types.
+
+`auto` and these models read PDFs in our tests with kiro-cli 3.13.0:
+
+- Claude: Fable 5.1 and 5.2, Haiku 4.5 and 5.5, Opus 4.5 to 4.8, 5 and 5.5, Sonnet 4.5, 4.6, 5 and 5.5
+- GPT-5.6 Luna, Sol and Terra, GPT-6 Luna, GPT-6.2 Astra, and Grok 4.7
+
+The SDK does not limit PDFs to this list. It only holds them back from `deepseek-3.2`, `minimax-m2.1`, `glm-5` and `qwen3-coder-next`, which see nothing and report no error. If Kiro says that another model cannot read PDFs, the model gets that as text.
+
+### Limits
+
+| Limit | Value |
+| --- | --- |
+| One PDF | 4.5 MB |
+| PDFs in one message | 5 |
+| PDFs and images together, per message and per Kiro session | about 19 MB |
+| Pages | 100 on `gpt-6-luna` and `claude-haiku-4.5`; `claude-haiku-5.5` read 600; other models not measured |
+
+- If a new PDF would exceed the session limit, the conversation continues in a new session with its history as text. PDFs of your messages since the last finished answer go along if they fit; older ones are named as no longer attached and must be attached or opened again. With an explicit `sessionId` and no history in the request, the new PDF is refused instead.
+- Text and tool data do not count towards the limit, so a request can still be too large for Kiro. The error then starts with `Input is too long for the selected model`; compact the conversation or start a new session.
+- A PDF stays in the context until compaction. With short pages, one page cost about 1,600 tokens on `claude-haiku-5.5` and 4,500 on `gpt-6-luna`.
+- When Kiro compacts by itself, it drops PDFs, even those sent in the same turn, and reports no error.
+
+### PDFs that are not delivered
+
+v2 cannot read PDFs. There, and for a PDF that exceeds a limit, is only a link or is not a PDF, the model gets a text with the reason. Your application gets a warning of type `unsupported` with the feature `PDF input`, in `stream-start` and in the `warnings` of a generate result. If the request fails before any output, no warning is sent.
+
+Kiro can also reject a PDF, for example because of a password or too many pages. The SDK then replays the history in a new session without that file, tells the model why, and the turn goes on. The other PDFs of your messages since the last finished answer are sent again, as in every replay. If earlier files may have used up the page limit, the new ones are first tried once more without them. A rejected file is not sent again in that turn. If Kiro named it, or it was clearly the cause, it also stays out of later turns with that model while the client exists, except with `auto`, which can choose another model.
+
+If that replay fails before any output, the error starts with `Session recovery limit exceeded`. If Kiro rejects a PDF after the answer has started, the turn can end with an error; the next message continues in a new session.
+
 ## Known Limitations
 
 - **System prompt**: Kiro's own base context is always present and can't be replaced. The host's system prompt is sent in `<system_instructions>` tags on the first prompt of a kiro session, and again only when it changes, after kiro reports that it compacted or cleared the session, after kiro-cli restarts, after a cancelled or failed send, or on every prompt once context usage reaches 70%. If kiro compacts during a long tool loop below 70% usage, the instructions can be missing for the rest of that turn and are sent again with the next prompt.
@@ -376,8 +409,8 @@ Other `data.reason` values:
 
 - `"agent-mode-not-confirmed/<cause>"`: a v3 session failed a safety check; `<cause>` names it.
 - `"session-cleared"`: the session was cleared during the request.
-- `"session-recovery-exhausted"`: the replacement session asked for permission for a tool that is not from the bridge.
-- `"prompt-cancel-timeout"`: Kiro did not stop within five seconds for a tool-image follow-up.
+- `"session-recovery-exhausted"`: the replacement session asked for permission for a tool that is not from the bridge, or the replay without rejected PDFs failed too (see [PDF Support](#pdf-support)).
+- `"prompt-cancel-timeout"`: Kiro did not stop within five seconds for a follow-up with images or PDFs from tools.
 - `"tool-announcement-overflow"`, `"invalid-tool-announcement"`: Kiro announced more tool calls than the size limits allow, or a malformed one.
 
 Handle streaming errors with `onError` and consume the stream; `streamText` returns a result object, not a promise for the completed response:
