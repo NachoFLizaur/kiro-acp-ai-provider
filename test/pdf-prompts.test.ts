@@ -30,7 +30,7 @@ const text = (value: string) => ({ type: "text", text: value })
 const step = (prompt: any[], extra: Partial<ReplayStep> = {}): ReplayStep => ({ headers, tools, prompt, kiro: [{ text: "ok" }], ...extra })
 const kiroCall = (id: string) => ({ calls: [{ id, name: "read", input: { path: id } }] })
 const warnings = (parts: any[]) => parts.filter(part => part.type === "stream-start").map(part => part.warnings)
-const v2Reason = "Kiro v2 does not support PDFs", again = { "x-session-reset": "true" }
+const v2Reason = "Kiro v2 does not support PDFs"
 
 /** The content of a test PDF may only be in a document block. */
 function expectNoContent(value: unknown): void {
@@ -237,39 +237,6 @@ for (const engine of ["v2", "v3"] as const) {
       expect(h.prompts[1].prompt.slice(1)).toEqual([image, text("also"), text(current("one")), ...documents("one")])
       expect(warnings(parts).flat()).toEqual(engine === "v3" ? [] : [warning(v2Reason)])
       expectNoContent([h.prompts, parts, body])
-    } finally { await h.dispose() }
-  })
-
-  for (const inside of [true, false]) test(`${engine}: a PDF that a tool returns is explained in its result, inside the result=${inside}`, async () => {
-    const h = await heldCallsFixture(engine, ["call"]), data = bytes("one").toString("base64")
-    const note = refused("PDFs from tools are not supported")
-    try {
-      await h.send([user("task")])
-      const history = inside
-        ? [user("task"), calls("call"), results({ call: { type: "content", value: [text("done"), { type: "file-data", mediaType: "application/pdf", data, filename: "one.pdf" }] } })]
-        : [user("task"), calls("call"), results({ call: { type: "text", value: "done" } }), say("Attached media from tool result:", pdf())]
-      const resumed = h.send(history), response = await h.responses.get("call")
-      h.settle()
-      await resumed
-      expect(response).toEqual({ status: "success", result: `${note}\ndone` })
-      const { body } = await h.send([...history, assistant("ok"), user("next")], { headers: again })
-      expect(body).toContain(gone())
-      expectNoContent(h.prompts)
-    } finally { await h.dispose() }
-  })
-
-  for (const inside of [true, false]) test(`${engine}: a PDF beside an image of a tool is explained in the follow-up, inside the result=${inside}`, async () => {
-    const h = await heldCallsFixture(engine, ["call"]), data = `data:application/pdf;base64,${bytes("one").toString("base64")}`
-    const note = refused("PDFs from tools are not supported", inside ? "document.pdf" : "one.pdf")
-    try {
-      await h.send([user("task")])
-      await h.send([user("task"), calls("call"), ...inside
-        ? [results({ call: { type: "content", value: [{ type: "file-url", url: data }, PNG] } })]
-        : [results({ call: { type: "content", value: [PNG] } }), say("Attached media from tool result:", pdf(), png)]])
-      expect(await h.responses.get("call")).toEqual({ status: "success", result: note })
-      expect(h.prompts[1].prompt[0].text).toContain(`<tool_result tool="echo">\n${note.replaceAll("<", "&lt;")}\n</tool_result>`)
-      expect(h.prompts[1].prompt.slice(1)).toEqual(inside ? [image] : [image, image])
-      expectNoContent(h.prompts)
     } finally { await h.dispose() }
   })
 }

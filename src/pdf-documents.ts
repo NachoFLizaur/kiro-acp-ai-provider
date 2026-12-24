@@ -44,18 +44,24 @@ export function isPdf({ mediaType, url }: PdfPart): boolean {
   return type?.split(";")[0].trim().toLowerCase() === "application/pdf"
 }
 
-function baseName(filename = ""): string {
-  return filename.split(/[\\/]/).at(-1)!
+export function isPdfLink({ url }: PdfPart): boolean {
+  return /^https?:\/\/[^/?#]+\/[^?#]*\.pdf(?:[?#]|$)/i.test(String(url))
 }
 
-function shownName({ filename }: PdfPart): string {
-  const name = baseName(filename).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").replace(/"/g, "'").trim()
+function baseName({ filename, data, url }: PdfPart): string {
+  if (filename) return filename.split(/[\\/]/).at(-1)!
+  const source = data ?? url
+  return source instanceof Uint8Array ? "" : /^https?:\/\/[^?#]*\/([^/?#]+)/i.exec(String(source))?.[1] ?? ""
+}
+
+function shownName(part: PdfPart): string {
+  const name = baseName(part).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").replace(/"/g, "'").trim()
   return [...name].slice(0, MAX_NAME_CHARS).join("") || "document.pdf"
 }
 
 // Kiro replaces other characters itself and keeps only the newest document of a name.
-function documentName({ filename }: PdfPart, hash: string): string {
-  const stem = baseName(filename).replace(/\.pdf$/i, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-/, "").slice(0, 60).replace(/-$/, "")
+function documentName(part: PdfPart, hash: string): string {
+  const stem = baseName(part).replace(/\.pdf$/i, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-/, "").slice(0, 60).replace(/-$/, "")
   return `${stem || "document"}-${hash.slice(0, 8)}`
 }
 

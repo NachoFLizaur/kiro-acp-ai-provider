@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { boundMissed } from "../src/replay-budget"
-import { isPdf, selectPdfs, unavailablePdf } from "../src/pdf-documents"
+import { isPdf, isPdfLink, selectPdfs, unavailablePdf } from "../src/pdf-documents"
 
 const pdf = (content = "content", size = 0): Buffer => Buffer.concat([Buffer.from(`%PDF-1.7\n${content}\n`), Buffer.alloc(size)])
 const part = (data: unknown, filename?: string) => ({ type: "file", mediaType: "application/pdf", data, filename })
@@ -15,6 +15,16 @@ test("PDFs are recognised by their media type or by the type of their data URL",
   for (const url of ["data:application/pdf;base64,JVBERg==", "DATA:Application/PDF;name=a.pdf;base64,JVBERg=="]) expect(isPdf({ url })).toBe(true)
   for (const other of [{ mediaType: "text/plain" }, { mediaType: "image/png" }, { url: "https://example.invalid/a.pdf" }, { url: "data:text/csv;base64,YQ==" }, {}])
     expect(isPdf(other)).toBe(false)
+})
+
+test("a link to a PDF is known by its path and gives the name", () => {
+  for (const url of ["https://example.invalid/a/b.pdf", "HTTP://example.invalid/b.PDF?x=1", "https://example.invalid/b.pdf#page=2"]) {
+    expect(isPdfLink({ url })).toBe(true)
+    expect(unavailablePdf({ url })).toMatch(/"b\.pdf"/i)
+  }
+  for (const url of ["https://example.invalid/b.zip?x=.pdf", "data:application/pdf;base64,JVBERg==", "https://example.pdf", undefined]) expect(isPdfLink({ url })).toBe(false)
+  expect(unavailablePdf({ url: "https://example.invalid" })).toContain('"document.pdf"')
+  expect(unavailablePdf(part(new URL("https://example.invalid/b.pdf")))).toContain('"b.pdf"')
 })
 
 test("every form of the data gives the same document", () => {
