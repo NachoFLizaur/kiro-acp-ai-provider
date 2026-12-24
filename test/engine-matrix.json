@@ -162,6 +162,7 @@
   "excludedPrefixes": {
     "test/explicit-session-": "Explicit sessionId fixtures pin each engine themselves; run in the full suite.",
     "test/live-": "Live-runner safety/type/dry-run tests run in the full suite; no live Kiro is executed by unit tests.",
+    "test/pdf-": "Fixtures that pin both engines themselves; run in the full suite.",
     "test/replay-": "Pure renderer checks and fixtures that choose their engine; run in the full suite, the explicit files list takes precedence.",
     "test/v2-": "Explicit legacy engine/profile/lane regressions, not neutral default fixtures; run in the full pinned suite.",
     "test/v3-": "Explicit v3 protocol, permission and lifecycle fixtures; run in the full suite with engine v3 regardless of pin.",

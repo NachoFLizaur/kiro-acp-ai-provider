@@ -953,7 +953,25 @@ export function formatConversationReplay(
   return boundReplay(instructions ? systemParts.join("\n\n") : "", footer, historyParts, window)
 }
 
-// Image-only results can fall back to JSON containing base64 image data.
+/** What stands for a result part that holds file data; links and ids have none. */
+function fileDataPlaceholder(part: { type: string; mediaType?: string; url?: unknown }): string | undefined {
+  const inline = part.type === "file-url" || part.type === "image-url" ? /^data:([^;,]*)/i.exec(String(part.url)) : null
+  if (!inline && part.type !== "file-data" && part.type !== "image-data" && part.type !== "media") return
+  const mediaType = inline ? inline[1] : part.mediaType
+  if (!mediaType) return "[File]"
+  return isImageMediaType(mediaType) ? `[Image: ${normalizeMediaType(mediaType)}]` : `[File: ${mediaType}]`
+}
+
+/** Keep what the model can use of a result without text: links and ids as they are, but no file data. */
+function fileResultText(output: { type: string; value: Array<{ type: string }> }): string {
+  const placeholders = output.value.map(fileDataPlaceholder)
+  if (placeholders.length > 0 && placeholders.every(text => text !== undefined)) return placeholders.join("\n")
+  return JSON.stringify({ ...output, value: output.value.map((part, index) => {
+    const text = placeholders[index]
+    return text === undefined ? part : { type: "text", text }
+  }) })
+}
+
 function toolResultText(r: { result: string; content?: IPCContentBlock[] }): string {
   if (!r.content) return r.result
   const text = r.content.filter((b) => b.type === "text").map((b) => b.text ?? "").join("\n")
@@ -2071,7 +2089,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           // Text fallback for the `result` field (backward compat)
           const resultText = textParts.length > 0
             ? textParts.join("\n")
-            : JSON.stringify(output)
+            : fileResultText(output)
 
           // Only include content if there are image blocks
           const hasImages = contentBlocks.some((b) => b.type === "image")
