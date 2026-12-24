@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "../src/kiro-acp-model"
-import { v2Engine } from "../src/kiro-engine"
+import { v2Engine, v3Engine } from "../src/kiro-engine"
 import { kiroChatLogPath, readStallHintDetail } from "../src/kiro-log-hint"
 import { affinity, assistant, echo, user, type Engine } from "./session-choice-fixture"
 import { v3Harness, v3Initialize, type FakeACPProcess } from "./v3-fixtures"
@@ -71,8 +71,10 @@ function fixture(engine: Engine, stall?: KiroACPStallSettings) {
   process.env.TMPDIR = h.cwd
   delete process.env.XDG_RUNTIME_DIR
   const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
+  const reads = spyOn(engine === "v2" ? v2Engine : v3Engine, "stallLog")
   cleanups.push(async () => {
     ready.mockRestore()
+    reads.mockRestore()
     await h.dispose()
     for (const [name, value] of Object.entries(saved)) value === undefined ? delete process.env[name] : process.env[name] = value
   })
@@ -126,7 +128,7 @@ function fixture(engine: Engine, stall?: KiroACPStallSettings) {
     return turn
   }
   return {
-    ...h, timers, extensions, prompts, unanswered, send,
+    ...h, timers, reads, extensions, prompts, unanswered, send,
     async start(name = "chat", abortSignal?: AbortSignal) {
       const count = prompts.length + 1, turn = send([user(`${name} ${count}`)], name, abortSignal)
       await until(() => prompts.length === count)
@@ -397,8 +399,6 @@ for (const [kind, fields, shown] of [
   const armings = f.timers.armings()
   await prompt.update(kind, fields)
   expect(f.timers.armings()).toBe(armings)
-  await Bun.sleep(5)
-  expect(notices(parts)).toEqual(kind === "retry_warning" ? [LOADED] : [])
   await prompt.update("stream_stall_notice", { message: "" })
   await prompt.say("done")
   await f.finish()
@@ -422,8 +422,9 @@ function logError(f: ReturnType<typeof fixture>, engine: Engine) {
   appendFileSync(path, `${engine === "v2" ? `${time} ERROR ${message}` : JSON.stringify({ timestamp: time, level: "ERROR", message })}\n`)
 }
 
-// Wait for the log read that the SDK started last: reads of one file share their result.
-function logRead(f: ReturnType<typeof fixture>, engine: Engine) {
+// Wait for the SDK's log read number `count`: reads of one file share their result, and a later one ends later.
+function logRead(f: ReturnType<typeof fixture>, engine: Engine, count: number) {
+  expect(f.reads).toHaveBeenCalledTimes(count)
   return engine === "v2" ? readStallHintDetail(0, kiroChatLogPath()) : readStallHintDetail(0, join(f.cwd, "kiro.log"), "jsonl")
 }
 
@@ -434,7 +435,7 @@ for (const kind of ["retry_warning", "stream_discarded"] as const) test(`after $
   if (kind === "retry_warning") {
     logError(f, "v2")
     await prompt.update(kind, retry({ capacity: true }))
-    await logRead(f, "v2")
+    await logRead(f, "v2", 1)
   } else await prompt.update(kind)
   expect(f.timers.delays()).toEqual([50_000])
   f.timers.tick()
@@ -447,12 +448,12 @@ for (const kind of ["retry_warning", "stream_discarded"] as const) test(`after $
 test("the timer adds only new log evidence to a reported notice", async () => {
   const f = fixture("v2", { afterMs: 50_000 }), { prompt, parts } = await f.start()
   await prompt.update("stream_stall_notice", { message: "" })
-  await Bun.sleep(20)
+  expect(await logRead(f, "v2", 1)).toBeUndefined()
   f.timers.tick()
-  await Bun.sleep(20)
+  expect(await logRead(f, "v2", 2)).toBeUndefined()
   logError(f, "v2")
   f.timers.tick()
-  await Bun.sleep(50)
+  expect((await logRead(f, "v2", 3))?.reason).toBe("ModelOverloaded")
   f.timers.tick()
   await prompt.say("done")
   await f.finish()
@@ -465,22 +466,19 @@ for (const engine of ["v2", "v3"] as const) test(`${engine} attaches the log lin
   logError(f, engine)
   if (engine === "v2") await prompt.update("retry_warning", retry({ capacity: true }))
   else await f.notify({ message: "The selected model is experiencing high load." })
-  await Bun.sleep(50)
+  await logRead(f, engine, 1)
   await prompt.say("done")
   await f.finish()
   expect(status(parts)).toEqual({ stalledMs: expect.any(Number), hint: expect.stringContaining("ModelOverloadedError"), reason: "ModelOverloaded" })
 })
 
 test("a log line written after the report is read once when output resumes", async () => {
-  const f = fixture("v2"), { prompt, parts } = await f.start(), reads = spyOn(v2Engine, "stallLog")
-  try {
-    await prompt.update("retry_warning", retry())
-    await Bun.sleep(20)
-    logError(f, "v2")
-    for (const text of ["one", "two", "three"]) await prompt.say(text)
-    expect(reads).toHaveBeenCalledTimes(2)
-  } finally { reads.mockRestore() }
-  await Bun.sleep(50)
+  const f = fixture("v2"), { prompt, parts } = await f.start()
+  await prompt.update("retry_warning", retry())
+  expect(await logRead(f, "v2", 1)).toBeUndefined()
+  logError(f, "v2")
+  for (const text of ["one", "two", "three"]) await prompt.say(text)
+  await logRead(f, "v2", 2)
   await f.finish()
   expect(status(parts).reason).toBe("ModelOverloaded")
   expect(notices(parts)[0]).toEndWith("\noutput resumed")

@@ -115,7 +115,7 @@ for (const kind of ["agent_message_chunk", "agent_thought_chunk", undefined] as 
   test(`a crash after a stall notice ${kind ? `behind a partial ${kind} ends the turn` : "without any output repeats the prompt"}`, async () => {
     const h = v3Harness()
     cleanups.push(() => h.dispose())
-    let prompts = 0
+    let prompts = 0, crashed = false
     h.handle((message, process) => {
       if (message.method !== "session/prompt") return
       const say = (sessionUpdate: string, text: string) =>
@@ -127,8 +127,12 @@ for (const kind of ["agent_message_chunk", "agent_thought_chunk", undefined] as 
     for await (const part of (await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] })).stream) {
       parts.push(part)
       const partial = !kind || parts.some(part => part.delta === "partial")
-      if (h.processes.length === 1 && partial && part.type === "reasoning-delta" && part.delta.startsWith("Kiro: ")) h.processes[0]!.exit(1)
+      if (crashed || !partial || part.type !== "reasoning-delta" || !part.delta.startsWith("Kiro: ")) continue
+      crashed = true
+      while (!prompts) await Bun.sleep(1)
+      h.processes[0]!.exit(1)
     }
+    expect(crashed).toBe(true)
     expect(prompts).toBe(kind ? 1 : 2)
     expect(parts.some(part => part.type === "error")).toBe(!!kind)
   })
