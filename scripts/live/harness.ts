@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { execFileSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { deflateSync } from "node:zlib"
 import { fileURLToPath } from "node:url"
 import type { ACPClient, KiroACPProvider, ACPSession, KiroACPProviderSettings } from "../../src/index"
 import type { LanguageModelV3, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -21,6 +22,24 @@ export const argv = (): Launch[] => {
   return path && existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : []
 }
 export const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+/** A PDF of one page; its text is compressed, so it cannot be read in the file itself. */
+export function pdf(text: string): Buffer {
+  const content = deflateSync(`BT /F1 24 Tf 72 700 Td (${text}) Tj ET`).toString("latin1")
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${content.length} /Filter /FlateDecode >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+  ]
+  let file = "%PDF-1.4\n", table = "0000000000 65535 f \n"
+  for (const [index, object] of objects.entries()) {
+    table += `${String(file.length).padStart(10, "0")} 00000 n \n`
+    file += `${index + 1} 0 obj\n${object}\nendobj\n`
+  }
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${file.length}\n%%EOF\n`
+  return Buffer.from(`${file}xref\n0 ${objects.length + 1}\n${table}${trailer}`, "latin1")
+}
 export class CheckFailure extends Error {}
 class CheckSkip extends Error {}
 /** Summarize the next step without persisting raw errors, account data or model text. */

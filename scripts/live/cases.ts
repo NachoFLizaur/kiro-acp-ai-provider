@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
-import { argv, bridgeCalls, check, skip, tools, user, stepDetail, type Harness, type Launch, type Step } from "./harness"
+import type { LanguageModelV3FilePart, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { argv, bridgeCalls, check, pdf, skip, tools, user, stepDetail, type Harness, type Launch, type Step } from "./harness"
 
 export interface Case { name: string; prompts: number; description: string; run(harness: Harness): Promise<string> }
 const callAlpha = "Call alpha once; load its schema if deferred. Reply only with its exact result. Never retry a failed tool."
@@ -18,6 +19,23 @@ async function needV3(h: Harness): Promise<void> {
   const provider = h.provider({ engine: "v3" })
   try { await provider.getClient().start() } catch (error: any) { if (error?.data?.reason === "v3-unsupported" && error.compatibilityCause) skip("v3 check inconclusive: the SDK refuses v3 of this Kiro as unsupported"); throw error }
   await provider.shutdown()
+}
+async function needDocuments(h: Harness): Promise<import("../../src/index").KiroACPProvider> {
+  const provider = h.provider(); await provider.getClient().start()
+  if (h.engine(provider.getClient()) !== "v3") skip("v2 cannot read PDFs")
+  return provider
+}
+const codeWord = () => `CODE-${randomUUID().slice(0, 13).toUpperCase()}`
+const withPdf = (text: string, data: Buffer): LanguageModelV3Prompt[number] => {
+  const file: LanguageModelV3FilePart = { type: "file", mediaType: "application/pdf", filename: "check.pdf", data }
+  return { role: "user", content: [{ type: "text", text }, file] }
+}
+/** The session and the number of documents of each prompt sent since then; the word may not be in their text. */
+function sentDocuments(h: Harness, start: number, word: string): Array<{ session: string; documents: number }> {
+  return h.wire.slice(start).filter(f => f.method === "session/prompt").map(({ params }) => {
+    check(!JSON.stringify(params.prompt).includes(word), "Code word was sent as text")
+    return { session: params.sessionId, documents: params.prompt.filter((block: any) => block.type === "resource").length }
+  })
 }
 async function checkMapping(h: Harness, affinity: string, engine: "v2" | "v3", id: string): Promise<void> {
   const { loadPersistedSession } = await import("../../src/session-storage"), saved = loadPersistedSession(h.cwd, affinity)
@@ -126,6 +144,39 @@ export const cases: Case[] = [
       const first = await h.step(c); check(first.calls.length === 1 && first.calls[0]!.toolName === "large", "Expected large tool")
       check((await h.turn(c, first)).text.includes(h.tokens.large), "Late page marker not read")
       return pagingDetail(h, c.provider.getClient(), h.promptedSession(c))
+    } },
+  { name: "pdf-attached", prompts: 1, description: "v3 reads a code word from an attached PDF; v2 is skipped", async run(h) {
+      const provider = await needDocuments(h), word = codeWord(), c = h.conversation("unused", provider), before = h.wire.length
+      c.prompt = [withPdf("Reply only with the code word in the attached PDF. No tools.", pdf(word))]
+      const { text } = await h.turn(c), sent = sentDocuments(h, before, word)
+      check(sent.length === 1 && sent[0]!.documents === 1, "PDF was not sent once as a document")
+      check(text.includes(word), "Code word of the attached PDF not read"); return "Attached PDF sent as a document and read"
+    } },
+  { name: "pdf-tool", prompts: 2, description: "v3 reads a code word from a PDF that a host tool returns; v2 is skipped", async run(h) {
+      const provider = await needDocuments(h), word = codeWord(), before = h.wire.length
+      const c = h.conversation("Call alpha once; load its schema if deferred. It returns a PDF. Reply only with the code word in that PDF. Never retry a failed tool.", provider)
+      const first = await h.step(c); check(first.calls.length === 1 && first.calls[0]!.toolName === "alpha", "Expected alpha tool")
+      const { toolCallId, toolName } = first.calls[0]!
+      h.results(c, first)
+      c.prompt[c.prompt.length - 1] = { role: "tool", content: [{ type: "tool-result", toolCallId, toolName, output: { type: "content", value: [
+        { type: "text", text: "PDF read successfully" },
+        { type: "file-data", mediaType: "application/pdf", filename: "check.pdf", data: pdf(word).toString("base64") }] } }] }
+      const { text } = await h.turn(c), sent = sentDocuments(h, before, word)
+      check(sent.length === 2 && sent[1]!.documents === 1 && sent[1]!.session === sent[0]!.session, "PDF was not sent once in a follow-up of the same session")
+      check(text.includes(word), "Code word of the tool's PDF not read"); return "Tool PDF sent in the follow-up and read"
+    } },
+  { name: "pdf-rejected", prompts: 3, description: "A cut-off PDF gets an answer without it, and plain text works afterwards; v2 is skipped", async run(h) {
+      const provider = await needDocuments(h), word = codeWord(), file = pdf(word), c = h.conversation("unused", provider), before = h.wire.length
+      c.prompt = [withPdf("Reply only with the code word in the attached PDF, or NONE if you cannot read it. No tools.", file.subarray(0, file.length / 2))]
+      let warnings = 0
+      const { text } = await h.turn(c, await h.step(c, part => { if (part.type === "stream-start") warnings += part.warnings.length }))
+      const sent = sentDocuments(h, before, word)
+      if (sent.length === 1) skip("Inconclusive: Kiro did not reject the cut-off PDF")
+      check(sent.length === 2 && sent[0]!.documents === 1 && sent[1]!.documents === 0 && sent[1]!.session !== sent[0]!.session, "Rejected PDF was not left out of one replay in a new session")
+      check(warnings === 1 && !text.includes(word), "Rejected PDF was not reported once")
+      const marker = `PLAIN-${randomUUID()}`; c.prompt.push(user(`Reply only with ${marker}. No tools.`))
+      check((await h.turn(c)).text.includes(marker) && h.promptedSession(c) === sent[1]!.session, "Plain text after the rejected PDF failed")
+      return "Rejected PDF explained after one replay; plain text continued in the new session"
     } },
   { name: "steering", prompts: 2, description: "Steer with pending tool result; retain instruction", async run(h) {
       const c = h.conversation(callAlpha), first = await h.step(c); check(first.calls.length === 1, "No pending call")
