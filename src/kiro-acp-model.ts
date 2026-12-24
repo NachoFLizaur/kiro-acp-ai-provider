@@ -3015,6 +3015,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let streamStarted = false
     let textStarted = false
     let reasoningStarted = false
+    // Stays set when a stall notice closes the model's own blocks.
+    let modelOutput = false
     let outputCharCount = initialOutputCharCount
     let recoveryText = "", recoveryTextTruncated = false
     let streamClosed = false
@@ -3538,6 +3540,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         textStarted = false
         writePart({ type: "text-end", id: textId })
       }
+      modelOutput = false
 
       ensureStreamStarted()
       const calls = bufferedToolCalls
@@ -3725,7 +3728,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         if (text) {
           outputCharCount += text.length
           if (!textStarted) {
-            textStarted = true
+            textStarted = modelOutput = true
             ensureStreamStarted()
             writePart({ type: "text-start", id: textId })
           }
@@ -3739,7 +3742,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             writePart({ type: "text-end", id: textId })
           }
           if (!reasoningStarted) {
-            reasoningStarted = true
+            reasoningStarted = modelOutput = true
             ensureStreamStarted()
             writePart({ type: "reasoning-start", id: reasoningId })
           }
@@ -3768,7 +3771,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (!separate) return
       if (reasoningStarted) writePart({ type: "reasoning-end", id: reasoningId })
       if (textStarted) writePart({ type: "text-end", id: textId })
-      reasoningStarted = textStarted = gaveAnswer = false
+      reasoningStarted = textStarted = modelOutput = gaveAnswer = false
     }
 
     const attachPromise = (promptPromise: Promise<{ stopReason: string }>): void => {
@@ -3950,12 +3953,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           // A stopped client closes its sessions, so an interrupted one loads again in the next process.
           const stopped = promptAbort.signal.aborted && !this.client.isRunning() && !hasLostProcess(this.client)
           const recovers = !streamClosed && !!params.recoverPrompt && !promptAbort.signal.aborted &&
-            (err instanceof KiroModeError || params.recoverAfterOutput || !textStarted && !reasoningStarted)
+            (err instanceof KiroModeError || params.recoverAfterOutput || !modelOutput)
           // A recovery retires the session itself, while it keeps the conversation busy.
           if (
             !recovers &&
             engineFor(this.client).scopedTools &&
-            (textStarted || reasoningStarted) &&
+            modelOutput &&
             !stopped &&
             sessionNeedsRecovery(this.client, sessionId, err)
           ) {
