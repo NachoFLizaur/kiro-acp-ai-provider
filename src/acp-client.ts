@@ -69,10 +69,12 @@ export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 // ---------------------------------------------------------------------------
 
 export interface ContentBlock {
-  type: "text" | "image"
+  type: "text" | "image" | "resource"
   text?: string
   data?: string
   mimeType?: string
+  /** The embedded document of a `resource` block. */
+  resource?: { uri: string; mimeType: string; blob: string }
 }
 
 export interface Mode {
@@ -499,6 +501,7 @@ export class ACPClient {
   private lifetime = new AbortController()
   private starting?: { signal: AbortSignal; result: Promise<InitializeResult> }
   private kiroVersion = "unknown"
+  private embeddedContext = false
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
@@ -825,6 +828,7 @@ export class ACPClient {
   ): Promise<InitializeResult> {
     this.stderrBuffer = ""
     this.kiroVersion = "unknown"
+    this.embeddedContext = false
 
     // Validate cwd is an absolute path to an existing directory
     const cwd = this.options.cwd
@@ -1076,6 +1080,8 @@ export class ACPClient {
     }
     this.logDirectory = engineFor(this).logDir(result)
     if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
+    const prompts = initResult.agentCapabilities?.promptCapabilities
+    this.embeddedContext = isRecord(prompts) && prompts.embeddedContext === true
     try { this.privateAgent?.verify() } catch (error) {
       throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
     }
@@ -2264,6 +2270,12 @@ export class ACPClient {
    * @internal */
   getStallLog(): { path: string; format: "text" | "jsonl" } | undefined {
     return engineFor(this).stallLog(this.logDirectory)
+  }
+
+  /** Read whether the running Kiro takes documents in a prompt; only v3 does.
+   * @internal */
+  acceptsDocuments(): boolean {
+    return engineFor(this).scopedTools && this.embeddedContext
   }
 
   // -------------------------------------------------------------------------

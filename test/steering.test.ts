@@ -329,7 +329,7 @@ describe("mid-run steering", () => {
     expect(query(h)).toEqual([{ type: "text", text: "first\n\n---\n\nsecond\n\n---\n\nnext" }])
   })
 
-  for (const [text, mediaType] of [["look", "image/png"], ["", "text/plain"], ["read", "application/pdf"]]) {
+  for (const [text, mediaType] of [["look", "image/png"], ["", "text/plain"], ["read", "text/csv"]]) {
     test(`carries a non-text message and its successors: ${mediaType}, ${text || "file only"}`, async () => {
       const h = fixture(cwd)
       const message = fileUser(text, mediaType)

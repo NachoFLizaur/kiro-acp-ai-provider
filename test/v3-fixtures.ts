@@ -18,6 +18,13 @@ export const v3Initialize = {
   },
 }
 
+/** Let every fake Kiro v3 take documents, as the real one does, until the returned function is called. */
+export function acceptDocuments(): () => void {
+  const capabilities: Record<string, unknown> = v3Initialize.agentCapabilities
+  capabilities.promptCapabilities = { image: true, embeddedContext: true }
+  return () => { delete capabilities.promptCapabilities }
+}
+
 export function v3ConfigOptions(model = "model", effort = "medium") {
   return [{ id: "model", currentValue: model, options: [
     { value: "model", name: "Model", description: "A tool-capable model", _meta: { kiro: { hasEffort: true, effortLevels: ["low", "medium", "high"], defaultEffortLevel: "medium" } } },

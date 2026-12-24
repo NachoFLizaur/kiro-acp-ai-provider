@@ -12,6 +12,7 @@ import type {
   LanguageModelV3Usage,
   LanguageModelV3Prompt,
   SharedV3ProviderMetadata,
+  SharedV3Warning,
 } from "@ai-sdk/provider"
 import { appendFileSync, readFileSync, unlinkSync } from "node:fs"
 import { createHash, randomBytes } from "node:crypto"
@@ -69,6 +70,7 @@ import {
 import { clientEnvironment } from "./client-environment"
 import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type HistoryRange, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
+import { isPdf, refusedPdf, selectPdfs, unavailablePdf, type PdfPart, type PdfSelection } from "./pdf-documents"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { sumCredits } from "./kiro-quota"
 import { withConversationLocks } from "./conversation-lock"
@@ -663,7 +665,7 @@ function userMessages(prompt: LanguageModelV3Prompt, startIndex = 0) {
         ? { type: "image", data: toBase64Data(part.data), mimeType: normalizeMediaType(part.mediaType) }
         : { type: "text", text: `[File: ${part.mediaType}]` })
     return [{ index, text: parts.filter(part => part.type === "text").map(part => part.text ?? "").join("\n"),
-      textOnly: message.content.every(part => part.type === "text"), parts }]
+      textOnly: message.content.every(part => part.type === "text"), parts, content: message.content }]
   })
 }
 
@@ -697,8 +699,33 @@ function hasReplayableHistory(prompt: LanguageModelV3Prompt): boolean {
     message.role !== "system" && !queryIndexes.has(index) && !isToolMediaMessage(prompt, index))
 }
 
+function messageFiles(content: Extract<LanguageModelV3Message, { role: "user" }>["content"]) {
+  return content.flatMap(part => part.type === "file" ? [part] : [])
+}
+
+function queryFiles(prompt: LanguageModelV3Prompt, query = userQueryIndexes(prompt)) {
+  const indexes = new Set(query)
+  return prompt.flatMap((message, index) =>
+    message.role === "user" && indexes.has(index) ? messageFiles(message.content) : [])
+}
+
+/** What a new session needs besides the given PDFs: the user's own since the last finished answer. */
+function repeatedPdfs(prompt: LanguageModelV3Prompt, given: PdfPart[]): PdfPart[] {
+  const isUser = (index: number) => prompt[index].role === "user" && !isToolMediaMessage(prompt, index)
+  const last = prompt.findLastIndex((_, index) => isUser(index))
+  const start = prompt.findLastIndex((message, index) => index < last && message.role === "assistant" &&
+    !message.content.some(part => part.type === "tool-call"))
+  return queryFiles(prompt, [...prompt.keys()].filter(index => index > start && isUser(index)))
+    .filter(part => isPdf(part) && !given.includes(part))
+}
+
 // kiro-cli keeps assistant/tool history; only fresh user messages belong in the query.
-function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(prompt), carried = new Set<number>()): {
+function extractPrompt(
+  prompt: LanguageModelV3Prompt,
+  query = userQueryIndexes(prompt),
+  carried = new Set<number>(),
+  pdfTexts: PdfSelection["texts"] = new Map()
+): {
   systemPrompt: string | undefined
   userParts: ContentBlock[]
   userText: string
@@ -727,6 +754,8 @@ function extractPrompt(prompt: LanguageModelV3Prompt, query = userQueryIndexes(p
             data: toBase64Data(part.data),
             mimeType: normalizeMediaType(part.mediaType),
           })
+        } else if (pdfTexts.has(part)) {
+          parts.push({ type: "text", text: pdfTexts.get(part)! })
         } else if (part.type === "file" && carried.has(index)) {
           parts.push({ type: "text", text: `[File: ${part.mediaType}]` })
         }
@@ -769,7 +798,8 @@ export function formatConversationReplay(
   historyStart = 0,
   window: ReplayWindow = {},
   instructions = true,
-  missed?: { ranges: HistoryRange[]; rest: string; omitted?: boolean }
+  missed?: { ranges: HistoryRange[]; rest: string; omitted?: boolean },
+  pdfTexts: PdfSelection["texts"] = new Map()
 ): string {
   const systemParts: string[] = []
   const historyParts: ReplayEntry[] = []
@@ -832,6 +862,8 @@ export function formatConversationReplay(
           }
           if (part.type === "file" && isImageMediaType(part.mediaType)) {
             parts.push(`[Image: ${normalizeMediaType(part.mediaType)}]`)
+          } else if (part.type === "file" && isPdf(part)) {
+            parts.push(pdfTexts.get(part) ?? unavailablePdf(part))
           } else if (part.type === "file") {
             parts.push(`[File: ${part.mediaType}]`)
           }
@@ -901,6 +933,8 @@ export function formatConversationReplay(
             for (const block of output.value) {
               if (block.type === "text") {
                 chunks.push(block.text)
+              } else if (isPdf(block as PdfPart)) {
+                chunks.push(unavailablePdf(block as PdfPart))
               } else if (block.type === "image-data") {
                 chunks.push(`[Image: ${block.mediaType}]`)
               } else if (block.type === "file-data") {
@@ -970,6 +1004,10 @@ function fileResultText(output: { type: string; value: Array<{ type: string }> }
     const text = placeholders[index]
     return text === undefined ? part : { type: "text", text }
   }) })
+}
+
+function toolPdfNotes(parts: PdfPart[]): string[] {
+  return parts.filter(isPdf).map(part => refusedPdf(part, "PDFs from tools are not supported"))
 }
 
 function toolResultText(r: { result: string; content?: IPCContentBlock[] }): string {
@@ -1996,6 +2034,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const run = results.slice(runStart).filter((r) => !pendingToolCalls || pendingToolCalls.has(r.toolCallId))
         const marked = run.filter((r) => r.result === TOOL_MEDIA_RESULT_TEXT)
         const target = marked.length === 1 ? marked[0] : run[run.length - 1]
+        const notes = toolPdfNotes(messageFiles(message.content)).join("\n")
+        if (target && notes) {
+          target.result = `${notes}\n${target.result}`
+          if (target.content) target.content = [{ type: "text", text: notes }, ...target.content]
+        }
         if (target && mediaBlocks.length > 0) {
           target.content = [...(target.content ?? [{ type: "text", text: target.result }]), ...mediaBlocks]
         }
@@ -2034,7 +2077,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
 
         if (output.type === "content") {
-          const contentBlocks: IPCContentBlock[] = []
+          const notes = toolPdfNotes(output.value as PdfPart[])
+          const contentBlocks: IPCContentBlock[] = notes.map(text => ({ type: "text", text }))
           const textParts: string[] = []
 
           for (const contentPart of output.value) {
@@ -2097,7 +2141,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           results.push({
             toolCallId: part.toolCallId,
             toolName: part.toolName,
-            result: resultText,
+            result: [...notes, resultText].join("\n"),
             ...(hasImages ? { content: contentBlocks } : {}),
           })
           continue
@@ -3005,6 +3049,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     initialSettled?: PendingTurnState["settled"]
     recoverPrompt?: (error: unknown, partial?: string) => Promise<LanguageModelV3StreamResult | undefined>
     recoverAfterOutput?: boolean
+    warnings?: SharedV3Warning[]
     /** Calls whose results the caller already sent before this prompt. */
     handedOver?: string[]
     /** Called when tool calls are flushed to save/update pending turn state. */
@@ -3238,7 +3283,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const ensureStreamStarted = (): void => {
       if (streamStarted) return
       streamStarted = true
-      writePart({ type: "stream-start", warnings: [] })
+      writePart({ type: "stream-start", warnings: params.warnings ?? [] })
     }
 
     let bufferedToolCalls: PendingToolCall[] = []
@@ -3974,6 +4019,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           //   reported no session metadata at all, in which case it is the
           //   only key under `kiro`.
           const turnWallMs = Date.now() - promptStartedAt
+          if (params.warnings?.length) ensureStreamStarted()
           writePart({
             type: "finish",
             finishReason: mapStopReason(result.stopReason),
@@ -4311,7 +4357,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         ...carried.map(entry => entry.index).sort((a, b) => a - b),
         ...userQueryIndexes(options.prompt).filter(index => !deliveries.some(entry => entry.index === index)),
       ]
-      const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes)
+      const files = queryFiles(options.prompt, query)
+      const pdfs = this.selectPdfs(files, resultImages, model,
+        (created || reset) && hasReplayableHistory(options.prompt) ? repeatedPdfs(options.prompt, files) : [])
+      const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes, pdfs.texts)
       let deliversInstructions = false
       let promptBlocks: ContentBlock[]
 
@@ -4361,8 +4410,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         // Replay placeholders do not carry the current query's image bytes.
         const imageBlocks = userParts.filter((p) => p.type === "image")
         const compositeText = formatConversationReplay(options.prompt, query, historyStart,
-          { ...replayWindow, images: imageBlocks.length + resultImages.length }, instructed)
-        promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks, ...resultImages]
+          { ...replayWindow, images: imageBlocks.length + resultImages.length, documentChars: pdfs.replayChars },
+          instructed, undefined, pdfs.texts)
+        promptBlocks = [{ type: "text", text: compositeText }, ...imageBlocks, ...resultImages, ...pdfs.documents]
         deliversInstructions = !!systemPrompt && instructed
       } else {
         deliversInstructions = !!systemPrompt && this.client.needsInstructions(
@@ -4370,16 +4420,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           systemPrompt,
           { highWater: INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT },
         )
-        const hasImages = userParts.some((p) => p.type === "image")
+        const hasAttachments = pdfs.documents.length > 0 || userParts.some((p) => p.type === "image")
 
-        if (hasImages) {
+        if (hasAttachments) {
           // Mixed content: prepend a separate system block only when delivery is needed.
           promptBlocks = deliversInstructions
             ? [
                 { type: "text" as const, text: `<system_instructions>\n${systemPrompt}\n</system_instructions>` },
-                ...userParts
+                ...userParts,
+                ...pdfs.documents
               ]
-            : [...userParts]
+            : [...userParts, ...pdfs.documents]
         } else {
           // Text-only: keep kiro-cli's single-block format, omitting proven instructions.
           const compositeText = deliversInstructions
@@ -4396,7 +4447,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const images = promptBlocks.filter(block => block.type === "image").length
         const part = { ranges, rest, omitted: false }
         const context = formatConversationReplay(
-          options.prompt, query, ranges[0]!.start, { ...replayWindow, images }, false, part)
+          options.prompt, query, ranges[0]!.start,
+          { ...replayWindow, images, documentChars: pdfs.replayChars }, false, part, pdfs.texts)
         if (part.omitted) untold = ranges
         const [first, ...others] = promptBlocks
         told = context !== ""
@@ -4428,6 +4480,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         initialOutputCharCount: 0,
         streamSegment: 0,
         options,
+        warnings: pdfs.warnings,
         initialCarry: written && { ...written, events: written.events.filter(event => event.type === "update") },
         recoverPrompt: engineFor(this.client).scopedTools
           ? (error, partial) =>
@@ -4539,7 +4592,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       attachPromise(promptPromise)
 
       const bodyText = promptBlocks
-        .map((b) => b.type === "text" ? b.text : `[Image: ${b.mimeType}]`)
+        .map((b) => b.type === "text" ? b.text : b.resource ? `[File: ${b.resource.mimeType}]` : `[Image: ${b.mimeType}]`)
         .join("\n")
 
       return {
@@ -4551,6 +4604,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (created) await this.discardUnsentSession(session.sessionId, sessionAffinity)
       throw error
     }
+  }
+
+  /** The model that serves the turn decides, not the one that received the call. */
+  private selectPdfs(
+    files: ReturnType<typeof messageFiles>, images: ContentBlock[], model: KiroACPLanguageModel, again?: PdfPart[]
+  ): PdfSelection {
+    return selectPdfs(files.filter(isPdf), {
+      modelId: model.modelId,
+      engine: engineFor(this.client).id,
+      supported: this.client.acceptsDocuments?.() === true,
+      images: [...files.filter(file => isImageMediaType(file.mediaType)), ...images],
+    }, again)
   }
 
   // -------------------------------------------------------------------------
@@ -4853,6 +4918,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Use a `let` so savePendingTurn can reference followUpPromise
     // (assigned after client.prompt() call below)
     let followUpPromise!: Promise<{ stopReason: string }>
+    const pdfs = this.selectPdfs(midRun.flatMap(message => messageFiles(message.content)), imageBlocks, turn.model ?? this)
 
     const { readable, onUpdate, onToolCall, attachPromise } = this.createPromptStream({
       sessionId,
@@ -4864,6 +4930,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         ? (error, partial) => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, replayImages, partial)
         : undefined,
       handedOver: toolResults.map(result => result.toolCallId),
+      warnings: pdfs.warnings,
       recoverAfterOutput: engineFor(this.client).scopedTools,
       savePendingTurn: (state) => {
         this.pendingTurns.set(sessionId, {
@@ -4910,7 +4977,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const followUpBlocks: ContentBlock[] = [
       { type: "text", text: imageFollowUpText(finished) },
       ...imageBlocks,
-      ...midRun.flatMap(message => message.parts),
+      ...midRun.flatMap(({ parts, content }) => parts.map((part, index): ContentBlock => {
+        const text = pdfs.texts.get(content[index])
+        return text === undefined ? part : { type: "text", text }
+      })),
+      ...pdfs.documents,
     ]
 
     const wasSent = watchPromptSend(this.client, sessionId)
@@ -5015,6 +5086,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let usage: LanguageModelV3Usage = emptyUsage()
     let providerMetadata: SharedV3ProviderMetadata | undefined
     let failure: { error: unknown } | undefined
+    let warnings: SharedV3Warning[] = []
 
     // Mirror the stream's part-level provider metadata (credits dual
     // emission) onto the corresponding result content parts.
@@ -5047,6 +5119,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (done) break
 
       switch (value.type) {
+        case "stream-start":
+          warnings = value.warnings
+          break
+
         case "text-delta":
           textParts.push(value.delta)
           break
@@ -5111,7 +5187,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       finishReason,
       usage,
       ...(providerMetadata ? { providerMetadata } : {}),
-      warnings: [],
+      warnings,
       request: result.request,
       response: {
         headers: result.response?.headers,
