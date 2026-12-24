@@ -72,8 +72,8 @@ import { clientEnvironment } from "./client-environment"
 import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type HistoryRange, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import {
-  isKiroReply, isPdf, isPdfLink, newPdfTurn, pdfError, pdfRefusal, RECOVERY_EXHAUSTED, rejectPdfs, selectPdfs, sentPdfs,
-  unavailablePdf,
+  exceedsSession, isKiroReply, isPdf, isPdfLink, isRequestTooLarge, newPdfTurn, pdfError, pdfRefusal, RECOVERY_EXHAUSTED,
+  rejectPdfs, selectPdfs, sentPdfs, unavailablePdf,
   type PdfPart, type PdfSelection, type PdfTurn
 } from "./pdf-documents"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
@@ -1896,7 +1896,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     } catch (error) {
       if (!rejectPdfs(this.client, newPdfTurn(), error, this.client.getSessionMedia?.(session.sessionId))) throw error
       await retireSession(this.client, session.sessionId, { affinityId })
-      throw pdfError(error as KiroACPError, false)
+      throw pdfError(error as KiroACPError, "refused")
     } finally {
       this.cleanupAfterStream(session.sessionId, affinityId)
       // The summary may tell of any message, so nothing counts as missed until the next request.
@@ -4105,8 +4105,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           const waiting = this.pendingTurns.get(sessionId)
           // The replay without the refused PDFs is the last one, whatever Kiro answers to it.
           const exhausted = pdfs.step === "last" && pdfs.rejection !== err && isKiroReply(err) && !isKiroNotLoggedInError(err)
-          const rejected = engineFor(this.client).scopedTools &&
-            rejectPdfs(this.client, pdfs, err, this.client.getSessionMedia?.(sessionId))
+          const media = this.client.getSessionMedia?.(sessionId), { scopedTools } = engineFor(this.client)
+          const rejected = scopedTools && rejectPdfs(this.client, pdfs, err, media)
+          const tooLarge = scopedTools && !exhausted && isRequestTooLarge(pdfs, err, media)
           if (waiting?.promptAbort === promptAbort) this.rememberLostTurn(waiting, err)
           if (engineFor(this.client).scopedTools && streamClosed && waiting?.promptAbort === promptAbort &&
             !promptAbort.signal.aborted &&
@@ -4122,13 +4123,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
           // A stopped client closes its sessions, so an interrupted one loads again in the next process.
           const stopped = promptAbort.signal.aborted && !this.client.isRunning() && !hasLostProcess(this.client)
-          const recovers = !exhausted && !streamClosed && !!params.recoverPrompt && !promptAbort.signal.aborted &&
+          const recovers = !exhausted && !tooLarge && !streamClosed && !!params.recoverPrompt && !promptAbort.signal.aborted &&
             (err instanceof KiroModeError || params.recoverAfterOutput || !modelOutput)
           // A recovery retires the session itself, while it keeps the conversation busy.
           if (
             !recovers &&
             engineFor(this.client).scopedTools &&
-            (rejected || exhausted || modelOutput && !stopped && sessionNeedsRecovery(this.client, sessionId, err))
+            (rejected || exhausted || tooLarge || modelOutput && !stopped && sessionNeedsRecovery(this.client, sessionId, err))
           ) {
             await retireSession(this.client, sessionId, { affinityId })
           }
@@ -4213,8 +4214,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
 
           const error = buildStreamError(err, this.client.getCwd(), clientEnvironment(this.client))
-          writePart({ type: "error", error: isKiroReply(err) && !isKiroNotLoggedInError(error) &&
-            (exhausted || pdfs.rejection === err) ? pdfError(err, exhausted) : error })
+          const kind = tooLarge ? "too-large" : exhausted ? "last" : pdfs.rejection === err ? "refused" : undefined
+          writePart({ type: "error", error: kind && isKiroReply(err) && !isKiroNotLoggedInError(error) ? pdfError(err, kind) : error })
 
           removeAbortListener()
 
@@ -4443,10 +4444,20 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         hasReplayableHistory(options.prompt)
       // Only a replay shows unanswered results again.
       const again = hasHistory ? media : { images: [], documents: [] }, files = queryFiles(options.prompt, query)
-      const documents = [...files.filter(isPdf), ...again.documents]
+      const documents = [...files.filter(isPdf), ...again.documents], images = [...files.filter(isImageFile), ...again.images]
       const repeated = hasHistory && (created || reset) ? repeatedPdfs(options.prompt, documents, turnPdfs) : []
-      const pdfs = this.selectPdfs(
-        documents, [...files.filter(isImageFile), ...again.images], model, turnPdfs, repeated)
+      let pdfs = this.selectPdfs(documents, images, model, turnPdfs, repeated)
+      if (exceedsSession(this.client.getSessionMedia?.(session.sessionId), pdfs, images)) {
+        // Without its history in the request, a configured session would lose it in a new one.
+        if (this.config.sessionId && !hasReplayableHistory(options.prompt))
+          pdfs = this.selectPdfs(documents, images, model, turnPdfs, [], "this conversation has no room for more PDFs")
+        else {
+          for (const [hash, name] of pdfs.names) turnPdfs.sent.set(hash, name)
+          await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity })
+          this.steeringLedger.reset(steeringKey)
+          return await this.startFreshPrompt(options, true, undefined, recoveryBudget, recoveryMedia)
+        }
+      }
       const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes, pdfs.texts)
 
       if (hasHistory) {
@@ -4679,14 +4690,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   /** The model that serves the turn decides, not the one that received the call. */
   private selectPdfs(
-    parts: PdfPart[], images: Array<{ data?: unknown }>, model: KiroACPLanguageModel, turn: PdfTurn, again?: PdfPart[]
+    parts: PdfPart[], images: Array<{ data?: unknown }>, model: KiroACPLanguageModel, turn: PdfTurn,
+    again?: PdfPart[], full?: string
   ): PdfSelection {
     return selectPdfs(parts, {
       modelId: model.modelId,
       engine: engineFor(this.client).id,
       supported: this.client.acceptsDocuments?.() === true,
       images,
-      refusal: pdfRefusal(this.client, model.modelId, turn),
+      refusal: full ? () => full : pdfRefusal(this.client, model.modelId, turn),
     }, again)
   }
 
@@ -4985,8 +4997,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.pendingTurns.delete(sessionId)
     this.config.turns?.release(turn.promptAbort)
 
+    // A result can be cancelled while it is written, and messages sent meanwhile bring their own files.
+    const files = midRun.flatMap(message => messageFiles(message.content))
+    const images = [...imageBlocks, ...files.filter(isImageFile)]
+    const pdfs = files.length === 0 && documents.length === given.documents.length ? selected
+      : this.selectPdfs([...documents, ...files.filter(isPdf)], images, model, turn.pdfs)
+    const full = exceedsSession(this.client.getSessionMedia?.(sessionId), pdfs, images)
+
     // 5. Create a NEW prompt stream for the follow-up with images
-    if (engineFor(this.client).scopedTools && !this.client.sessionUsable(sessionId, "prompt")) {
+    if (engineFor(this.client).scopedTools && (full || !this.client.sessionUsable(sessionId, "prompt"))) {
       await retireSession(this.client, sessionId, { affinityId: turn.affinityId })
       this.steeringLedger.reset(steeringKey)
       const signal = anyAbortSignal(options.abortSignal, promptAbort.signal)
@@ -5007,10 +5026,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Use a `let` so savePendingTurn can reference followUpPromise
     // (assigned after client.prompt() call below)
     let followUpPromise!: Promise<{ stopReason: string }>
-    // A result can be cancelled while it is written, and messages sent meanwhile bring their own files.
-    const files = midRun.flatMap(message => messageFiles(message.content))
-    const pdfs = files.length === 0 && documents.length === given.documents.length ? selected
-      : this.selectPdfs([...documents, ...files.filter(isPdf)], [...imageBlocks, ...files.filter(isImageFile)], model, turn.pdfs)
 
     const { readable, onUpdate, onToolCall, attachPromise } = this.createPromptStream({
       sessionId,

@@ -37,7 +37,8 @@ export interface PdfSelection {
 
 const MAX_DOCUMENTS = 5
 const MAX_DOCUMENT_BYTES = 4_500_000
-const MAX_PROMPT_BASE64_CHARS = 26_000_000
+/** Kiro drops all documents when a request gets larger, so this bounds a prompt and also what its session holds. */
+const MAX_BASE64_CHARS = 26_000_000
 const MAX_NAME_CHARS = 120
 const UNKNOWN_PAGES = 10
 /** Models that get nothing of a PDF and do not say so. */
@@ -137,7 +138,7 @@ export function selectPdfs(
       if (refused) return refused
       const size = base64Length(bytes)
       const full = documents.length >= MAX_DOCUMENTS ? `a message can carry at most ${MAX_DOCUMENTS} PDFs`
-        : chars + size > MAX_PROMPT_BASE64_CHARS ? "the PDFs and images of this message are too large together" : undefined
+        : chars + size > MAX_BASE64_CHARS ? "the PDFs and images of this message are too large together" : undefined
       if (full && !again.includes(part)) return full
       if (full) { texts.set(part, unavailablePdf(part)); return }
       name = documentName(part, hash)
@@ -280,15 +281,34 @@ export function rejectPdfs(owner: object, turn: PdfTurn, error: unknown, media: 
   return true
 }
 
+/** Whether a prompt with these files needs a new session; one that never held a PDF is left alone. */
+export function exceedsSession(
+  media: SessionMedia | undefined, { documents }: PdfSelection, images: Array<{ data?: unknown }>
+): boolean {
+  if (!media || documents.length === 0 && (images.length === 0 || media.pdfChars === 0)) return false
+  const held = media.pdfChars + media.imageChars
+  const added = [...documents.map(({ resource }) => ({ data: resource!.blob })), ...images]
+  return held > 0 && added.reduce((sum, { data }) => sum + base64Length(data), held) > MAX_BASE64_CHARS
+}
+
+/** Kiro cannot take the whole request, which no other choice of PDFs of this turn would change. */
+export function isRequestTooLarge(turn: PdfTurn, error: unknown, media: SessionMedia | undefined): boolean {
+  return isKiroReply(error) && (turn.sent.size > 0 || !!media?.pdfChars) &&
+    /input is too long|CONTENT_LENGTH_EXCEEDS|(?:request|payload)(?: body| entity)? (?:is )?too large/i.test(error.message)
+}
+
 /** Whether Kiro itself answered with this error; the SDK's own errors have no RPC code. */
 export function isKiroReply(error: unknown): error is KiroACPError {
   return error instanceof KiroACPError && error.code !== undefined && error.code !== -1
 }
 
 /** Kiro's text can repeat the file, so errors about PDFs use only our own. */
-export function pdfError(error: KiroACPError, last: boolean): KiroACPError {
-  const errorType = (error.data as { errorType?: unknown } | undefined)?.errorType
-  const message = !last ? "Kiro refused a PDF of this conversation. Send the message again to go on without it."
+export function pdfError(error: KiroACPError, kind: "refused" | "last" | "too-large"): KiroACPError {
+  const last = kind === "last", errorType = (error.data as { errorType?: unknown } | undefined)?.errorType
+  // Hosts know the start of this message and compact the conversation themselves.
+  const message = kind === "too-large" ? "Input is too long for the selected model: this conversation with its PDFs " +
+      "does not fit into one request. Compact it or start a new session."
+    : !last ? "Kiro refused a PDF of this conversation. Send the message again to go on without it."
     : `Session recovery limit exceeded: ${readRejection(error) ? "Kiro rejected the request again without its PDFs"
       : "Kiro could not answer without the PDFs either. Send the message again."}`
   return new KiroACPError(message, error.code, {
