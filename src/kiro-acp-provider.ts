@@ -39,15 +39,20 @@ export interface KiroACPProviderSettings {
   /** Time limit for one tool call, in minutes (default: 45). */
   mcpTimeout?: number
   /**
-   * Stall watchdog: how long kiro-cli may stay silent during a turn before
-   * the turn counts as stalled, and whether to narrate the stall live.
+   * Stall watchdog: a turn counts as stalled when Kiro reports a problem with
+   * its request to the model, or after a silence that Kiro does not explain.
    *
-   * - `afterMs` (default `300_000`): silence threshold in ms; `0` disables
-   *   the watchdog entirely.
+   * - `afterMs` (default `300_000`): limit for unexplained silence in ms; `0`
+   *   disables the watchdog entirely, including Kiro's reports. v2 announces
+   *   that Kiro writes a tool call, which pauses the timer; on v3 a call that
+   *   takes longer than this to write still looks silent.
    * - `live` (default `"reasoning"`): `"reasoning"` streams a reasoning
-   *   fragment while the turn is stalled (`Kiro: no output for 300s - ...`,
-   *   refreshed every `afterMs`, closed with `output resumed after Ns`);
+   *   fragment while the turn is stalled (Kiro's report in the SDK's words or
+   *   `Kiro: no output for 300s - ...`, closed with `output resumed after Ns`);
    *   `"off"` streams nothing.
+   *
+   * v3's reports do not name their turn, so they are not shown while several
+   * turns of one kiro-cli process wait for the model.
    *
    * Whenever a turn stalled, its final `text-end`/`reasoning-end` carries
    * `providerMetadata.kiro.status = { stalledMs, hint? }` next to the

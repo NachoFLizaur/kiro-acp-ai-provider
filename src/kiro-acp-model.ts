@@ -264,15 +264,17 @@ interface SubClientEntry {
 }
 
 /**
- * Stall watchdog settings. A turn is "stalled" when kiro-cli has sent no
- * session/update for `afterMs`; notices attribute overload only with log evidence.
+ * Stall watchdog settings. A turn is "stalled" when Kiro reports a problem with
+ * its request to the model, or stays silent for `afterMs` without an explanation.
+ * Notices attribute overload only to Kiro's report or its log.
  *
  * @since 3.2.0
  */
 export interface KiroACPStallSettings {
   /**
-    * Silence (ms) after which a turn counts as stalled. Default: 300_000.
-   * `0` disables the watchdog: no live fragments, no `kiro.status` metadata.
+   * Unexplained silence (ms) after which a turn counts as stalled. Default: 300_000.
+   * `0` disables the watchdog, including Kiro's reports: no live fragments, no
+   * `kiro.status` metadata.
    */
   afterMs?: number
   /**
@@ -475,7 +477,7 @@ function creditsProviderMetadata(
 // Stall status
 // ---------------------------------------------------------------------------
 
-/** Default silence before a turn counts as stalled (ms). */
+/** Default unexplained silence before a turn counts as stalled (ms). */
 const STALL_AFTER_MS_DEFAULT = 300_000
 
 // Updates that end the silence after a `tool_call_chunk`.
