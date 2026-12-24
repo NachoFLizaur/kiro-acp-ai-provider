@@ -3036,6 +3036,7 @@ export class ACPClient {
       const sessionId = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined
       if (!sessionId) {
         this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
+        this.reportStall(msg.method, params)
         return
       }
       const event = engineFor(this).sessionEvent?.(msg.method, params)
@@ -3116,8 +3117,27 @@ export class ACPClient {
 
       default:
         this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
+        this.reportStall(msg.method, params, params.sessionId as string | undefined)
         break
     }
+  }
+
+  // Without a session id, only a turn that alone can have caused the message gets it.
+  // A session with an outstanding host call has no model request running.
+  private reportStall(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    const update = engineFor(this).stallUpdate?.(method, params)
+    if (!update) return
+    if (!sessionId) {
+      const waiting = [...this.promptTokens.keys()].filter(id => {
+        const path = this.sessionBridgePaths.get(id)
+        return !path || !this.ipcServer?.hasPendingLane?.(path)
+      })
+      const closing = [...this.pending.values()].some(request => request.method === "session/close")
+      if (waiting.length !== 1 || this.compactingSessions.size || closing) return
+      sessionId = waiting[0]!
+    }
+    const callback = this.promptCallbacks.get(sessionId)
+    if (callback) this.callHost("prompt onUpdate", () => callback(update))
   }
 
   /**

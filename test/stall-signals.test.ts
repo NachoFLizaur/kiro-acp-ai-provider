@@ -53,6 +53,7 @@ interface Prompt {
 function fixture(engine: Engine, stall?: KiroACPStallSettings) {
   const saved = { TMPDIR: process.env.TMPDIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR }
   const extensions: any[] = [], prompts: Prompt[] = [], turns: Array<{ parts: any[]; done: Promise<void> }> = []
+  const unanswered = new Set(["session/cancel", "_kiro/session/compact"])
   let updates = 0
   const h = v3Harness({ engine, onUpdate: () => { updates++ }, onExtension: (method, params) => {
     if (method === "_kiro/system/notify") extensions.push(params)
@@ -71,7 +72,7 @@ function fixture(engine: Engine, stall?: KiroACPStallSettings) {
         _meta: { kiro: { strictSessionLoad: true, logging: { logDir: h.cwd } } } } })
       return true
     }
-    if (message.method === "session/cancel" || message.method === "_kiro/session/compact") return true
+    if (unanswered.has(message.method)) return true
     if (message.method !== "session/prompt") return
     const session = message.params.sessionId
     let open = true
@@ -87,7 +88,11 @@ function fixture(engine: Engine, stall?: KiroACPStallSettings) {
       think: text => update("agent_thought_chunk", { content: { type: "text", text } }),
       call(id) {
         const args: string[] = proc.loaded.get(session)![0].args, path = args[args.indexOf("--tools") + 1]!
-        const file = JSON.parse(readFileSync(path, "utf8"))
+        const file = JSON.parse(readFileSync(path, "utf8")), { name: serverName } = proc.loaded.get(session)![0]
+        if (engine === "v3") {
+          void update("tool_call", { toolCallId: `kiro-${id}`, toolName: "echo", rawInput: {}, _meta: { kiro: { serverName } } })
+          void update("session_info_update", { _meta: { kiro: { kind: "context_usage" } } })
+        }
         const answer = fetch(`http://127.0.0.1:${file.ipcPort}/tool/pending`, {
           method: "POST", headers: { authorization: `Bearer ${file.ipcSecret}` },
           body: JSON.stringify({ callId: id, toolName: "echo", args: {}, laneId: path, ...(file.laneGeneration ? { laneGeneration: file.laneGeneration } : {}) }),
@@ -110,7 +115,7 @@ function fixture(engine: Engine, stall?: KiroACPStallSettings) {
     return turn
   }
   return {
-    ...h, timers, extensions, prompts, send,
+    ...h, timers, extensions, prompts, unanswered, send,
     async start(name = "chat", abortSignal?: AbortSignal) {
       const count = prompts.length + 1, turn = send([user(`${name} ${count}`)], name, abortSignal)
       await until(() => prompts.length === count)
@@ -384,10 +389,11 @@ test("the timer adds only new log evidence to a reported notice", async () => {
     "the model may be overloaded and kiro-cli is retrying.\noutput resumed (ModelOverloaded)"])
 })
 
-test("v2 attaches the log line to a reported stall", async () => {
-  const f = fixture("v2"), { prompt, parts } = await f.start()
-  logError(f, "v2")
-  await prompt.update("retry_warning", retry({ capacity: true }))
+for (const engine of ["v2", "v3"] as const) test(`${engine} attaches the log line to a reported stall`, async () => {
+  const f = fixture(engine), { prompt, parts } = await f.start()
+  logError(f, engine)
+  if (engine === "v2") await prompt.update("retry_warning", retry({ capacity: true }))
+  else await f.notify({ message: "The selected model is experiencing high load." })
   await Bun.sleep(50)
   await prompt.say("done")
   await f.finish()
@@ -407,4 +413,168 @@ test("a log line written after the report is read once when output resumes", asy
   await f.finish()
   expect(status(parts).reason).toBe("ModelOverloaded")
   expect(notices(parts)[0]).toEndWith("\noutput resumed")
+})
+
+const INTERRUPTED = "Kiro: the connection to the model was interrupted - trying again."
+const DELAYED = "Kiro: the request to the model is delayed."
+const V3_PAUSED = { level: "warning", message: "The model response paused unexpectedly. Waiting for it to resume…" }
+
+for (const [message, text] of [
+  [V3_PAUSED.message, PAUSED],
+  ["The connection to the model was interrupted. Retrying…", INTERRUPTED],
+  ["Claude Opus 4.6 is experiencing high load.", LOADED],
+  ["The selected model is experiencing high load.", LOADED],
+  ["Claude Opus 4.6 is experiencing high load and has been rate limited. Retrying may take longer; consider selecting another model.", LOADED],
+  ["The selected model is experiencing high load, rate limiting applied. Consider switching models.", LOADED],
+  ["Your organization’s gateway is limiting requests.", DELAYED],
+  ["Your organization’s gateway is limiting requests. Retrying in 5 seconds.", DELAYED],
+  ["Your organization’s gateway returned an error. Retrying in 1 minute.", DELAYED],
+  ["Too many requests, please wait. Retrying in 1 second.", DELAYED],
+  ["Any limit.\nSecond line. Retrying in 12 minutes.", DELAYED],
+] as const) test(`v3 shows "${message.slice(0, 70)}" in the only running turn`, async () => {
+  const f = fixture("v3"), { prompt, parts } = await f.start()
+  await prompt.say("before")
+  await f.notify({ level: "warning", message })
+  await prompt.say("after")
+  await f.finish()
+  expect(notices(parts)).toEqual([`${text}\noutput resumed`])
+  expect(status(parts).stalledMs).toBeGreaterThan(0)
+  expect(f.extensions).toEqual([{ level: "warning", message }])
+})
+
+test("v3 messages about anything else and malformed ones show nothing and leave the turn alone", async () => {
+  const f = fixture("v3", { afterMs: 50 }), { prompt, parts } = await f.start()
+  const mcp = (text: string) => `MCP server "x" failed to connect: ${text} Continuing without its tools; check the MCP Servers panel to retry.`
+  const messages: unknown[] = [
+    mcp("The connection to the model was interrupted. Retrying…"), mcp("Retrying in 5 seconds."), mcp(`\n${V3_PAUSED.message}\n`),
+    'MCP server "x" failed to connect: limit. Retrying in 5 seconds.', 'MCP server "x" failed to connect: x is experiencing high load.',
+    "MCP server x is still connecting. Continuing without its tools; check the MCP Servers panel.", "Model changed to Claude Opus 4.6.",
+    `${V3_PAUSED.message} `, `Note: ${V3_PAUSED.message}`, "Retrying in soon.", "", 1, null, undefined, { text: V3_PAUSED.message },
+    `${"x".repeat(1_000_000)} Retrying in 5 seconds.`,
+  ]
+  const armings = f.timers.armings()
+  for (const message of messages) await f.notify({ level: "warning", message })
+  for (const bad of [{ level: 1 }, { sessionId: 1 }, { sessionId: "unknown" }])
+    f.processes.at(-1)!.notify("_kiro/system/notify", { ...V3_PAUSED, ...bad })
+  for (const params of [null, [V3_PAUSED], V3_PAUSED.message]) f.processes.at(-1)!.notify("_kiro/system/notify", params)
+  f.processes.at(-1)!.notify("_kiro/other/notify", V3_PAUSED)
+  await f.notify({ message: "the last one" })
+  expect(f.timers.armings()).toBe(armings)
+  await f.finish()
+  expect(notices(parts)).toEqual([])
+  expect(status(parts)).toBeUndefined()
+  expect(parts.at(-1).finishReason.unified).toBe("stop")
+})
+
+type Fixture = ReturnType<typeof fixture>
+const calling = async (f: Fixture, name = "parent") => {
+  const turn = await f.start(name)
+  turn.prompt.call("held")
+  await turn.done
+  return turn
+}
+const compacting = async (f: Fixture) => {
+  const turn = await f.start("compacted")
+  turn.prompt.end()
+  await turn.done
+  void f.client.executeCommand(turn.prompt.session, "compact").catch(() => {})
+  await until(() => f.processes.at(-1)!.messages.some(message => message.method === "_kiro/session/compact"))
+  return turn
+}
+
+// Each case starts turns on one client; `shown` are those that get a message without a session id.
+const cases: Record<string, (f: Fixture) => Promise<{ turns: Array<{ parts: any[] }>; shown: number[] }>> = {
+  "two turns that wait for the model": async f => ({ turns: [await f.start("one"), await f.start("two")], shown: [] }),
+  "a turn that waits for a host tool beside a running one": async f => ({ turns: [await calling(f), await f.start("child")], shown: [1] }),
+  "a turn whose tool result was sent beside a running one": async f => {
+    const parent = await calling(f), child = await f.start("child")
+    const resumed = f.send([user("parent 1"), { role: "assistant", content: [{ type: "tool-call", toolCallId: "held", toolName: "echo", input: {} }] },
+      { role: "tool", content: [{ type: "tool-result", toolCallId: "held", toolName: "echo", output: { type: "text", value: "ok" } }] }], "parent")
+    await until(() => !f.client.getIPCServer()!.hasPendingCall("held"))
+    return { turns: [parent, child, resumed], shown: [] }
+  },
+  "a side question beside a running turn": async f => {
+    const running = await f.start(), side = f.send([user("chat 1"), assistant("so far"), user("side question")])
+    await until(() => f.prompts.length === 2)
+    return { turns: [running, side], shown: [] }
+  },
+  "a cancelled prompt without an answer beside a running one": async f => {
+    const abort = new AbortController(), cancelled = await f.start("one", abort.signal), running = await f.start("two")
+    abort.abort()
+    await until(() => f.processes.at(-1)!.messages.some(message => message.method === "session/cancel"))
+    return { turns: [cancelled, running], shown: [] }
+  },
+  "a cancelled prompt with an answer beside a running one": async f => {
+    const abort = new AbortController(), cancelled = await f.start("one", abort.signal), running = await f.start("two")
+    abort.abort()
+    cancelled.prompt.end("cancelled")
+    await cancelled.done
+    return { turns: [cancelled, running], shown: [1] }
+  },
+  "a compaction beside a running turn": async f => ({ turns: [await compacting(f), await f.start()], shown: [] }),
+  "a compaction alone": async f => ({ turns: [await compacting(f)], shown: [] }),
+  "a turn that waits for a host tool alone": async f => ({ turns: [await calling(f)], shown: [] }),
+  "a session that still closes beside a running turn": async f => {
+    const closed = await f.start("one"), running = await f.start("two")
+    await closed.prompt.say("partial")
+    f.unanswered.add("session/close")
+    void f.client.closeSession(closed.prompt.session).catch(() => {})
+    await until(() => f.processes.at(-1)!.messages.at(-1).method === "session/close")
+    f.unanswered.delete("session/close")
+    return { turns: [closed, running], shown: [] }
+  },
+  "a direct prompt beside a running turn": async f => {
+    const idle = await f.start("idle")
+    idle.prompt.end()
+    await idle.done
+    const running = await f.start()
+    void f.client.prompt({ sessionId: idle.prompt.session, prompt: [], onUpdate: () => {} }).catch(() => {})
+    await until(() => f.prompts.length === 3)
+    return { turns: [idle, running], shown: [] }
+  },
+}
+for (const [name, run] of Object.entries(cases)) test(`v3 attributes a message without a session id: ${name}`, async () => {
+  const f = fixture("v3"), { turns, shown } = await run(f)
+  await f.notify(V3_PAUSED)
+  await f.finish()
+  expect(turns.flatMap((turn, index) => notices(turn.parts).length ? [index] : [])).toEqual(shown)
+  expect(f.extensions).toEqual([V3_PAUSED])
+})
+
+for (const kind of ["say", "think", undefined] as const)
+  test(`a crash after a v3 report ${kind ? `and partial output (${kind}) ends the turn` : "without any output repeats the prompt"}`, async () => {
+    const f = fixture("v3"), { prompt, parts } = await f.start()
+    if (kind) await prompt[kind]("partial")
+    await f.notify(V3_PAUSED)
+    prompt.end = () => {}
+    f.processes.at(-1)!.exit(1)
+    if (!kind) await until(() => f.prompts.length === 2)
+    await f.finish()
+    expect(f.prompts).toHaveLength(kind ? 1 : 2)
+    expect(parts.some(part => part.type === "error")).toBe(!!kind)
+  })
+
+test("a v3 message with a session id goes to that turn only", async () => {
+  const f = fixture("v3"), one = await f.start("one"), two = await f.start("two")
+  await f.notify({ ...V3_PAUSED, sessionId: two.prompt.session })
+  await f.finish()
+  expect([one, two].map(turn => notices(turn.parts).length)).toEqual([0, 1])
+})
+
+test("v3 messages without any turn break nothing", async () => {
+  const f = fixture("v3"), first = await f.start()
+  await f.finish()
+  await f.notify(V3_PAUSED)
+  await f.notify({ ...V3_PAUSED, sessionId: first.prompt.session })
+  const { prompt, parts } = await f.start("next")
+  await prompt.say("answer")
+  await f.finish()
+  expect(parts.map(part => part.type)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "finish"])
+})
+
+test("v2 does not read v3's messages", async () => {
+  const f = fixture("v2"), { parts } = await f.start()
+  await f.notify(V3_PAUSED)
+  await f.finish()
+  expect(notices(parts)).toEqual([])
 })
