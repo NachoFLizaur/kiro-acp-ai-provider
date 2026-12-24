@@ -6144,7 +6144,7 @@ const STALL_AFTER_MS = 100
 /** Silence long enough for the watchdog to fire at least once, with margin. */
 const STALL_GAP_MS = 260
 
-const FIRST_NOTICE = "Kiro: no output for 0.1s - still waiting for output."
+const FIRST_NOTICE = /^Kiro: no output for \d+(\.\d)?s - still waiting for output\.$/
 
 const USER_TURN: LanguageModelV3Prompt = [{ role: "user", content: [{ type: "text", text: "hello" }] }]
 
@@ -6299,7 +6299,7 @@ describe("doStream() - stall watchdog", () => {
     const noticeDeltas = partsOfType(parts, "reasoning-delta")
       .filter((p) => p.id === "stall-0-1")
       .map((p) => p.delta)
-    expect(noticeDeltas[0]).toBe(FIRST_NOTICE)
+    expect(noticeDeltas[0]).toMatch(FIRST_NOTICE)
     expect(noticeDeltas.at(-1)).toMatch(RESUMED_LINE)
 
     const noticeEndIndex = parts.findIndex((p) => p.type === "reasoning-end" && p.id === "stall-0-1")
@@ -6334,7 +6334,7 @@ describe("doStream() - stall watchdog", () => {
     const deltas = partsOfType(parts, "reasoning-delta").map((p) => p.delta)
     const notices = deltas.filter((d) => d.includes("Kiro: no output for"))
     expect(notices).toHaveLength(1)
-    expect(notices[0]).toBe(FIRST_NOTICE)
+    expect(notices[0]).toMatch(FIRST_NOTICE)
     expect(deltas.at(-1)).toMatch(RESUMED_LINE)
   })
 
@@ -6583,7 +6583,7 @@ describe("doStream() - stall watchdog", () => {
     expect(types).not.toContain("text-start")
     expect(types).not.toContain("finish")
     const noticeDeltas = partsOfType(parts, "reasoning-delta").map((p) => p.delta)
-    expect(noticeDeltas[0]).toBe(FIRST_NOTICE)
+    expect(noticeDeltas[0]).toMatch(FIRST_NOTICE)
     expect(noticeDeltas.at(-1)).toMatch(TURN_ENDED_LINE)
 
     const noticeEnd = partsOfType(parts, "reasoning-end").find((p) => p.id === "stall-0-1")
@@ -7182,7 +7182,7 @@ describe("stall notice", () => {
         `${new Date().toISOString()} ERROR test: ServiceError { kind: ${reason}Error }\n`,
       )
     })
-    expect(noticeLines(parts)).toEqual(["Kiro: no output for 0.1s - still waiting for output."])
+    expect(noticeLines(parts)).toEqual([expect.stringMatching(FIRST_NOTICE)])
     const closed = partsOfType(parts, "reasoning-delta").map((part) => part.delta).join("")
     expect(closed).not.toContain("kiro-cli logged")
     expect(closed).not.toContain("may be overloaded")

@@ -44,8 +44,8 @@ export interface KiroACPProviderSettings {
    *
    * - `afterMs` (default `300_000`): limit for unexplained silence in ms; `0`
    *   disables the watchdog entirely, including Kiro's reports. v2 announces
-   *   that Kiro writes a tool call, which pauses the timer; on v3 a call that
-   *   takes longer than this to write still looks silent.
+   *   that Kiro writes a tool call, so the limit is then at least 10 minutes;
+   *   on v3 a call that takes longer than this to write still looks silent.
    * - `live` (default `"reasoning"`): `"reasoning"` streams a reasoning
    *   fragment while the turn is stalled (Kiro's report in the SDK's words or
    *   `Kiro: no output for 300s - ...`, closed with `output resumed after Ns`);

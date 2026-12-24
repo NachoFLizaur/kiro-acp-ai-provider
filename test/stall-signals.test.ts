@@ -3,36 +3,46 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "../src/kiro-acp-model"
 import { v2Engine } from "../src/kiro-engine"
-import { kiroChatLogPath } from "../src/kiro-log-hint"
+import { kiroChatLogPath, readStallHintDetail } from "../src/kiro-log-hint"
 import { affinity, assistant, echo, user, type Engine } from "./session-choice-fixture"
-import { until } from "./unread-calls-fixture"
 import { v3Harness, v3Initialize, type FakeACPProcess } from "./v3-fixtures"
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
-// Hold the watchdog's timers so that only the test fires them.
+// The clock of the tests stands still, so waits measure real time.
+async function until(predicate: () => boolean) {
+  for (const end = performance.now() + 4000; !predicate(); await Bun.sleep(1))
+    if (performance.now() > end) throw new Error("Condition was not reached")
+}
+
+// Hold the watchdog's timers and the clock, so that only the test fires and moves them.
 function holdStallTimers() {
-  const { setTimeout: realSet, clearTimeout: realClear } = globalThis
-  const armed = new Map<unknown, { delay: number; fire: () => void }>()
-  let armings = 0
+  const { setTimeout: realSet, clearTimeout: realClear } = globalThis, realNow = Date.now
+  const armed = new Map<unknown, { at: number; delay: number; fire: () => void }>()
+  let armings = 0, now = Date.now()
+  Date.now = () => now
   globalThis.setTimeout = ((fn: (...args: any[]) => void, delay: number, ...args: any[]) => {
     if (fn.name !== "onStallTick") return realSet(fn, delay, ...args)
     const handle = {}
     armings++
-    armed.set(handle, { delay, fire: fn })
+    armed.set(handle, { at: now + delay, delay, fire: fn })
     return handle
   }) as any
   globalThis.clearTimeout = ((handle: any) => { if (!armed.delete(handle)) realClear(handle) }) as any
-  cleanups.push(() => { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear })
+  cleanups.push(() => { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; Date.now = realNow })
   return {
     armings: () => armings,
     delays: () => [...armed.values()].map(timer => timer.delay),
-    async tick() {
-      await Bun.sleep(2) // A real timer never fires in the millisecond that armed it.
+    advance(ms: number) {
+      now += ms
+      for (const { at } of armed.values()) expect(now).toBeLessThan(at)
+    },
+    tick() {
       expect(armed.size).toBe(1)
       const [[handle, timer]] = [...armed]
       armed.delete(handle)
+      now = timer!.at
       timer!.fire()
     },
   }
@@ -60,12 +70,13 @@ function fixture(engine: Engine, stall?: KiroACPStallSettings) {
   } })
   process.env.TMPDIR = h.cwd
   delete process.env.XDG_RUNTIME_DIR
-  const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true), timers = holdStallTimers()
+  const ready = spyOn(h.client, "waitForSessionTools").mockResolvedValue(true)
   cleanups.push(async () => {
     ready.mockRestore()
     await h.dispose()
     for (const [name, value] of Object.entries(saved)) value === undefined ? delete process.env[name] : process.env[name] = value
   })
+  const timers = holdStallTimers()
   h.handle((message, proc: FakeACPProcess) => {
     if (message.method === "initialize" && engine === "v3") {
       proc.reply(message.id, { ...v3Initialize, agentCapabilities: { ...v3Initialize.agentCapabilities,
@@ -160,9 +171,9 @@ test("silence while Kiro writes a tool call is not a stall", async () => {
   ]
   for (const [kind, fields] of outputs) {
     await prompt.update("tool_call_chunk", chunk)
-    expect(f.timers.delays()).toEqual([])
+    expect(f.timers.delays()).toEqual([600_000])
     await prompt.update("session_info_update")
-    expect(f.timers.delays()).toEqual([])
+    expect(f.timers.delays()).toEqual([600_000])
     await prompt.update(kind, fields)
     expect(f.timers.delays()).toEqual([50])
   }
@@ -174,22 +185,50 @@ test("silence while Kiro writes a tool call is not a stall", async () => {
 test("the timer works again after the written tool call has its result", async () => {
   const f = fixture("v2", { afterMs: 50 }), first = await f.start()
   await first.prompt.update("tool_call_chunk", chunk)
-  expect(f.timers.delays()).toEqual([])
+  expect(f.timers.delays()).toEqual([600_000])
   first.prompt.call("write")
-  await until(() => f.timers.delays().length === 1)
+  await until(() => f.timers.delays()[0] === 50)
   await first.done
   const resumed = f.send([user("chat 1"), { role: "assistant", content: [{ type: "tool-call", toolCallId: "write", toolName: "echo", input: {} }] },
     { role: "tool", content: [{ type: "tool-result", toolCallId: "write", toolName: "echo", output: { type: "text", value: "ok" } }] }])
   await until(() => f.timers.delays().length === 1)
-  await f.timers.tick()
+  f.timers.tick()
   await first.prompt.say("done")
   await f.finish()
   expect(notices(resumed.parts)).toEqual(["Kiro: no output for 0.1s - still waiting for output.\noutput resumed"])
 })
 
+for (const [afterMs, limit] of [[50, 600_000], [700_000, 700_000]] as const)
+  test(`with afterMs ${afterMs}, silence while Kiro writes a tool call shows after ${limit / 1000} seconds`, async () => {
+    const f = fixture("v2", { afterMs }), { prompt, parts } = await f.start()
+    await prompt.update("tool_call_chunk", chunk)
+    const armings = f.timers.armings()
+    f.timers.advance(60_000)
+    await prompt.update("stream_stall_notice", { message: "Still working, model is thinking..." })
+    f.timers.advance(limit - 60_001)
+    expect(f.timers.armings()).toBe(armings)
+    f.timers.tick()
+    await prompt.say("done")
+    expect(f.timers.delays()).toEqual([afterMs])
+    await f.finish()
+    expect(notices(parts)).toEqual([`Kiro: no output for ${limit / 1000}s - still waiting for output.\noutput resumed`])
+    expect(status(parts)).toEqual({ stalledMs: limit })
+  })
+
+test("a housekeeping update restarts the long limit of a tool call being written", async () => {
+  const f = fixture("v2", { afterMs: 50 }), { prompt, parts } = await f.start()
+  await prompt.update("tool_call_chunk", chunk)
+  f.timers.advance(400_000)
+  await prompt.update("session_info_update")
+  f.timers.advance(599_999)
+  f.timers.tick()
+  await f.finish()
+  expect(notices(parts)).toEqual(["Kiro: no output for 600s - still waiting for output.\nturn ended without further output"])
+})
+
 test("a tool call that Kiro starts to write closes an open notice", async () => {
   const f = fixture("v2", { afterMs: 50 }), { prompt, parts } = await f.start()
-  await f.timers.tick()
+  f.timers.tick()
   await prompt.update("tool_call_chunk", chunk)
   await f.finish()
   expect(notices(parts)).toEqual(["Kiro: no output for 0.1s - still waiting for output.\noutput resumed"])
@@ -250,7 +289,7 @@ for (const [kind, fields] of [
 
 test("any update ends a notice of the timer", async () => {
   const f = fixture("v2", { afterMs: 50 }), { prompt, parts } = await f.start()
-  await f.timers.tick()
+  f.timers.tick()
   await prompt.update("session_info_update")
   await f.finish()
   expect(notices(parts)).toEqual(["Kiro: no output for 0.1s - still waiting for output.\noutput resumed"])
@@ -292,13 +331,11 @@ test("no report restarts the timer, and malformed and discard updates open no no
 })
 
 test("a report followed by output in the same millisecond still closes its block and counts", async () => {
-  const f = fixture("v2"), { prompt, parts } = await f.start(), now = spyOn(Date, "now").mockReturnValue(Date.now())
-  try {
-    await prompt.say("before")
-    await prompt.update("stream_stall_notice", { message: "" })
-    await prompt.say("after")
-    await f.finish()
-  } finally { now.mockRestore() }
+  const f = fixture("v2"), { prompt, parts } = await f.start()
+  await prompt.say("before")
+  await prompt.update("stream_stall_notice", { message: "" })
+  await prompt.say("after")
+  await f.finish()
   expect(notices(parts)).toEqual([`${PAUSED}\noutput resumed`])
   expect(status(parts)).toEqual({ stalledMs: 1 })
 })
@@ -307,6 +344,8 @@ test("only the status shows a report with live off, and nothing with afterMs 0",
   for (const stall of [{ live: "off" }, { afterMs: 0 }] as const) {
     const f = fixture("v2", stall), { prompt, parts } = await f.start()
     await prompt.update("stream_stall_notice", { message: "" })
+    await prompt.update("tool_call_chunk", chunk)
+    expect(f.timers.delays()).toEqual("live" in stall ? [600_000] : [])
     await prompt.say("done")
     await f.finish()
     expect(notices(parts)).toEqual([])
@@ -331,7 +370,7 @@ test("while Kiro writes a tool call, a pause or a malformed retry shows nothing"
   await prompt.update("stream_stall_notice", { message: "Still working, model is thinking..." })
   await prompt.update("retry_warning", retry({ attempt: "2" }))
   await prompt.update("stream_stall_notice", { message: "" })
-  expect(f.timers.delays()).toEqual([])
+  expect(f.timers.delays()).toEqual([600_000])
   await prompt.update("tool_call", { toolCallId: "write", title: "Write" })
   await f.finish()
   expect(notices(parts)).toEqual([])
@@ -373,16 +412,38 @@ function logError(f: ReturnType<typeof fixture>, engine: Engine) {
   appendFileSync(path, `${engine === "v2" ? `${time} ERROR ${message}` : JSON.stringify({ timestamp: time, level: "ERROR", message })}\n`)
 }
 
+// Wait for the log read that the SDK started last: reads of one file share their result.
+function logRead(f: ReturnType<typeof fixture>, engine: Engine) {
+  return engine === "v2" ? readStallHintDetail(0, kiroChatLogPath()) : readStallHintDetail(0, join(f.cwd, "kiro.log"), "jsonl")
+}
+
+for (const kind of ["retry_warning", "stream_discarded"] as const) test(`after ${kind} in a tool call the timer names the whole silence`, async () => {
+  const f = fixture("v2", { afterMs: 50_000 }), { prompt, parts } = await f.start()
+  await prompt.update("tool_call_chunk", chunk)
+  f.timers.advance(100_000)
+  if (kind === "retry_warning") {
+    logError(f, "v2")
+    await prompt.update(kind, retry({ capacity: true }))
+    await logRead(f, "v2")
+  } else await prompt.update(kind)
+  expect(f.timers.delays()).toEqual([50_000])
+  f.timers.tick()
+  await prompt.say("done")
+  await f.finish()
+  expect(notices(parts)[0]).toContain("Kiro: no output for 150s - ")
+  expect(status(parts).stalledMs).toBe(150_000)
+})
+
 test("the timer adds only new log evidence to a reported notice", async () => {
   const f = fixture("v2", { afterMs: 50_000 }), { prompt, parts } = await f.start()
   await prompt.update("stream_stall_notice", { message: "" })
   await Bun.sleep(20)
-  await f.timers.tick()
+  f.timers.tick()
   await Bun.sleep(20)
   logError(f, "v2")
-  await f.timers.tick()
+  f.timers.tick()
   await Bun.sleep(50)
-  await f.timers.tick()
+  f.timers.tick()
   await prompt.say("done")
   await f.finish()
   expect(notices(parts)).toEqual([`${PAUSED}\nKiro: no output for 150s - kiro-cli logged ModelOverloaded; ` +

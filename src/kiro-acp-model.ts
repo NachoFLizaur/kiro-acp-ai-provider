@@ -480,6 +480,9 @@ function creditsProviderMetadata(
 /** Default unexplained silence before a turn counts as stalled (ms). */
 const STALL_AFTER_MS_DEFAULT = 300_000
 
+// Shortest limit while v2 writes a tool call, which is silent for minutes when healthy.
+const TOOL_CALL_STALL_AFTER_MS = 600_000
+
 // Updates that end the silence after a `tool_call_chunk`.
 const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"])
 
@@ -3275,9 +3278,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Reads: session/update notifications and IPC tool calls, which count as
     // activity, and Kiro's reports about its model request, which do not. The
     // timer is armed when this stream is created (immediately before the
-    // prompt or tool results are sent), re-armed on every activity unless
-    // Kiro is writing a tool call, and stopped on every exit path: finish,
-    // cancel, error and tool-call flush. This stream owns its single handle.
+    // prompt or tool results are sent), re-armed on every activity, with a
+    // longer limit while Kiro writes a tool call, and stopped on every exit
+    // path: finish, cancel, error and tool-call flush.
     //
     // A stall window opens retroactively at the last activity time when Kiro
     // reports a problem or the timer fires. It closes at the next output,
@@ -3305,8 +3308,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let lastActivityAt = promptStartedAt
     /** Start of the open stall window, or null when output is flowing. */
     let stallWindowStart: number | null = null
-    /** Notices emitted for the open window (drives the interval wording). */
-    let stallNotices = 0
     /** Distinct id per narrated window so a resumed turn never re-opens a closed part. */
     let stallWindows = 0
     let stallFragmentId: string | null = null
@@ -3326,8 +3327,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const armStallTimer = (): void => {
       clearStallTimer()
-      if (!stallEnabled || streamClosed || writingToolCall) return
-      stallTimer = setTimeout(onStallTick, stallAfterMs)
+      if (!stallEnabled || streamClosed) return
+      const limit = writingToolCall ? Math.max(stallAfterMs, TOOL_CALL_STALL_AFTER_MS) : stallAfterMs
+      stallTimer = setTimeout(onStallTick, limit)
     }
 
     /**
@@ -3356,11 +3358,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
     }
 
-    const openStallWindow = (): void => {
-      if (stallWindowStart !== null) return
-      stallWindowStart = lastActivityAt
-      stallNotices = 0
-    }
+    const openStallWindow = (): number => stallWindowStart ??= lastActivityAt
 
     const writeStallNotice = (notice: string): void => {
       if (stallFragmentId !== null) {
@@ -3397,11 +3395,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       stallTimer = null
       if (streamClosed) return
 
-      openStallWindow()
-      stallNotices += 1
+      const windowStart = openStallWindow()
 
       if (stallLive === "reasoning") {
-        const silence = formatSeconds(stallNotices * stallAfterMs)
+        const silence = formatSeconds(Math.max(0, Date.now() - windowStart))
         const evidence = windowReason
         const notice =
           evidence === undefined
@@ -3427,7 +3424,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const windowMs = Math.max(1, now - stallWindowStart)
       stalledMs += windowMs
       stallWindowStart = null
-      stallNotices = 0
       noticeReason = undefined
       windowReason = undefined
       reportedNotice = undefined
