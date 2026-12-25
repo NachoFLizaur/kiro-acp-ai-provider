@@ -3396,7 +3396,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     const onStallTick = (): void => {
       stallTimer = null
-      if (streamClosed) return
+      if (streamClosed || promptAbort.signal.aborted) return
 
       const windowStart = openStallWindow()
 

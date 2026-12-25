@@ -414,6 +414,15 @@ test("a report after an aborted prompt opens no notice", async () => {
   expect(notices(parts)).toEqual([])
 })
 
+test("the timer opens no notice after an aborted prompt", async () => {
+  const f = fixture("v2", { afterMs: 50 }), abort = new AbortController(), { prompt, parts, done } = await f.start("chat", abort.signal)
+  abort.abort()
+  if (f.timers.delays().length) await f.timers.tick()
+  prompt.end("cancelled")
+  await done
+  expect(notices(parts)).toEqual([])
+})
+
 // Write one error line to the log of the engine that runs.
 function logError(f: ReturnType<typeof fixture>, engine: Engine) {
   const time = new Date().toISOString(), message = "ServiceError { kind: ModelOverloadedError }"
