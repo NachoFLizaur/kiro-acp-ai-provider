@@ -4130,7 +4130,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           if (
             !recovers &&
             engineFor(this.client).scopedTools &&
-            (rejected || exhausted || tooLarge || modelOutput && !stopped && sessionNeedsRecovery(this.client, sessionId, err))
+            (rejected || exhausted || tooLarge && this.heldMedia(sessionId, options.prompt) === undefined ||
+              modelOutput && !stopped && sessionNeedsRecovery(this.client, sessionId, err))
           ) {
             await retireSession(this.client, sessionId, { affinityId })
           }

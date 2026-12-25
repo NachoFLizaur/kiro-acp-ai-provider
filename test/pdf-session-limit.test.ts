@@ -312,6 +312,15 @@ for (const message of ["Input is too long for the selected model. (Request ID: x
     expect((await h.ask([...first, user("next")])).sent[0]!.session === got.sent[0]!.session).toBe(!held)
   }))
 
+for (const history of [true, false]) test(`too much text closes an explicit session only if the request has its history, history=${history}`, () => conversation(async h => {
+  const first = [say("read", pdf())], [{ session }] = (await h.ask(first)).sent as any
+  h.next((request, process) => process.error(request.id, -32000, "Input is too long for the selected model.", { errorType: "ValidationError" }))
+  const prompt = [...history ? [...first, answer] : [], user("more")], got = await h.ask(prompt)
+  expect(got.errors[0].message).toStartWith("Input is too long for the selected model")
+  h.next(reply)
+  expect((await h.ask(prompt)).sent[0]!.session === session).toBe(!history)
+}, { sessionId: "configured" }))
+
 test("a client survives the load of a session with 41 MB of documents", () => conversation(async h => {
   const blob = "A".repeat(5_870_000), lines = Array.from({ length: 7 }, () => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
     sessionId: "big", update: { sessionUpdate: "user_message_chunk", content: { type: "resource", resource: { uri: "attachment:///a.pdf", mimeType: "application/pdf", blob } } } } }) + "\n")
