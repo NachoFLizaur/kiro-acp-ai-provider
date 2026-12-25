@@ -18,6 +18,8 @@ export interface PdfTarget {
   /** Whether the running Kiro takes documents. */
   supported: boolean
   images: Array<{ data?: unknown }>
+  /** Base64 characters in a session that the PDFs have to share, because the conversation cannot leave it. */
+  held?: number
   /** Why Kiro refused the file with this hash before; an empty hash asks about the model. */
   refusal?(hash: string): string | undefined
 }
@@ -121,14 +123,14 @@ function pdfWarning(details: string): SharedV3Warning {
  * Those that a new session needs again come last, and one that no longer fits is only named.
  */
 export function selectPdfs(
-  parts: PdfPart[], { modelId, engine, supported, images, refusal }: PdfTarget, again: PdfPart[] = []
+  parts: PdfPart[], { modelId, engine, supported, images, held = 0, refusal }: PdfTarget, again: PdfPart[] = []
 ): PdfSelection {
   const texts = new Map<object, string>(), names = new Map<string, string>()
   const documents: ContentBlock[] = [], warnings: SharedV3Warning[] = []
   const blocked = !supported
     ? `${engine === "v2" ? "Kiro v2" : "this Kiro engine"} does not support PDFs`
     : BLIND_MODELS.has(modelId) ? blindReason(modelId) : refusal?.("")
-  let chars = parts.length + again.length > 0 ? images.reduce((sum, { data }) => sum + base64Length(data), 0) : 0
+  let chars = parts.length + again.length > 0 ? images.reduce((sum, { data }) => sum + base64Length(data), held) : 0
   let replayChars = 0
   const attach = (part: PdfPart, bytes: Buffer): string | undefined => {
     const hash = hashOf(bytes)
@@ -138,7 +140,8 @@ export function selectPdfs(
       if (refused) return refused
       const size = base64Length(bytes)
       const full = documents.length >= MAX_DOCUMENTS ? `a message can carry at most ${MAX_DOCUMENTS} PDFs`
-        : chars + size > MAX_BASE64_CHARS ? "the PDFs and images of this message are too large together" : undefined
+        : chars + size <= MAX_BASE64_CHARS ? undefined
+        : held > 0 ? "this conversation has no room for more PDFs" : "the PDFs and images of this message are too large together"
       if (full && !again.includes(part)) return full
       if (full) { texts.set(part, unavailablePdf(part)); return }
       name = documentName(part, hash)

@@ -727,16 +727,21 @@ function queryFiles(prompt: LanguageModelV3Prompt, query = userQueryIndexes(prom
     message.role === "user" && indexes.has(index) ? messageFiles(message.content) : [])
 }
 
+/** The last finished answer before the newest message of the user; what follows it is the open question. */
+function lastAnswer(prompt: LanguageModelV3Prompt): number {
+  const last = prompt.findLastIndex((message, index) => message.role === "user" && !isToolMediaMessage(prompt, index))
+  return prompt.findLastIndex((message, index) => index < last && message.role === "assistant" &&
+    !message.content.some(part => part.type === "tool-call"))
+}
+
 /** What a new session needs besides the given PDFs: the user's own since the last finished answer, then what the turn sent before. */
 function repeatedPdfs(prompt: LanguageModelV3Prompt, given: PdfPart[], turn: PdfTurn): PdfPart[] {
   const isUser = (index: number) => prompt[index].role === "user" && !isToolMediaMessage(prompt, index)
-  const last = prompt.findLastIndex((_, index) => isUser(index))
-  const start = prompt.findLastIndex((message, index) => index < last && message.role === "assistant" &&
-    !message.content.some(part => part.type === "tool-call"))
+  const start = lastAnswer(prompt)
   const filesOf = (from: number, to: number): PdfPart[] =>
     queryFiles(prompt, [...prompt.keys()].filter(index => index > from && index <= to && isUser(index)))
       .filter(part => isPdf(part) && !given.includes(part))
-  const own = filesOf(start, last)
+  const own = filesOf(start, prompt.length)
   return [...own, ...sentPdfs(turn, [...given, ...own], filesOf(-1, start).reverse())]
 }
 
@@ -4446,17 +4451,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const again = hasHistory ? media : { images: [], documents: [] }, files = queryFiles(options.prompt, query)
       const documents = [...files.filter(isPdf), ...again.documents], images = [...files.filter(isImageFile), ...again.images]
       const repeated = hasHistory && (created || reset) ? repeatedPdfs(options.prompt, documents, turnPdfs) : []
-      let pdfs = this.selectPdfs(documents, images, model, turnPdfs, repeated)
-      if (exceedsSession(this.client.getSessionMedia?.(session.sessionId), pdfs, images)) {
-        // Without its history in the request, a configured session would lose it in a new one.
-        if (this.config.sessionId && !hasReplayableHistory(options.prompt))
-          pdfs = this.selectPdfs(documents, images, model, turnPdfs, [], "this conversation has no room for more PDFs")
-        else {
-          for (const [hash, name] of pdfs.names) turnPdfs.sent.set(hash, name)
-          await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity })
-          this.steeringLedger.reset(steeringKey)
-          return await this.startFreshPrompt(options, true, undefined, recoveryBudget, recoveryMedia)
-        }
+      const held = this.heldMedia(session.sessionId, options.prompt)
+      const pdfs = this.selectPdfs(documents, images, model, turnPdfs, held, repeated)
+      if (held === undefined && exceedsSession(this.client.getSessionMedia?.(session.sessionId), pdfs, images)) {
+        for (const [hash, name] of pdfs.names) turnPdfs.sent.set(hash, name)
+        await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity })
+        this.steeringLedger.reset(steeringKey)
+        return await this.startFreshPrompt(options, true, undefined, recoveryBudget, recoveryMedia)
       }
       const { systemPrompt, userParts, userText } = extractPrompt(options.prompt, query, carriedIndexes, pdfs.texts)
 
@@ -4691,15 +4692,23 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   /** The model that serves the turn decides, not the one that received the call. */
   private selectPdfs(
     parts: PdfPart[], images: Array<{ data?: unknown }>, model: KiroACPLanguageModel, turn: PdfTurn,
-    again?: PdfPart[], full?: string
+    held?: number, again?: PdfPart[]
   ): PdfSelection {
     return selectPdfs(parts, {
       modelId: model.modelId,
       engine: engineFor(this.client).id,
       supported: this.client.acceptsDocuments?.() === true,
       images,
-      refusal: full ? () => full : pdfRefusal(this.client, model.modelId, turn),
+      held,
+      refusal: pdfRefusal(this.client, model.modelId, turn),
     }, again)
+  }
+
+  /** What a configured session holds when the request has no history before the open question, which a new session would lose. */
+  private heldMedia(sessionId: string, prompt: LanguageModelV3Prompt): number | undefined {
+    if (!this.config.sessionId || lastAnswer(prompt) >= 0) return
+    const media = this.client.getSessionMedia?.(sessionId)
+    return media ? media.pdfChars + media.imageChars : 0
   }
 
   private noteSentPdfs(sessionId: string, turn: PdfTurn, { names }: PdfSelection, model: KiroACPLanguageModel): void {
@@ -4846,7 +4855,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       .filter((r) => !this.client.getIPCServer()?.hasRetiredCall(r.toolCallId))
 
     const model = turn.model ?? this, given = resultMedia(toolResults)
-    const selected = this.selectPdfs(given.documents, given.images, model, turn.pdfs)
+    const held = this.heldMedia(sessionId, options.prompt)
+    const selected = this.selectPdfs(given.documents, given.images, model, turn.pdfs, held)
     // Check if any tool results contain images, or PDFs that can be sent
     const hasMedia = selected.documents.length > 0 || toolResults.some(r => r.content?.some(b => b.type === "image"))
     const midRun = midRunUserMessages(options.prompt)
@@ -5001,8 +5011,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const files = midRun.flatMap(message => messageFiles(message.content))
     const images = [...imageBlocks, ...files.filter(isImageFile)]
     const pdfs = files.length === 0 && documents.length === given.documents.length ? selected
-      : this.selectPdfs([...documents, ...files.filter(isPdf)], images, model, turn.pdfs)
-    const full = exceedsSession(this.client.getSessionMedia?.(sessionId), pdfs, images)
+      : this.selectPdfs([...documents, ...files.filter(isPdf)], images, model, turn.pdfs, held)
+    const full = held === undefined && exceedsSession(this.client.getSessionMedia?.(sessionId), pdfs, images)
 
     // 5. Create a NEW prompt stream for the follow-up with images
     if (engineFor(this.client).scopedTools && (full || !this.client.sessionUsable(sessionId, "prompt"))) {

@@ -125,6 +125,74 @@ test("an explicit session whose history only Kiro has is not given up for a PDF"
   expect(got.warnings).toEqual([{ type: "unsupported", feature: "PDF input", details: `The PDF "one.pdf" was not sent to the model: ${reason}.` }])
 }, { sessionId: "explicit" }))
 
+const noRoom = "this conversation has no room for more PDFs"
+const toolFile = (id: string, ...beside: any[]) => ({ type: "content", value: [text("done"), ...beside,
+  { type: "file-data", mediaType: "application/pdf", filename: `${id}.pdf`, data: bytes(id).toString("base64") }] })
+const note = (id: string) => `The PDF "${id}.pdf" was not delivered to you: ${noRoom}. Tell the user that you can't read it, and why.`
+const warned = (...names: string[]) => names.map(id => ({ type: "unsupported", feature: "PDF input", details: `The PDF "${id}.pdf" was not sent to the model: ${noRoom}.` }))
+
+/** A tool turn in a configured session that already holds this much; the request has only the given messages before it. */
+async function explicitTurn(earlier: any[], held: number, run: (h: Awaited<ReturnType<typeof heldCallsFixture>>, send: (...rest: any[]) => Promise<any>) => Promise<void>) {
+  const h = await heldCallsFixture("v3", ["call"])
+  Reflect.get(h.model, "config").sessionId = "explicit"
+  h.next(reply)
+  try {
+    await h.send([...earlier, user("task")], { headers: {} })
+    expect(h.prompts[0].sessionId).toBe("explicit")
+    fill(h.client, "explicit", held)
+    await run(h, (...rest) => h.send([...earlier, user("task"), calls("call"), ...rest], { headers: {} }))
+  } finally { await h.dispose() }
+}
+
+test("a tool's PDF does not cost an explicit session the history that only Kiro has, and the turn goes on", () => explicitTurn([], LIMIT, async (h, send) => {
+  const resumed = send(results({ call: toolFile("tool") })), response = await h.responses.get("call")
+  h.settle()
+  const { parts } = await resumed
+  expect(response).toEqual({ status: "success", result: `${note("tool")}\ndone` })
+  expect(h.prompts).toHaveLength(1)
+  expect(h.cancelled).toEqual([])
+  expect(warnings(parts)).toEqual(warned("tool"))
+}))
+
+for (const steered of [false, true]) test(`the images of a tool still reach a full explicit session, new user file=${steered}`, () => explicitTurn([], LIMIT, async (h, send) => {
+  const { parts } = await send(results({ call: toolFile("tool", PNG) }), ...steered ? [say("also", pdf("more"))] : [])
+  expect(h.prompts.map(({ sessionId, prompt }) => [sessionId, ids(prompt)])).toEqual([["explicit", []], ["explicit", []]])
+  expect(h.prompts[1].prompt.filter((block: any) => block.type === "image")).toHaveLength(1)
+  expect(shown(h.prompts[1].prompt)).toContain(note("tool"))
+  expect(warnings(parts)).toEqual(warned("tool", ...steered ? ["more"] : []))
+}))
+
+test("a new image does not cost a full explicit session its history either", () => conversation(async h => {
+  await h.ask([user("hello")], {})
+  fill(h.client, "explicit", LIMIT)
+  const got = await h.ask([say("look", png)], {})
+  expect(got.sent.map(({ session, prompt }) => [session, prompt.length])).toEqual([["explicit", 2]])
+}, { sessionId: "explicit" }))
+
+test("an explicit session takes the PDFs it has room for", () => explicitTurn([], LIMIT - bytes("tool").toString("base64").length, async (h, send) => {
+  await send(results({ call: toolFile("tool") }), say("also", pdf("more")))
+  expect(h.prompts.map(({ sessionId, prompt }) => [sessionId, ids(prompt)])).toEqual([["explicit", []], ["explicit", [docName("tool")]]])
+  expect(shown(h.prompts[1].prompt)).toContain(note("more"))
+}))
+
+for (const inside of [true, false]) test(`a late PDF does not cost an explicit session its history, inside the result=${inside}`, () => explicitTurn([], LIMIT, async (h, send) => {
+  h.settle(); await Bun.sleep(5)
+  const { parts } = await send(...inside ? [results({ call: toolFile("tool") })]
+    : [results({ call: { type: "text", value: "done" } }), say("Attached media from tool result:", pdf("tool"))])
+  expect(h.prompts.map(({ sessionId, prompt }) => [sessionId, ids(prompt)])).toEqual([["explicit", []], ["explicit", []]])
+  expect(shown(h.prompts[1].prompt)).toContain(note("tool"))
+  expect(warnings(parts)).toEqual(warned("tool"))
+}))
+
+test("an explicit session with its history in the request still moves for a tool's PDF", () => explicitTurn([user("hello"), answer], LIMIT, async (h, send) => {
+  const { parts } = await send(results({ call: toolFile("tool") }))
+  expect(h.prompts).toHaveLength(2)
+  expect(h.prompts[1].sessionId).not.toBe("explicit")
+  expect(ids(h.prompts[1].prompt)).toEqual([docName("tool")])
+  expect(shown(h.prompts[1].prompt)).toContain("User: hello")
+  expect(warnings(parts)).toEqual([])
+}))
+
 for (const steered of [false, true]) test(`a PDF of a tool that would pass the limit goes to a new session, new user file=${steered}`, async () => {
   const h = await heldCallsFixture("v3", ["call"])
   h.next(reply)
