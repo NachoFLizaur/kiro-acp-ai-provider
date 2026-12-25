@@ -121,6 +121,14 @@ test("a model without PDF input is asked once and another one still gets the fil
   expect(switched.sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("one")]])
 }, { modelId: "kimi" }))
 
+test("a model without PDF input gets none of the files that were left over either", () => conversation(async h => {
+  h.failures.push(noModel)
+  const names = ["one", "two", "three", "four", "five", "six"], got = await h.ask([say("read", ...names.map(pdf))])
+  expect(got.errors).toEqual([])
+  expect(got.sent.map(({ prompt }) => ids(prompt).length)).toEqual([5, 0])
+  expect(got.warnings).toEqual(names.map(name => warning("the model kimi cannot read PDFs", `${name}.pdf`)))
+}, { modelId: "kimi" }))
+
 const fileType = (id: string) => document(`Unsupported file type: '${docName(id)}'. Supported: PDF, DOCX, TXT ${requestId}`)
 test("a file type that a model refuses keeps only the named file from it", () => conversation(async h => {
   const reason = "the model kimi cannot read PDFs"
@@ -327,6 +335,41 @@ for (const [name, failure, note] of [
   if (files) expect((await h.ask([...first, answer, say("more", pdf()), answer, say("again", pdf())])).sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("one")]])
 }))
 
+test("the reason for an older PDF is not lost when Kiro then rejects a new one", () => conversation(async h => {
+  const first = [say("read", pdf("old"))]
+  await h.ask(first)
+  h.failures.push(size("old"), size("new"))
+  const got = await h.ask([...first, answer, say("and this", pdf("new"))])
+  expect(got.errors).toEqual([])
+  expect(got.sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("new")], [docName("new")], []])
+  expect(shown(got.sent[2]!.prompt)).toContain(`The earlier PDF "${docName("old")}" in this conversation can no longer be read`)
+  expect(got.warnings.map(({ details }: any) => details)).toEqual([expect.stringContaining('"new.pdf"'), expect.stringContaining(docName("old"))])
+  expect(shown((await h.ask([...first, answer, say("and this", pdf("new")), answer, user("more")])).sent[0]!.prompt)).toBe("more")
+}))
+
+test("a model that cannot read PDFs does not speak for another one in the same turn", () => {
+  const turn = Object.assign(newPdfTurn(), { modelId: "kimi", sent: new Map([["hash", "one"]]) })
+  expect(rejectPdfs(turn, new KiroACPError(noModel[0], -32000, { errorType: noModel[1] }), undefined)).toBe(true)
+  for (const hash of ["", "hash"]) {
+    expect(pdfRefusal({}, "kimi", turn)(hash)).toBe("the model kimi cannot read PDFs")
+    expect(pdfRefusal({}, "claude-haiku-5.5", turn)(hash)).toBeUndefined()
+  }
+})
+
+test("a damaged file stays out for every model of the turn", () => {
+  const turn = Object.assign(newPdfTurn(), { modelId: "model", sent: new Map([["hash", "one"]]) })
+  expect(rejectPdfs(turn, new KiroACPError(malformed[0], -32000, { errorType: malformed[1] }), undefined)).toBe(true)
+  for (const model of ["model", "claude-haiku-5.5"]) expect(pdfRefusal({}, model, turn)("hash")).toContain("the file may be damaged")
+})
+
+test("the reason for an older PDF ends with Kiro's output", () => {
+  const turn = Object.assign(newPdfTurn(), { modelId: "model", earlier: true })
+  expect(rejectPdfs(turn, new KiroACPError(size("old")[0], -32000, { errorType: size("old")[1] }), { pdfChars: 1, imageChars: 0, loaded: false })).toBe(true)
+  expect(turn.note?.text).toContain(docName("old"))
+  notePdfAnswer({}, turn)
+  expect(turn.note).toBeUndefined()
+})
+
 test("a rejection after output is shown in own words and the next message works", () => conversation(async h => {
   h.failures.push((message, process) => {
     process.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { text: "partial" } } })
@@ -334,7 +377,7 @@ test("a rejection after output is shown in own words and the next message works"
   })
   const first = [say("read", pdf())], got = await h.ask(first)
   expect(got.sent).toHaveLength(1)
-  expect(got.errors[0].message).toBe("Kiro refused a PDF of this conversation. Send the message again to go on without it.")
+  expect(got.errors[0].message).toBe("Kiro refused a PDF of this conversation. Send the message again. If it fails again, remove the message with the PDF or start a new session.")
   expect(got.errors[0].data).toEqual({ errorType: "DocumentValidationError" })
   const next = await h.ask([...first, answer, user("next")])
   expect(next.errors).toEqual([])
@@ -523,7 +566,7 @@ test("injected context in a broken session fails in own words, and the next try 
   for await (const _ of (await model.doStream({ prompt: [say("read", pdf())], headers, tools })).stream) {}
   h.failures.push(size())
   const error = await model.injectContext("summary").catch(error => error)
-  expect(error.message).toBe("Kiro refused a PDF of this conversation. Send the message again to go on without it.")
+  expect(error.message).toBe("Kiro refused a PDF of this conversation. Send the message again. If it fails again, remove the message with the PDF or start a new session.")
   await model.injectContext("summary")
   expect(new Set(h.sent.map(({ session }) => session)).size).toBe(2)
   h.failures.push(overload)

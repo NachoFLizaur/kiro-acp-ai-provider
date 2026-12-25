@@ -315,10 +315,14 @@ for (const message of ["Input is too long for the selected model. (Request ID: x
 for (const history of [true, false]) test(`too much text closes an explicit session only if the request has its history, history=${history}`, () => conversation(async h => {
   const first = [say("read", pdf())], [{ session }] = (await h.ask(first)).sent as any
   h.next((request, process) => process.error(request.id, -32000, "Input is too long for the selected model.", { errorType: "ValidationError" }))
-  const prompt = [...history ? [...first, answer] : [], user("more")], got = await h.ask(prompt)
+  const prompt = [...history ? [...first, answer] : [], user("more")], extra = history ? headers : {}, got = await h.ask(prompt, extra)
   expect(got.errors[0].message).toStartWith("Input is too long for the selected model")
   h.next(reply)
-  expect((await h.ask(prompt)).sent[0]!.session === session).toBe(!history)
+  const next = await h.ask(prompt, extra)
+  expect(next.errors).toEqual([])
+  expect(next.sent).toHaveLength(1)
+  expect(next.sent[0]!.session === session).toBe(!history)
+  if (!history) expect(next.sent[0]!.prompt).toEqual([text("more")])
 }, { sessionId: "configured" }))
 
 test("a client survives the load of a session with 41 MB of documents", () => conversation(async h => {

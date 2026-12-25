@@ -4533,7 +4533,6 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       }
 
       const { note } = turnPdfs
-      turnPdfs.note = undefined
       if (note) promptBlocks.push({ type: "text", text: note.text })
 
       const sessionId = session.sessionId

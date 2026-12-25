@@ -186,7 +186,7 @@ export interface PdfTurn {
   refused: Map<string, string>
   /** Refusals to remember for later turns once a replay without the files has worked. */
   candidates: Map<string, string>
-  /** What the next prompt says about PDFs of earlier messages. */
+  /** What a replay says about PDFs of earlier messages, until Kiro gives output. */
   note?: { text: string; warning: SharedV3Warning }
   rejection?: unknown
 }
@@ -222,14 +222,17 @@ export function sentPdfs(turn: PdfTurn, given: PdfPart[], older: PdfPart[]): Pdf
 }
 
 export function pdfRefusal(owner: object, modelId: string, turn: PdfTurn): (hash: string) => string | undefined {
-  return hash => turn.refused.get(hash) ?? marks.get(owner)?.get(`${modelId}\0${hash}`) ??
-    (hash && turn.rejections >= MAX_REJECTIONS ? "Kiro rejected several PDFs of this message" : undefined)
+  return hash => {
+    const key = `${modelId}\0${hash}`
+    return turn.refused.get(hash) ?? turn.refused.get(key) ?? marks.get(owner)?.get(key) ??
+      (hash && turn.rejections >= MAX_REJECTIONS ? "Kiro rejected several PDFs of this message" : undefined)
+  }
 }
 
 /** Output shows that the replay worked without the files it left out, and the turn goes on as before. */
 export function notePdfAnswer(owner: object, turn: PdfTurn): void {
   turn.unproven.clear()
-  Object.assign(turn, { rejections: 0, final: false })
+  Object.assign(turn, { rejections: 0, final: false, note: undefined })
   if (turn.candidates.size === 0) return
   const known = marks.get(owner) ?? new Map<string, string>()
   marks.set(owner, known)
@@ -283,7 +286,8 @@ export function rejectPdfs(turn: PdfTurn, error: unknown, media: SessionMedia | 
   const lasting = modelId === "auto" ? [] : found.cause === "model" ? [""] : named !== undefined ? [named] : certain ? files : []
   const cause = byModel ? blindReason(modelId) : found.reason
   const reason = lasting.length > 0 && !byModel ? `${cause}; sending the same file again will not help` : cause
-  for (const hash of files) turn.refused.set(hash, reason)
+  // Another model that takes over the turn may read what this one cannot.
+  for (const hash of byModel ? [...files, ...lasting] : files) turn.refused.set(byModel ? `${modelId}\0${hash}` : hash, reason)
   for (const hash of lasting) turn.candidates.set(`${modelId}\0${hash}`, reason)
   if (files.length > 0 && !older) return true
   const subject = found.name ? `The earlier PDF "${found.name}"` : "An earlier PDF"
@@ -322,7 +326,8 @@ export function pdfError(error: KiroACPError, kind: "refused" | "last" | "too-la
   // Hosts know the start of this message and compact the conversation themselves.
   const message = kind === "too-large" ? "Input is too long for the selected model: this conversation with its PDFs " +
       "does not fit into one request. Compact it or start a new session."
-    : !last ? "Kiro refused a PDF of this conversation. Send the message again to go on without it."
+    : !last ? "Kiro refused a PDF of this conversation. Send the message again. If it fails again, remove the message " +
+      "with the PDF or start a new session."
     : `Session recovery limit exceeded: ${readRejection(error) ? "Kiro rejected the request again without its PDFs"
       : "Kiro could not answer without the PDFs either. Send the message again."}`
   return new KiroACPError(message, error.code, {
