@@ -8,6 +8,32 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file was introduced after 3.1.0 was published; the 3.1.0 entry below is
 retroactive and earlier releases are recorded by their git tags only.
 
+## [4.1.0] - 2026-12-25
+
+### Added
+
+- PDFs in user messages and tool results go to Kiro on v3. If one can't be sent, the
+  model gets the reason as text and the caller a warning. Limits: 4.5 MB per PDF, 5 per
+  message, and about 19 MB of PDFs and images per message and per session.
+- If Kiro rejects a PDF, the turn goes on in a new session without it.
+- The stall notice appears as soon as Kiro reports a pause, a retry or a delay
+  (NachoFLizaur/opencode-kiro#9).
+
+### Changed
+
+- `stall.afterMs` is 300 seconds by default instead of 10, and only covers silence that
+  Kiro doesn't explain. While v2 writes a tool call it's at least 10 minutes.
+- The exported type `ContentBlock` also allows `type: "resource"`.
+
+### Fixed
+
+- The stall notice no longer appears while Kiro writes a long tool call. On v3 that holds
+  for calls of up to 300 seconds.
+- A v3 crash during an answer no longer sends the prompt again when a stall notice was
+  shown.
+- A tool result that contains only a file no longer reaches the model as base64 text.
+- A very large `stall.afterMs` no longer shows the notice at once.
+
 ## [4.0.1] - 2026-12-23
 
 ### Fixed
@@ -293,6 +319,7 @@ These issues are pre-existing, with fixes planned for the next release:
 See the [v3.0.0 tag](https://github.com/NachoFLizaur/kiro-acp-ai-provider/releases/tag/v3.0.0)
 and its commit history for the changes in this release.
 
+[4.1.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.2...v4.0.0
 [3.3.2]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.1...v3.3.2
