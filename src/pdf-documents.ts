@@ -120,7 +120,7 @@ function pdfWarning(details: string): SharedV3Warning {
 
 /**
  * Decide once per send which PDFs go along; the others become a text for the model and a warning for the caller.
- * Those that a new session needs again come last, and one that no longer fits is only named.
+ * Older ones that a new session gets again come last, and one that no longer fits is only named.
  */
 export function selectPdfs(
   parts: PdfPart[], { modelId, engine, supported, images, held = 0, refusal }: PdfTarget, again: PdfPart[] = []

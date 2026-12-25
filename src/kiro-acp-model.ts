@@ -734,15 +734,10 @@ function lastAnswer(prompt: LanguageModelV3Prompt): number {
     !message.content.some(part => part.type === "tool-call"))
 }
 
-/** What a new session needs besides the given PDFs: the user's own since the last finished answer, then what the turn sent before. */
-function repeatedPdfs(prompt: LanguageModelV3Prompt, given: PdfPart[], turn: PdfTurn): PdfPart[] {
-  const isUser = (index: number) => prompt[index].role === "user" && !isToolMediaMessage(prompt, index)
-  const start = lastAnswer(prompt)
-  const filesOf = (from: number, to: number): PdfPart[] =>
-    queryFiles(prompt, [...prompt.keys()].filter(index => index > from && index <= to && isUser(index)))
-      .filter(part => isPdf(part) && !given.includes(part))
-  const own = filesOf(start, prompt.length)
-  return [...own, ...sentPdfs(turn, [...given, ...own], filesOf(-1, start).reverse())]
+/** PDFs that the user sent in the messages between two positions. */
+function userPdfs(prompt: LanguageModelV3Prompt, start: number, end = prompt.length): PdfPart[] {
+  const indexes = [...prompt.keys()].slice(start, end).filter(index => !isToolMediaMessage(prompt, index))
+  return queryFiles(prompt, indexes).filter(isPdf)
 }
 
 // kiro-cli keeps assistant/tool history; only fresh user messages belong in the query.
@@ -4449,9 +4444,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // Only a replay shows unanswered results again.
       const again = hasHistory ? media : { images: [], documents: [] }, files = queryFiles(options.prompt, query)
       const documents = [...files.filter(isPdf), ...again.documents], images = [...files.filter(isImageFile), ...again.images]
-      const repeated = hasHistory && (created || reset) ? repeatedPdfs(options.prompt, documents, turnPdfs) : []
+      const replays = hasHistory && (created || reset), question = lastAnswer(options.prompt) + 1
+      if (replays) documents.push(...userPdfs(options.prompt, question))
+      const older = replays ? sentPdfs(turnPdfs, documents, userPdfs(options.prompt, 0, question).reverse()) : []
       const held = this.heldMedia(session.sessionId, options.prompt)
-      const pdfs = this.selectPdfs(documents, images, model, turnPdfs, held, repeated)
+      const pdfs = this.selectPdfs(documents, images, model, turnPdfs, held, older)
       if (held === undefined && exceedsSession(this.client.getSessionMedia?.(session.sessionId), pdfs, images)) {
         for (const [hash, name] of pdfs.names) turnPdfs.sent.set(hash, name)
         await retireSession(this.client, session.sessionId, { affinityId: sessionAffinity })
@@ -4691,7 +4688,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   /** The model that serves the turn decides, not the one that received the call. */
   private selectPdfs(
     parts: PdfPart[], images: Array<{ data?: unknown }>, model: KiroACPLanguageModel, turn: PdfTurn,
-    held?: number, again?: PdfPart[]
+    held?: number, older?: PdfPart[]
   ): PdfSelection {
     return selectPdfs(parts, {
       modelId: model.modelId,
@@ -4700,7 +4697,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       images,
       held,
       refusal: pdfRefusal(this.client, model.modelId, turn),
-    }, again)
+    }, older)
   }
 
   /** What a configured session holds when the request has no history before the open question, which a new session would lose. */

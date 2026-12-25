@@ -193,6 +193,21 @@ test("an explicit session with its history in the request still moves for a tool
   expect(warnings(parts)).toEqual([])
 }))
 
+for (const steered of [false, true]) test(`a PDF of the open question that no longer fits after a move is explained, new user text=${steered}`, async () => {
+  const h = await heldCallsFixture("v3", ["call"])
+  h.next(reply)
+  try {
+    const question = say("compare", ...["1", "2", "3", "4"].map(id => pdf(id, 4_400_000)))
+    await h.send([question])
+    const { parts } = await h.send([question, calls("call"), results({ call: { type: "content", value: [
+      { type: "file-data", mediaType: "application/pdf", filename: "tool.pdf", data: bytes("tool", 4_400_000).toString("base64") }] } }), ...steered ? [user("be brief")] : []])
+    const reason = "the PDFs and images of this message are too large together", left = steered ? "4" : "tool"
+    expect(ids(h.prompts[1].prompt)).toEqual((steered ? ["tool", "1", "2", "3"] : ["1", "2", "3", "4"]).map(id => docName(id, 4_400_000)))
+    expect(shown(h.prompts[1].prompt)).toContain(`The PDF "${left}.pdf" was not delivered to you: ${reason}. `)
+    expect(warnings(parts)).toEqual([{ type: "unsupported", feature: "PDF input", details: `The PDF "${left}.pdf" was not sent to the model: ${reason}.` }])
+  } finally { await h.dispose() }
+})
+
 for (const steered of [false, true]) test(`a PDF of a tool that would pass the limit goes to a new session, new user file=${steered}`, async () => {
   const h = await heldCallsFixture("v3", ["call"])
   h.next(reply)

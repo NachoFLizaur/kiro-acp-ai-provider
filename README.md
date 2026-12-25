@@ -374,7 +374,7 @@ The SDK does not limit PDFs to this list. It only holds them back from `deepseek
 | PDFs and images together, per message and per Kiro session | about 19 MB |
 | Pages | 100 on `gpt-6-luna` and `claude-haiku-4.5`; `claude-haiku-5.5` read 600; other models not measured |
 
-- If a new PDF would exceed the session limit, the conversation continues in a new session with its history as text. PDFs of your messages since the last finished answer go along if they fit; older ones are named as no longer attached and must be attached or opened again. With an explicit `sessionId` and a request without the messages before the open question, new PDFs are refused instead, because a new session would lose that history.
+- If a new PDF, or a new image in a session with PDFs, would exceed the session limit, the conversation continues in a new session with its history as text. PDFs of your messages since the last finished answer go along, and one that does not fit is explained like any other; older ones are named as no longer attached and must be attached or opened again. With an explicit `sessionId` and a request without the messages before the open question, new PDFs are refused instead, because a new session would lose that history.
 - Text and tool data do not count towards the limit, so a request can still be too large for Kiro. The error then starts with `Input is too long for the selected model`; compact the conversation or start a new session.
 - A PDF stays in the context until compaction. With short pages, one page cost about 1,600 tokens on `claude-haiku-5.5` and 4,500 on `gpt-6-luna`.
 - When Kiro compacts by itself, it drops PDFs, even those sent in the same turn, and reports no error.

@@ -282,7 +282,7 @@ test("a crash replays the PDFs of the turn once and an older one as gone", async
   } finally { await h.dispose() }
 })
 
-test("a PDF of the turn that does not fit beside the new ones is named without a warning", async () => {
+test("a PDF of the open question that does not fit beside the new ones is explained", async () => {
   const h = await heldCallsFixture("v3", ["call"])
   try {
     const link = pdf("link", "link.pdf", "https://example.invalid/link.pdf"), question = say("compare", pdf("1"), pdf("2"), link)
@@ -292,8 +292,8 @@ test("a PDF of the turn that does not fit beside the new ones is named without a
     const { parts } = await h.send([question, calls("call"), results({ call: { type: "text", value: "RESULT" } }), say("and", ...["3", "4", "5", "6"].map(id => pdf(id)))])
     const [replay, ...rest] = h.prompts[1].prompt
     expect(rest).toEqual(["3", "4", "5", "6", "1"].map(id => document(id)))
-    expect(replay.text).toContain(`User: compare\n${attached("1")}\n${gone("2.pdf")}\n${refused("only a link was given, not the file itself", "link.pdf")}`)
-    expect(warnings(parts)).toEqual([[warning("only a link was given, not the file itself", "link.pdf")]])
+    expect(replay.text).toContain(`User: compare\n${attached("1")}\n${refused("a message can carry at most 5 PDFs", "2.pdf")}\n${refused("only a link was given, not the file itself", "link.pdf")}`)
+    expect(warnings(parts)).toEqual([[warning("a message can carry at most 5 PDFs", "2.pdf"), warning("only a link was given, not the file itself", "link.pdf")]])
   } finally { await h.dispose() }
 })
 
