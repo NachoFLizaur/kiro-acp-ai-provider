@@ -1010,7 +1010,9 @@ export function formatConversationReplay(
 
 /** What stands for a result part that holds file data; links and ids have none. */
 function fileDataPlaceholder(part: { type: string; mediaType?: string; url?: unknown }): string | undefined {
-  const inline = part.type === "file-url" || part.type === "image-url" ? /^data:([^;,]*)/i.exec(String(part.url)) : null
+  // Without its delimiter, the file data itself could pass for the type.
+  const inline = part.type === "file-url" || part.type === "image-url"
+    ? /^data:(?:([\w.+-]+\/[\w.+-]+)[;,])?/i.exec(String(part.url)) : null
   if (!inline && part.type !== "file-data" && part.type !== "image-data" && part.type !== "media") return
   const mediaType = inline ? inline[1] : part.mediaType
   if (!mediaType) return "[File]"

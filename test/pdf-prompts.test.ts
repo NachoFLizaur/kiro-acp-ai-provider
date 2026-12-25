@@ -18,7 +18,7 @@ const bytes = (id: string) => Buffer.from(`%PDF-1.7\n${marker}\n${id}\n%%EOF`)
 const pdf = (id = "one", filename = `${id}.pdf`, data: unknown = bytes(id)): any => ({ type: "file", mediaType: "application/pdf", filename, data })
 const png = { type: "file", mediaType: "image/png", data: "aW1hZ2U=" }
 const image = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" }
-const docName = (id: string, stem = id) => `${stem}-${createHash("sha256").update(bytes(id)).digest("hex").slice(0, 8)}`
+const docName = (id: string, stem = id) => `${stem}-${createHash("sha256").update(bytes(id)).digest("hex").slice(0, 16)}`
 const document = (id: string, stem = id) => ({ type: "resource", resource: {
   uri: `attachment:///${docName(id, stem)}.pdf`, mimeType: "application/pdf", blob: bytes(id).toString("base64") } })
 const attached = (id: string, stem = id) => `PDF "${stem}.pdf" is attached as document "${docName(id, stem)}".`
@@ -332,6 +332,19 @@ test("a PDF in a replay takes room from the history, a refused one does not", as
   expect(plain).toBeGreaterThan(140_000)
   expect(taken).toBeLessThan(65_000)
   expect(taken).toBeGreaterThan(55_000)
+})
+
+test("a file that claims thousands of pages does not push out the history", async () => {
+  const h = v3Harness(), crafted = pdf("one", "one.pdf", Buffer.concat([bytes("one"), Buffer.from("/Type /Page ".repeat(5_000))]))
+  try {
+    const model = new KiroACPLanguageModel("claude-haiku-4.5", { client: h.client, contextWindow: 200_000, stall: { afterMs: 0 } })
+    const chosen = spyOn(model as any, "ensureModel").mockResolvedValue(undefined)
+    const { stream, request } = await model.doStream({ prompt: [say(`EARLIER ${"x".repeat(100_000)}`), assistant("ok"), say("read", crafted)] })
+    for await (const _ of stream) {}
+    chosen.mockRestore()
+    expect(String(request?.body)).toContain("EARLIER")
+    expect(String(request?.body)).not.toContain("truncated.]")
+  } finally { await h.dispose() }
 })
 
 test("after a clear only the new PDF is sent", async () => {

@@ -11,7 +11,7 @@ afterAll(() => refuseDocuments())
 const marker = `marker-${crypto.randomUUID()}-${crypto.randomUUID()}`
 const bytes = (id: string) => Buffer.from(`%PDF-1.7\n${marker}\n${id}\n%%EOF`)
 const base64 = (id: string) => bytes(id).toString("base64")
-const docName = (id: string, stem = id) => `${stem}-${createHash("sha256").update(bytes(id)).digest("hex").slice(0, 8)}`
+const docName = (id: string, stem = id) => `${stem}-${createHash("sha256").update(bytes(id)).digest("hex").slice(0, 16)}`
 const document = (id: string, stem = id) => ({ type: "resource", resource: {
   uri: `attachment:///${docName(id, stem)}.pdf`, mimeType: "application/pdf", blob: base64(id) } })
 const attached = (id: string, stem = id) => `PDF "${stem}.pdf" is attached as document "${docName(id, stem)}".`

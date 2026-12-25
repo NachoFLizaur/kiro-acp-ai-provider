@@ -43,9 +43,9 @@ function knownWindow(window: ReplayWindow): number | undefined {
 
 function attachmentCost(window: ReplayWindow): number {
   const { images = 0, documentChars = 0 } = window
-  // The fixed cap for unknown windows is far below the real ones, so documents must leave room for the task.
-  const documents = knownWindow(window) === undefined ? Math.min(documentChars, DEFAULT_REPLAY_CHARS / 2) : documentChars
-  return images * IMAGE_REPLAY_CHARS + documents
+  // The page count comes from the file, so documents must leave room; the cap for unknown windows is far below the real ones.
+  const share = knownWindow(window) === undefined ? 1 / 2 : 3 / 4
+  return images * IMAGE_REPLAY_CHARS + Math.min(documentChars, replayWindowChars(window) * share)
 }
 
 // Most text outside ASCII needs about one token per character instead of a quarter.

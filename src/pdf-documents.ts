@@ -39,6 +39,8 @@ export interface PdfSelection {
 
 const MAX_DOCUMENTS = 5
 const MAX_DOCUMENT_BYTES = 4_500_000
+/** Base64 needs a third more than the bytes; the rest is room for line breaks. */
+const MAX_ENCODED_CHARS = MAX_DOCUMENT_BYTES * 1.5
 /** Kiro drops all documents when a request gets larger, so this bounds a prompt and also what its session holds. */
 const MAX_BASE64_CHARS = 26_000_000
 const MAX_NAME_CHARS = 120
@@ -65,14 +67,14 @@ function baseName({ filename, data, url }: PdfPart): string {
 }
 
 function shownName(part: PdfPart): string {
-  const name = baseName(part).replace(/[\p{C}\p{Zl}\p{Zp}]/gu, "").replace(/"/g, "'").trim()
+  const name = baseName(part).replace(/[\p{C}\p{Zl}\p{Zp}<>]/gu, "").replace(/"/g, "'").trim()
   return [...name].slice(0, MAX_NAME_CHARS).join("") || "document.pdf"
 }
 
 // Kiro replaces other characters itself and keeps only the newest document of a name.
 function documentName(part: PdfPart, hash: string): string {
   const stem = baseName(part).replace(/\.pdf$/i, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-/, "").slice(0, 60).replace(/-$/, "")
-  return `${stem || "document"}-${hash.slice(0, 8)}`
+  return `${stem || "document"}-${hash.slice(0, 16)}`
 }
 
 /** The text for a PDF that the model does not get. */
@@ -89,6 +91,8 @@ function base64Length(data: unknown): number {
   return data instanceof Uint8Array ? Math.ceil(data.length / 3) * 4 : String(data).length
 }
 
+const TOO_LARGE = "it is larger than 4.5 MB"
+
 /** The bytes of a PDF, or the reason why there are none. */
 function readPdf({ data, url }: PdfPart): Buffer | string {
   const source = data ?? url
@@ -98,11 +102,12 @@ function readPdf({ data, url }: PdfPart): Buffer | string {
     const text = String(source), scheme = /^(?:data:[^,]*;base64,|[a-z][a-z0-9+.-]{0,30}:)/i.exec(text)?.[0] ?? ""
     if (scheme.endsWith(":") && !/^data:/i.test(scheme)) return "only a link was given, not the file itself"
     const encoded = scheme.endsWith(",") ? text.slice(scheme.length) : text
+    if (encoded.length > MAX_ENCODED_CHARS) return TOO_LARGE
     if (/[^\w+/=\s-]/.test(encoded)) return "its data is not valid base64"
     bytes = Buffer.from(encoded, "base64")
   }
   if (bytes.toString("latin1", 0, 4) !== "%PDF") return "the file is not a PDF"
-  return bytes.length > MAX_DOCUMENT_BYTES ? "it is larger than 4.5 MB" : bytes
+  return bytes.length > MAX_DOCUMENT_BYTES ? TOO_LARGE : bytes
 }
 
 function hashOf(bytes: Buffer): string {
@@ -236,7 +241,7 @@ export function notePdfAnswer(owner: object, turn: PdfTurn): void {
 interface Rejection { reason: string; name?: string; cause?: "pages" | "model" | "type" | "malformed" }
 
 // The document name is ours, so it can be shown; the rest of the message may repeat the file.
-const REJECTED_NAME = /^(?:Document |Unsupported file type: )?['"]([A-Za-z0-9-]{1,60}-[0-9a-f]{8})(?:\.pdf)?['"]/
+const REJECTED_NAME = /^(?:Document |Unsupported file type: )?['"]([A-Za-z0-9-]{1,60}-[0-9a-f]{16})(?:\.pdf)?['"]/
 
 function readRejection(error: unknown): Rejection | undefined {
   if (!(error instanceof KiroACPError) || error.code !== -32000) return

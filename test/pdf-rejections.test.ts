@@ -14,7 +14,7 @@ afterAll(() => refuseDocuments())
 const marker = `marker-${crypto.randomUUID()}-${crypto.randomUUID()}`
 const bytes = (id: string) => Buffer.from(`%PDF-1.7\n${marker}\n${id}\n%%EOF`)
 const base64 = (id: string) => bytes(id).toString("base64")
-const docName = (id: string) => `${id}-${createHash("sha256").update(bytes(id)).digest("hex").slice(0, 8)}`
+const docName = (id: string) => `${id}-${createHash("sha256").update(bytes(id)).digest("hex").slice(0, 16)}`
 const text = (value: string) => ({ type: "text", text: value })
 const pdf = (id = "one"): any => ({ type: "file", mediaType: "application/pdf", filename: `${id}.pdf`, data: bytes(id) })
 const png: any = { type: "file", mediaType: "image/png", data: PNG.data }
@@ -148,7 +148,7 @@ test("a file type refused for an older file costs one replay without PDFs and ma
 }, { modelId: "kimi" }))
 
 test("a name that Kiro changed cannot point to an older file when there was none", () => conversation(async h => {
-  h.failures.push(document(`Document 'other-12345678' exceeds maximum size of 4.5MB ${requestId}`))
+  h.failures.push(document(`Document 'other-1234567890abcdef' exceeds maximum size of 4.5MB ${requestId}`))
   const got = await h.ask([say("read", pdf())])
   expect(got.errors).toEqual([])
   expect(got.sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("one")], []])

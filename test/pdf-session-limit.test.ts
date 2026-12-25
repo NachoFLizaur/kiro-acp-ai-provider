@@ -12,7 +12,7 @@ afterAll(() => refuseDocuments())
 
 const LIMIT = 26_000_000
 const bytes = (id: string, size = 0) => Buffer.concat([Buffer.from(`%PDF-1.7\n${id}\n`), Buffer.alloc(size)])
-const docName = (id: string, size = 0) => `${id}-${createHash("sha256").update(bytes(id, size)).digest("hex").slice(0, 8)}`
+const docName = (id: string, size = 0) => `${id}-${createHash("sha256").update(bytes(id, size)).digest("hex").slice(0, 16)}`
 const text = (value: string) => ({ type: "text", text: value })
 const pdf = (id = "one", size = 0): any => ({ type: "file", mediaType: "application/pdf", filename: `${id}.pdf`, data: bytes(id, size) })
 const png: any = { type: "file", mediaType: "image/png", data: PNG.data }

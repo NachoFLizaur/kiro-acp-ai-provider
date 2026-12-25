@@ -12,6 +12,8 @@ const cases: Array<[string, any[], string]> = [
   ["a link that holds the file", [{ type: "file-url", url: `data:application/zip;base64,${secret}` }], "[File: application/zip]"],
   ["a link that holds an image", [{ type: "file-url", url: `DATA:image/png;base64,${secret}` }], "[Image: image/png]"],
   ["a link that names no type", [{ type: "file-url", url: `data:;base64,${secret}` }], "[File]"],
+  ["a link with file data in the place of the type", [{ type: "file-url", url: `data:${secret}` }], "[File]"],
+  ["a link with file data that looks like a type", [{ type: "file-url", url: `data:AAAA/${secret}` }], "[File]"],
   ["two files", [csv, { ...csv, mediaType: "application/zip" }], "[File: text/csv]\n[File: application/zip]"],
   ["a file beside links", [csv, link, id], JSON.stringify(content({ type: "text", text: "[File: text/csv]" }, link, id))],
   ["only links", [link, id], '{"type":"content","value":[{"type":"file-url","url":"https://example.invalid/r.zip"},{"type":"file-id","fileId":"file-1"}]}'],

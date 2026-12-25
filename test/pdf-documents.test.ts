@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { boundMissed } from "../src/replay-budget"
 import { isPdf, isPdfLink, selectPdfs, unavailablePdf } from "../src/pdf-documents"
@@ -7,7 +7,7 @@ const pdf = (content = "content", size = 0): Buffer => Buffer.concat([Buffer.fro
 const part = (data: unknown, filename?: string) => ({ type: "file", mediaType: "application/pdf", data, filename })
 const select = (parts: any[], target: Partial<Parameters<typeof selectPdfs>[1]> = {}) =>
   selectPdfs(parts, { modelId: "claude-haiku-5.5", engine: "v3", supported: true, images: [], ...target })
-const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex").slice(0, 8)
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex").slice(0, 16)
 const names = (selection: ReturnType<typeof select>) => selection.documents.map(({ resource }) => resource!.uri)
 
 test("PDFs are recognised by their media type or by the type of their data URL", () => {
@@ -53,6 +53,7 @@ test("document names keep only letters, digits and single hyphens", () => {
 test("file names in texts are short, on one line and cannot close the quotes", () => {
   const text = (filename?: string) => unavailablePdf(part("", filename))
   expect(text("dir/a \"b\"\r\n\u2028\u202e\u0000c.pdf")).toBe("[PDF \"a 'b'c.pdf\": no longer attached; open or attach it again to read it]")
+  expect(text("a <b> <<c>>.pdf")).toStartWith('[PDF "a b c.pdf": ')
   expect(text()).toStartWith('[PDF "document.pdf": ')
   expect(text("\n")).toStartWith('[PDF "document.pdf": ')
   expect(text("😀".repeat(500)).match(/"(.*)"/)![1]).toBe("😀".repeat(120))
@@ -87,6 +88,17 @@ for (const [name, only, target, reason] of refused) test(`a PDF ${name} becomes 
   expect(selection.warnings).toEqual([{ type: "unsupported", feature: "PDF input", details: `The PDF "x.pdf" was not sent to the model: ${reason}.` }])
 })
 
+test("the encoded length is compared with the limit before anything is decoded", () => {
+  const largest = Buffer.concat([pdf(), Buffer.alloc(4_500_000 - pdf().length)]).toString("base64"), lines = largest.replace(/(.{64})/g, "$1\r\n")
+  for (const data of [lines, `data:application/pdf;name=a.pdf;base64,${lines}`]) expect(select([part(data)]).documents).toHaveLength(1)
+  const decode = spyOn(Buffer, "from")
+  try {
+    const only = part("A".repeat(7_000_000))
+    expect(select([only]).texts.get(only)).toContain("it is larger than 4.5 MB")
+    expect(decode).not.toHaveBeenCalled()
+  } finally { decode.mockRestore() }
+})
+
 test("the largest file passes, five fit into a prompt and copies do not count", () => {
   const largest = pdf()
   expect(select([part(Buffer.concat([largest, Buffer.alloc(4_500_000 - largest.length)]))]).documents).toHaveLength(1)
@@ -118,6 +130,8 @@ test("the room for a replay follows the pages and the model", () => {
 test("attached PDFs take room from missed messages", () => {
   const entries = [{ index: 0, end: 0, protected: false, parts: [{ head: "User:", body: " missed" }] }]
   expect(boundMissed(entries, "", { contextWindow: 10_000, documentChars: 30_000 })).toContain("User: missed")
-  expect(boundMissed(entries, "", { contextWindow: 10_000, documentChars: 40_000 })).toBeUndefined()
-  expect(boundMissed(entries, "", { documentChars: 10_000_000 })).toContain("User: missed")
+  expect(boundMissed(entries, "x".repeat(9_000), { contextWindow: 10_000, documentChars: 30_000 })).toContain("User: missed")
+  expect(boundMissed(entries, "x".repeat(10_000), { contextWindow: 10_000, documentChars: 30_000 })).toBeUndefined()
+  // The count of pages comes from the file, so no number of them may push out everything else.
+  for (const window of [{}, { contextWindow: 10_000 }]) expect(boundMissed(entries, "", { ...window, documentChars: 10_000_000 })).toContain("User: missed")
 })
