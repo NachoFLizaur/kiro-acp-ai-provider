@@ -3,7 +3,7 @@ import * as childProcess from "node:child_process"
 import { createHash } from "node:crypto"
 import { KiroACPError } from "../src/acp-errors"
 import { KiroACPLanguageModel } from "../src/kiro-acp-model"
-import { newPdfTurn, pdfRefusal, rejectPdfs } from "../src/pdf-documents"
+import { newPdfTurn, notePdfAnswer, pdfRefusal, rejectPdfs } from "../src/pdf-documents"
 import { calls, heldCallsFixture, PNG, results, tools, user } from "./held-calls-fixture"
 import { acceptDocuments, v3Harness, type FakeACPProcess } from "./v3-fixtures"
 
@@ -253,7 +253,7 @@ for (const [name, failure, message] of [
     expect(got.errors[0].data).toEqual({ errorType: failure[1], reason: "session-recovery-exhausted" })
     const next = await h.ask([...first, user("go on")])
     expect(next.errors).toEqual([])
-    expect(next.sent.map(({ prompt }) => ids(prompt))).toEqual([[]])
+    expect(next.sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("one")]])
     expect(new Set([...got.sent, ...next.sent].map(({ session }) => session)).size).toBe(3)
   } finally { spawned.mockRestore() }
 }))
@@ -538,7 +538,7 @@ test("a request that arrives during a recovery waits for it and is answered", ()
   })
   const got = await h.ask([say("read", pdf())]), other = await second
   expect([...got.errors, ...other.errors]).toEqual([])
-  expect(h.sent.slice(1).flatMap(({ prompt }) => ids(prompt))).toEqual([])
+  expect(got.warnings).toHaveLength(1)
   expect(h.sent.slice(1).map(({ session }) => session)).not.toContain(h.sent[0]!.session)
 }))
 
@@ -601,15 +601,57 @@ for (const [name, failure] of [["named", size("bad")], ["unnamed", malformed]] a
     } finally { await h.dispose() }
   })
 
-test("a file is not blamed for a request that fails without it in the same way", () => conversation(async h => {
-  h.failures.push(malformed, malformed)
-  const first = [say("read", pdf())]
-  expect((await h.ask(first)).errors).toHaveLength(1)
-  expect((await h.ask(first)).sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("one")]])
-  h.failures.push(size("two"), malformed)
-  await h.ask([say("read", pdf("two"))])
-  const named = await h.ask([say("read", pdf("two"))])
-  expect(named.sent.map(({ prompt }) => ids(prompt))).toEqual([[]])
+for (const first of [size(), malformed]) for (const [name, second] of [["the same error", malformed], ["overload", overload], ["an interruption", undefined]] as const)
+  test(`a file is not blamed for later turns before the replay without it has worked: ${first[1]}, ${name}`, () => conversation(async h => {
+    const abort = new AbortController(), question = [say("read", pdf())]
+    h.failures.push(first, second ?? ((message, process) => { abort.abort(); process.reply(message.id, { stopReason: "cancelled" }) }))
+    expect((await h.ask(question, { signal: abort.signal })).errors).toHaveLength(1)
+    h.failures.push(first)
+    const again = await h.ask(question)
+    expect(again.errors).toEqual([])
+    expect(again.sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("one")], []])
+    // Now it has.
+    expect((await h.ask([...question, answer, say("again", pdf())])).sent.map(({ prompt }) => ids(prompt))).toEqual([[]])
+  }))
+
+const damaged = (id: string) => document(`"${docName(id)}.pdf" does not appear to be a valid pdf file.`)
+for (const modelId of ["model", "auto"]) test(`two files that Kiro rejects by name one after the other are both left out: ${modelId}`, () => conversation(async h => {
+  h.failures.push(damaged("one"), damaged("two"))
+  const first = [say("compare", pdf(), pdf("two"))], got = await h.ask(first), reason = `Kiro says that it is damaged or not a PDF${modelId === "auto" ? "" : noHelp}`
+  expect(got.errors).toEqual([])
+  expect(got.sent.map(({ prompt }) => ids(prompt))).toEqual([[docName("one"), docName("two")], [docName("two")], []])
+  expect(new Set(got.sent.map(({ session }) => session)).size).toBe(3)
+  expect(got.warnings).toEqual([warning(reason), warning(reason, "two.pdf")])
+  const next = await h.ask([...first, answer, user("more")])
+  expect(next.errors).toEqual([])
+  expect(next.sent).toEqual([{ session: got.sent[2]!.session, prompt: [text("more")] }])
+}, { modelId }))
+
+test("a rejection without a name in a replay that still had files leaves those out too", () => conversation(async h => {
+  h.failures.push(damaged("one"), password)
+  const got = await h.ask([say("compare", pdf(), pdf("two"), pdf("three"))])
+  expect(got.errors).toEqual([])
+  expect(got.sent.map(({ prompt }) => ids(prompt).length)).toEqual([3, 2, 0])
+}))
+
+test("another error of a replay that still has files is an ordinary one", () => conversation(async h => {
+  h.failures.push(damaged("one"), overload)
+  const parts: any[] = []
+  for await (const part of (await h.model().doStream({ prompt: [say("compare", pdf(), pdf("two"))], headers, tools })).stream) parts.push(part)
+  expect(h.sent).toHaveLength(2)
+  expect(errors(parts).map(error => error.message)).toEqual([overload[0]])
+}))
+
+for (const last of [undefined, malformed]) test(`after five rejections in a row the turn goes on without any PDF, last replay fails=${!!last}`, () => conversation(async h => {
+  const names = ["1", "2", "3", "4", "5", "6", "7", "8"]
+  h.failures.push(...["1", "2", "3", "4", "5"].map(damaged), last)
+  const got = await h.ask([say("compare", ...names.map(pdf))])
+  expect(got.sent.map(({ prompt }) => ids(prompt).map(name => name[0]).join(""))).toEqual(["12345", "23456", "34567", "45678", "5678", ""])
+  expect(got.errors.map(error => error.message)).toEqual(last ? [`${exhausted}Kiro rejected the request again without its PDFs`] : [])
+  const held = "Kiro rejected several PDFs of this message"
+  for (const id of ["6", "7", "8"]) expect(shown(got.sent[5]!.prompt)).toContain(refused(held, `${id}.pdf`))
+  expect(shown(got.sent[5]!.prompt)).toContain(refused(`Kiro says that it is damaged or not a PDF${noHelp}`, "5.pdf"))
+  if (!last) expect(got.warnings).toHaveLength(8)
 }))
 
 for (const failure of [noModel, fileType("one"), malformed]) test(`the model auto is asked again with the next message: ${failure[0].slice(0, 20)}`, () => conversation(async h => {
@@ -643,7 +685,7 @@ test("two streams that see one rejection take one step", async () => {
 
 test("the marks of a client are bounded, and a new process starts without counts", async () => {
   const owner = {}, turn = () => Object.assign(newPdfTurn(), { modelId: "m" })
-  const reject = (hash: string) => { const own = turn(); own.sent.set(hash, `x-${hash}`); rejectPdfs(owner, own, new KiroACPError(password[0], -32000, { errorType: password[1] }), undefined) }
+  const reject = (hash: string) => { const own = turn(); own.sent.set(hash, `x-${hash}`); rejectPdfs(own, new KiroACPError(password[0], -32000, { errorType: password[1] }), undefined); notePdfAnswer(owner, own) }
   for (let index = 0; index <= 1_000; index++) reject(String(index))
   expect(pdfRefusal(owner, "m", turn())("0")).toBeUndefined()
   expect(pdfRefusal(owner, "m", turn())("1")).toBeDefined()

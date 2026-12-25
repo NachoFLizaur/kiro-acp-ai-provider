@@ -383,9 +383,9 @@ The SDK does not limit PDFs to this list. It only holds them back from `deepseek
 
 v2 cannot read PDFs. There, and for a PDF that exceeds a limit, is only a link or is not a PDF, the model gets a text with the reason. Your application gets a warning of type `unsupported` with the feature `PDF input`, in `stream-start` and in the `warnings` of a generate result. If the request fails before any output, no warning is sent.
 
-Kiro can also reject a PDF, for example because of a password or too many pages. The SDK then replays the history in a new session without that file, tells the model why, and the turn goes on. The other PDFs of your messages since the last finished answer are sent again, as in every replay. If earlier files may have used up the page limit, the new ones are first tried once more without them. A rejected file is not sent again in that turn. If Kiro named it, or it was clearly the cause, it also stays out of later turns with that model while the client exists, except with `auto`, which can choose another model.
+Kiro can also reject a PDF, for example because of a password or too many pages. The SDK then replays the history in a new session without that file, tells the model why, and the turn goes on. The other PDFs of your messages since the last finished answer are sent again, as in every replay. If earlier files may have used up the page limit, the new ones are first tried once more without them. A rejected file is not sent again in that turn. If Kiro then rejects another file, that one is left out too; after five rejections in a row the turn goes on without PDFs. If Kiro named a file, or it was clearly the cause, and the replay without it worked, it also stays out of later turns with that model while the client exists, except with `auto`, which can choose another model.
 
-If that replay fails before any output, the error starts with `Session recovery limit exceeded`. If Kiro rejects a PDF after the answer has started, the turn can end with an error; the next message continues in a new session.
+If a replay without any PDF fails before any output, the error starts with `Session recovery limit exceeded`. If Kiro rejects a PDF after the answer has started, the turn can end with an error; the next message continues in a new session.
 
 ## Known Limitations
 

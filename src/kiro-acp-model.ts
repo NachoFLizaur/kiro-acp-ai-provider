@@ -72,8 +72,8 @@ import { clientEnvironment } from "./client-environment"
 import { answers, compareSeen, describeHistory, forgetSeen, rememberedSeen, rememberSeen, type HistoryRange, type SeenHistory } from "./seen-history"
 import { boundMissed, boundReplay, type ReplayEntry, type ReplayPart, type ReplayWindow } from "./replay-budget"
 import {
-  exceedsSession, isKiroReply, isPdf, isPdfLink, isRequestTooLarge, newPdfTurn, pdfError, pdfRefusal, RECOVERY_EXHAUSTED,
-  rejectPdfs, selectPdfs, sentPdfs, unavailablePdf,
+  exceedsSession, isKiroReply, isPdf, isPdfLink, isRequestTooLarge, newPdfTurn, notePdfAnswer, pdfError, pdfRefusal,
+  RECOVERY_EXHAUSTED, rejectPdfs, selectPdfs, sentPdfs, unavailablePdf,
   type PdfPart, type PdfSelection, type PdfTurn
 } from "./pdf-documents"
 import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
@@ -1899,7 +1899,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         onUpdate: () => {},
       })
     } catch (error) {
-      if (!rejectPdfs(this.client, newPdfTurn(), error, this.client.getSessionMedia?.(session.sessionId))) throw error
+      if (!rejectPdfs(newPdfTurn(), error, this.client.getSessionMedia?.(session.sessionId))) throw error
       await retireSession(this.client, session.sessionId, { affinityId })
       throw pdfError(error as KiroACPError, "refused")
     } finally {
@@ -3757,8 +3757,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let gaveAnswer = false
     const noteAnswer = (): void => {
       gaveAnswer = true
-      if (pdfs.step === "last") pdfs.step = "open"
-      pdfs.unproven.clear()
+      notePdfAnswer(this.client, pdfs)
     }
     const onToolCall = (pendingCall: PendingToolCall): void => {
       noteAnswer()
@@ -4108,10 +4107,10 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
         .catch(async (err: unknown) => {
           const waiting = this.pendingTurns.get(sessionId)
-          // The replay without the refused PDFs is the last one, whatever Kiro answers to it.
-          const exhausted = pdfs.step === "last" && pdfs.rejection !== err && isKiroReply(err) && !isKiroNotLoggedInError(err)
+          // A replay without any PDF is the last one, whatever Kiro answers to it.
+          const exhausted = pdfs.final === true && pdfs.rejection !== err && isKiroReply(err) && !isKiroNotLoggedInError(err)
           const media = this.client.getSessionMedia?.(sessionId), { scopedTools } = engineFor(this.client)
-          const rejected = scopedTools && rejectPdfs(this.client, pdfs, err, media)
+          const rejected = scopedTools && rejectPdfs(pdfs, err, media)
           const tooLarge = scopedTools && !exhausted && isRequestTooLarge(pdfs, err, media)
           if (waiting?.promptAbort === promptAbort) this.rememberLostTurn(waiting, err)
           if (engineFor(this.client).scopedTools && streamClosed && waiting?.promptAbort === promptAbort &&
@@ -4719,6 +4718,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     turn.modelId = model.modelId
     for (const [hash, name] of names) { turn.sent.set(hash, name); turn.unproven.add(hash) }
+    turn.final = turn.rejections > 0 && names.size === 0
   }
 
   // -------------------------------------------------------------------------

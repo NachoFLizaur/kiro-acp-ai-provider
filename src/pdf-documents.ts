@@ -174,12 +174,13 @@ export interface PdfTurn {
   earlier?: boolean
   /** Those of them that Kiro has not answered to yet. */
   unproven: Set<string>
-  /**
-   * After a rejection there is at most one try with the same files, then a last one without the refused ones.
-   * Output of that last one opens the turn again: each further rejection refuses another file, so they end.
-   */
-  step: "open" | "retry" | "last"
+  /** Rejections since Kiro last gave output. */
+  rejections: number
+  /** The last prompt repeated a rejected one without any PDF, so nothing more can be left out. */
+  final?: boolean
   refused: Map<string, string>
+  /** Refusals to remember for later turns once a replay without the files has worked. */
+  candidates: Map<string, string>
   /** What the next prompt says about PDFs of earlier messages. */
   note?: { text: string; warning: SharedV3Warning }
   rejection?: unknown
@@ -194,12 +195,13 @@ export interface SessionMedia {
 }
 
 export const RECOVERY_EXHAUSTED = "session-recovery-exhausted"
+const MAX_REJECTIONS = 5
 const MAX_MARKS = 1_000
 /** Refused files, and with an empty hash refused models, that need no further try. */
 const marks = new WeakMap<object, Map<string, string>>()
 
 export function newPdfTurn(): PdfTurn {
-  return { sent: new Map(), unproven: new Set(), step: "open", refused: new Map() }
+  return { sent: new Map(), unproven: new Set(), rejections: 0, refused: new Map(), candidates: new Map() }
 }
 
 /** Find the PDFs among older ones, the newest first, that this turn sent and the given ones do not cover. */
@@ -215,7 +217,20 @@ export function sentPdfs(turn: PdfTurn, given: PdfPart[], older: PdfPart[]): Pdf
 }
 
 export function pdfRefusal(owner: object, modelId: string, turn: PdfTurn): (hash: string) => string | undefined {
-  return hash => turn.refused.get(hash) ?? marks.get(owner)?.get(`${modelId}\0${hash}`)
+  return hash => turn.refused.get(hash) ?? marks.get(owner)?.get(`${modelId}\0${hash}`) ??
+    (hash && turn.rejections >= MAX_REJECTIONS ? "Kiro rejected several PDFs of this message" : undefined)
+}
+
+/** Output shows that the replay worked without the files it left out, and the turn goes on as before. */
+export function notePdfAnswer(owner: object, turn: PdfTurn): void {
+  turn.unproven.clear()
+  Object.assign(turn, { rejections: 0, final: false })
+  if (turn.candidates.size === 0) return
+  const known = marks.get(owner) ?? new Map<string, string>()
+  marks.set(owner, known)
+  for (const [key, reason] of turn.candidates) known.set(key, reason)
+  turn.candidates.clear()
+  while (known.size > MAX_MARKS) known.delete(known.keys().next().value!)
 }
 
 interface Rejection { reason: string; name?: string; cause?: "pages" | "model" | "type" | "malformed" }
@@ -242,23 +257,17 @@ function readRejection(error: unknown): Rejection | undefined {
 }
 
 /** Choose the next step after an error about a PDF; false when the error is about something else. */
-export function rejectPdfs(owner: object, turn: PdfTurn, error: unknown, media: SessionMedia | undefined): boolean {
+export function rejectPdfs(turn: PdfTurn, error: unknown, media: SessionMedia | undefined): boolean {
   // Every stream of a turn sees the error of its one prompt.
   if (turn.rejection === error) return true
   const found = readRejection(error)
-  // The same unclear answer without the files clears them.
-  if (turn.step === "last" && found?.cause === "malformed") for (const [hash, reason] of turn.refused)
-    if (reason.startsWith(found.reason)) marks.get(owner)?.delete(`${turn.modelId}\0${hash}`)
   if (!found || turn.sent.size === 0 && !media?.pdfChars) return false
-  if (turn.step === "last") return true
   turn.rejection = error
+  turn.rejections++
   const { sent, unproven, earlier, modelId = "" } = turn
   const named = found.name === undefined ? undefined : [...sent].find(([, name]) => name === found.name)?.[0]
-  if (found.cause === "pages" && !found.name && sent.size > 0 && earlier && turn.step === "open") {
-    turn.step = "retry"
-    return true
-  }
-  turn.step = "last"
+  // A new session has no earlier files, so the same ones are tried again only once.
+  if (found.cause === "pages" && !found.name && sent.size > 0 && earlier) return true
   const byModel = found.cause === "model" || found.cause === "type"
   // Without earlier files, an unknown name can only be one of these.
   const older = found.name !== undefined && named === undefined && (earlier || !!media?.loaded)
@@ -267,13 +276,10 @@ export function rejectPdfs(owner: object, turn: PdfTurn, error: unknown, media: 
   const certain = sent.size === 1 && !earlier && !media?.loaded && !media?.imageChars
   // The next request to "auto" can go to another model.
   const lasting = modelId === "auto" ? [] : found.cause === "model" ? [""] : named !== undefined ? [named] : certain ? files : []
-  const refused = marks.get(owner) ?? new Map<string, string>()
-  marks.set(owner, refused)
   const cause = byModel ? blindReason(modelId) : found.reason
   const reason = lasting.length > 0 && !byModel ? `${cause}; sending the same file again will not help` : cause
   for (const hash of files) turn.refused.set(hash, reason)
-  for (const hash of lasting) refused.set(`${modelId}\0${hash}`, reason)
-  while (refused.size > MAX_MARKS) refused.delete(refused.keys().next().value!)
+  for (const hash of lasting) turn.candidates.set(`${modelId}\0${hash}`, reason)
   if (files.length > 0 && !older) return true
   const subject = found.name ? `The earlier PDF "${found.name}"` : "An earlier PDF"
   turn.note = found.cause === "malformed"
