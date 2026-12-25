@@ -112,6 +112,15 @@ export interface SessionUpdate {
   [key: string]: unknown
 }
 
+/** Whether a compaction dropped the files sent so far; the one that Kiro makes as a last resort can keep some. */
+function dropsMedia(update: SessionUpdate, loading: boolean): boolean {
+  const kiro = (update._meta as
+    { kiro?: { kind?: unknown; summarization?: { status?: unknown }; compaction?: { tier?: unknown } } } | undefined)?.kiro
+  return update.sessionUpdate === "session_info_update" &&
+    kiro?.kind === (loading ? "summarization_separator" : "summarization_completed") &&
+    (kiro.summarization?.status ?? "success") === "success" && kiro.compaction?.tier !== "brute_force"
+}
+
 /** Return the exact user text confirmed by a steering injection update. */
 export function steeringInjectedContent(update: SessionUpdate): string | undefined {
   if (update.sessionUpdate === "AgentExecutionSteeringInjected") {
@@ -3197,9 +3206,11 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
-    // A load replays earlier prompts before its session is ready.
-    if (update.sessionUpdate === "user_message_chunk" && this.v3Sessions.get(sessionId ?? "")?.status.kind === "loading")
-      this.countMedia(sessionId!, update.content)
+    // A load replays earlier prompts, also those from before a compaction, before its session is ready.
+    const loading = this.v3Sessions.get(sessionId ?? "")?.status.kind === "loading"
+    if (loading && update.sessionUpdate === "user_message_chunk") this.countMedia(sessionId!, update.content)
+    const media = this.sessionMedia.get(sessionId ?? "")
+    if (media && dropsMedia(update, loading)) Object.assign(media, { pdfChars: 0, imageChars: 0 })
     if (engineFor(this).scopedTools && (!sessionId || !this.outputUsable(sessionId))) return
     if (
       !engineFor(this).scopedTools && this.options.agent && sessionId && this.sessionMcpEntries.has(sessionId) &&

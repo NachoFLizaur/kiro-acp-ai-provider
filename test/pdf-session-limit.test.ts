@@ -358,3 +358,64 @@ test("two requests on one full session are both answered, and it moves once", ()
   expect(h.sent.slice(1).map(sent => sent.session)).not.toContain(session)
   expect(h.processes[0]!.messages.filter(message => message.method === "session/close" && message.params.sessionId === session)).toHaveLength(1)
 }))
+
+const summarized = (kind: string, compaction?: unknown, summarization: unknown = { status: "success" }) =>
+  ({ sessionUpdate: "session_info_update", _meta: { kiro: { kind, summarization, ...(compaction ? { compaction } : {}) } } })
+const byHand = { compactionId: "a", trigger: "manual", tokensBefore: 25_969, decidedBy: "kas" }, byKiro = { compactionId: "b", tier: "summary", decidedBy: "kas" }
+const lastResort = { compactionId: "c", tier: "brute_force", decidedBy: "kas" }
+
+for (const [name, update, empties] of [
+  ["by hand", summarized("summarization_completed", byHand), true], ["by Kiro", summarized("summarization_completed", byKiro), true],
+  ["without details", summarized("summarization_completed", undefined, undefined), true], ["as a last resort", summarized("summarization_completed", lastResort), false],
+  ["without success", summarized("summarization_completed", byKiro, { status: "error" }), false], ["not finished", summarized("summarization_started", byKiro), false],
+] as Array<[string, unknown, boolean]>) test(`a compaction ${name} empties the count of its session=${empties}`, () => conversation(async h => {
+  const first = [say("read", pdf(), png)], [{ session }] = (await h.ask(first)).sent as any
+  const [{ session: other }] = (await h.ask([user("hello")], { "x-session-affinity": "other" })).sent as any
+  for (const id of [session, other]) fill(h.client, id, LIMIT, 100)
+  h.processes[0]!.notify("session/update", { sessionId: session, update })
+  await Bun.sleep(5)
+  expect(h.client.getSessionMedia(session)).toEqual({ pdfChars: empties ? 0 : LIMIT, imageChars: empties ? 0 : 100, loaded: false })
+  expect(h.client.getSessionMedia(other)!.pdfChars).toBe(LIMIT)
+  const got = await h.ask([...first, answer, say("next", pdf("two"))])
+  expect(got.sent[0]!.session === session).toBe(empties)
+}))
+
+test("a compaction without a session empties no count", () => conversation(async h => {
+  const [{ session }] = (await h.ask([user("hello")])).sent as any
+  fill(h.client, session, LIMIT)
+  h.processes[0]!.notify("session/update", { update: summarized("summarization_completed", byHand) })
+  await Bun.sleep(5)
+  expect(h.client.getSessionMedia(session)!.pdfChars).toBe(LIMIT)
+}))
+
+test("a compaction while a prompt with PDFs runs keeps the turn working", () => conversation(async h => {
+  h.next((message, process) => {
+    process.notify("session/update", { sessionId: message.params.sessionId, update: summarized("summarization_completed", byKiro) })
+    reply(message, process)
+  })
+  const first = [say("read", pdf())], got = await h.ask(first)
+  expect(got.errors).toEqual([])
+  expect(h.client.getSessionMedia(got.sent[0]!.session)).toEqual({ pdfChars: 0, imageChars: 0, loaded: false })
+  h.next((message, process) => process.error(message.id, -32000, "Improperly formed request.", { errorType: "BedrockValidationError" }))
+  // Nothing of a PDF is left in the session, so the error is an ordinary one.
+  const next = await h.ask([...first, answer, user("more")])
+  expect(next.sent).toHaveLength(1)
+  expect(next.errors.map(error => error.message)).toEqual(["Improperly formed request."])
+}))
+
+for (const [name, parts, left] of [
+  ["in the middle", ["one", byHand, "two"], ["two"]], ["at the end", ["one", "two", byKiro], []], ["twice", ["one", byHand, "two", byKiro, "three"], ["three"]],
+  ["as a last resort", ["one", lastResort, "two"], ["one", "two"]],
+] as Array<[string, any[], string[]]>) test(`a load counts only the files after a compaction: ${name}`, () => conversation(async h => {
+  const first = [user("hello")], [{ session }] = (await h.ask(first)).sent as any
+  await h.client.stop()
+  h.handle((message, process) => {
+    if (message.method === "session/load") for (const part of parts) process.notify("session/update", { sessionId: session, update: typeof part === "string"
+      ? { sessionUpdate: "user_message_chunk", content: { type: "resource", resource: { uri: "x", mimeType: "application/pdf", blob: bytes(part).toString("base64") } } }
+      : { sessionUpdate: "session_info_update", _meta: { kiro: { summarizationSeparator: true, kind: "summarization_separator", compaction: part, replay: true } } } })
+  })
+  await h.client.start()
+  await h.client.loadSession(session)
+  const pdfChars = left.reduce((sum, id) => sum + bytes(id).toString("base64").length, 0)
+  expect(h.client.getSessionMedia(session)).toEqual({ pdfChars, imageChars: 0, loaded: true })
+}))
