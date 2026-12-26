@@ -15,7 +15,7 @@ import type {
   SharedV3Warning,
 } from "@ai-sdk/provider"
 import { appendFileSync, readFileSync, unlinkSync } from "node:fs"
-import { createHash, randomBytes } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import {
   KiroACPError,
   KiroACPConnectionError,
@@ -59,7 +59,7 @@ import {
 } from "./continuation-history"
 import { releaseToolCallArguments } from "./tool-call-identity"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
-import { STALL_UPDATES, stallNotice } from "./stall-signals"
+import { STALL_UPDATES, stallNotice, type KiroACPStallEvent, type KiroACPStallListener } from "./stall-signals"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
@@ -309,6 +309,8 @@ export interface KiroACPModelConfig {
    * @since 3.2.0
    */
   stall?: KiroACPStallSettings
+  /** @internal The `onStall` listeners of the provider. */
+  stallListeners?: ReadonlySet<KiroACPStallListener>
   /**
    * Lazy accessor for an isolated ACPClient used to serve ephemeral
    * (toolless) calls — e.g. title generation. When provided,
@@ -2851,6 +2853,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         // Propagate the provider default so subagent turns inherit it.
         effort: this.config.effort,
         stall: this.config.stall,
+        stallListeners: this.config.stallListeners,
         turns: this.config.turns,
       })
       entry = { client, model, timer: null, openStreams: 0 }
@@ -3127,6 +3130,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     onToolCall: (pendingCall: PendingToolCall) => void
     attachPromise: (promptPromise: Promise<{ stopReason: string }>) => void
     replayCarry: (separate?: boolean) => void
+    /** End the watchdog of a stream that never gets its promise. */
+    stopStallTracking: () => void
     /** Whether Kiro gave text or a tool call; reasoning alone answers nothing. */
     answered: () => boolean
   } {
@@ -3418,12 +3423,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // line for the report or timer that opened it, for each new report or log
     // reason, and when output resumes or the turn ends.
     //
+    // Listeners hear of each window as events. A window that one of them shows
+    // has no fragment; one without a decision gets its fragment when it ends.
+    //
     // Fail directions: the timer callback and the hint lookup never reject
     // and never touch the stream after it closed; a missing or unreadable
     // kiro-cli log just yields no `hint`. `afterMs: 0` disables everything
     // (no timer, no reports, no fragments, no `kiro.status`).
     const stallAfterMs = this.config.stall?.afterMs ?? STALL_AFTER_MS_DEFAULT
-    const stallEnabled = Number.isFinite(stallAfterMs) && stallAfterMs > 0
+    let stallEnabled = Number.isFinite(stallAfterMs) && stallAfterMs > 0
     const stallLive = this.config.stall?.live ?? "reasoning"
     const promptStartedAt = Date.now()
 
@@ -3443,6 +3451,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let windowReason: string | undefined = undefined
     // Kiro sends no output between the start of a tool call and the complete call.
     let writingToolCall = false
+    // Ends with its window, or earlier when the turn is aborted or its prompt fails.
+    let openStall: { identity: { id: string; sessionId?: string }; since: number; told: Set<KiroACPStallListener> } | undefined
+    // The prompt failed, so silence that goes on during its recovery is told as a new stall.
+    let retellStall = false
+    let noticeWithheld = false
+    // Withheld notices, to be written if no listener takes the stall over.
+    let undecidedNotices: string[] | undefined
+    // Output of the read that opened a stall waits for answers that are already there.
+    let heldOutput: Array<() => void> | undefined
+    // The host showed a stall that closed without output, so no part has its status yet.
+    let statusOwed = false
 
     const clearStallTimer = (): void => {
       if (stallTimer) {
@@ -3508,11 +3527,81 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       writePart({ type: "reasoning-delta", id: stallFragmentId, delta: notice })
     }
 
+    const tellStall = (listener: KiroACPStallListener, event: KiroACPStallEvent): unknown => {
+      try {
+        const answer = listener(event)
+        void Promise.resolve(answer).catch(() => {})
+        return answer
+      } catch {}
+    }
+
+    const startStall = (notice: string, since: number): void => {
+      const listeners = [...this.config.stallListeners ?? []], sessionId = hostSessionFromOptions(options)
+      if (listeners.length === 0) return
+      const identity = { id: randomUUID(), ...(sessionId ? { sessionId } : {}) }
+      const stall = openStall = { identity, since, told: new Set<KiroACPStallListener>() }
+      promptAbort.signal.addEventListener("abort", endStall, { once: true })
+      const answers: unknown[] = []
+      for (const listener of listeners) {
+        // A listener can end the turn.
+        if (openStall !== stall) return
+        if (!this.config.stallListeners?.has(listener)) continue
+        stall.told.add(listener)
+        answers.push(tellStall(listener, { ...identity, state: "start", notice, since }))
+      }
+      if (stallLive !== "reasoning" || openStall !== stall) return
+      noticeWithheld = answers.some(answer => answer === true || typeof answer === "object")
+      if (!noticeWithheld || answers.includes(true)) return
+      const notices: string[] = undecidedNotices = []
+      void Promise.allSettled(answers.map(async answer => {
+        if (await answer === true && undecidedNotices === notices) undecidedNotices = undefined
+      })).then(() => { if (undecidedNotices === notices) writeUndecidedNotices() })
+      heldOutput = []
+      queueMicrotask(() => {
+        const output = heldOutput!
+        heldOutput = undefined
+        for (const write of output) this.client.callHost("prompt onUpdate", write)
+      })
+    }
+
+    const writeUndecidedNotices = (): void => {
+      const notices = undecidedNotices
+      undecidedNotices = undefined
+      if (!notices || promptAbort.signal.aborted) return
+      noticeWithheld = false
+      for (const notice of notices) writeStallNotice(notice)
+    }
+
+    const endStall = (): void => {
+      if (!openStall) return
+      const { told, identity } = openStall
+      openStall = undefined
+      promptAbort.signal.removeEventListener("abort", endStall)
+      writeUndecidedNotices()
+      for (const listener of told) tellStall(listener, { ...identity, state: "end" })
+    }
+
+    // `line` says whether the stream gets the notice too when it shows the stall.
+    const announceStall = (notice: string, opens: boolean, line = true): void => {
+      if (opens || retellStall) {
+        retellStall = false
+        startStall(notice, stallWindowStart!)
+      } else if (openStall) {
+        const stall = openStall, { told, identity, since } = stall
+        for (const listener of told)
+          if (openStall === stall) tellStall(listener, { ...identity, state: "change", notice, since })
+      }
+      if (!line || stallLive !== "reasoning" || promptAbort.signal.aborted) return
+      if (noticeWithheld) undecidedNotices?.push(notice)
+      else writeStallNotice(notice)
+    }
+
     // A report is not activity: the timer keeps measuring from the last one.
     const reportStall = (notice: string): void => {
       if (!stallEnabled || streamClosed || promptAbort.signal.aborted) return
+      const opens = stallWindowStart === null
       openStallWindow()
-      if (stallLive === "reasoning" && notice !== reportedNotice) writeStallNotice(notice)
+      if (notice !== reportedNotice) announceStall(notice, opens)
       reportedNotice = notice
       captureStallHint()
     }
@@ -3521,23 +3610,19 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       stallTimer = null
       if (streamClosed || promptAbort.signal.aborted) return
 
+      const opens = stallWindowStart === null
       const windowStart = openStallWindow()
-
-      if (stallLive === "reasoning") {
-        const silence = formatSeconds(Math.max(0, Date.now() - windowStart))
-        const evidence = windowReason
-        const notice =
-          evidence === undefined
-            ? `Kiro: no output for ${silence} - still waiting for output.`
-            : isOverloadReason(evidence)
-              ? `Kiro: no output for ${silence} - kiro-cli logged ${evidence}; the model may be overloaded and kiro-cli is retrying.`
-              : `Kiro: no output for ${silence} - kiro-cli logged ${evidence}.`
-        const hasNewEvidence = evidence !== undefined && evidence !== noticeReason
-        if (stallFragmentId === null || hasNewEvidence) {
-          writeStallNotice(notice)
-          noticeReason = evidence
-        }
-      }
+      const silence = formatSeconds(Math.max(0, Date.now() - windowStart))
+      const evidence = windowReason
+      const notice =
+        evidence === undefined
+          ? `Kiro: no output for ${silence} - still waiting for output.`
+          : isOverloadReason(evidence)
+            ? `Kiro: no output for ${silence} - kiro-cli logged ${evidence}; the model may be overloaded and kiro-cli is retrying.`
+            : `Kiro: no output for ${silence} - kiro-cli logged ${evidence}.`
+      const line = opens || retellStall && stallFragmentId === null || evidence !== undefined && evidence !== noticeReason
+      if (line) noticeReason = evidence
+      if (line || reportedNotice === undefined) announceStall(notice, opens, line)
 
       captureStallHint()
       armStallTimer()
@@ -3553,7 +3638,16 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       noticeReason = undefined
       windowReason = undefined
       reportedNotice = undefined
+      endStall()
+      statusOwed ||= noticeWithheld
+      noticeWithheld = false
       return windowMs
+    }
+
+    const stopStallTracking = (): void => {
+      stallEnabled = false
+      clearStallTimer()
+      endStall()
     }
 
     /** Close the narrated fragment (if any) with a final line. */
@@ -3585,7 +3679,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     /**
      * Stop the watchdog at turn end. Any open window is closed and counted;
      * an open fragment is closed, carrying `metadata` when no real block is
-     * left to carry it. Returns the status to attach, or undefined when the
+     * left to carry it, and an empty one carries it when the host shows the
+     * stall. Returns the status to attach, or undefined when the
      * turn never stalled.
      */
     const finishStallTracking = (
@@ -3603,6 +3698,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         : undefined
       const metadata = buildMetadata(status)
       const realBlockOpen = reasoningStarted || textStarted
+      if ((windowMs > 0 || statusOwed) && stallFragmentId === null && stallLive === "reasoning" && metadata && !realBlockOpen) {
+        const id = `stall-${streamSegment}-${stallWindows + 1}`
+        ensureStreamStarted()
+        writePart({ type: "reasoning-start", id })
+        writePart({ type: "reasoning-end", id, providerMetadata: metadata })
+      }
       closeStallFragment(
         `turn ended after ${formatSeconds(windowMs)} without further output${formatReasonSuffix(reason)}`,
         realBlockOpen ? undefined : metadata,
@@ -3669,6 +3770,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     for (const callId of params.handedOver ?? []) trackedTurn?.calls.add(callId)
 
     const flushToolCalls = async (): Promise<void> => {
+      while (heldOutput) await undefined
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       if (streamClosed || flushingToolCalls || bufferedToolCalls.length === 0) return
       bufferedToolCalls = bufferedToolCalls.filter(call => this.client.getIPCServer()?.hasPendingCall(call.callId))
@@ -3683,6 +3785,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (windowMs > 0) {
         closeStallFragment(`output resumed after ${formatSeconds(windowMs)}${formatReasonSuffix(reason)}`)
       }
+      if (streamClosed) return
 
       if (reasoningStarted) {
         reasoningStarted = false
@@ -3766,6 +3869,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
     const onToolCall = (pendingCall: PendingToolCall): void => {
       noteAnswer()
+      if (heldOutput) { heldOutput.push(() => onToolCall(pendingCall)); return }
       if (!engineFor(this.client).scopedTools && !this.client.getIPCServer()?.hasPendingCall(pendingCall.callId)) return
       trackedTurn?.calls.add(pendingCall.callId)
       if (promptAbort.signal.aborted) {
@@ -3872,7 +3976,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         }
         return
       }
+      streamUpdate(update)
+    }
 
+    const streamUpdate = (update: SessionUpdate): void => {
+      if (heldOutput) { heldOutput.push(() => streamUpdate(update)); return }
       const updateType = update.sessionUpdate
       if (STALL_UPDATES.has(updateType)) {
         const notice = stallNotice(update)
@@ -3896,6 +4004,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       // stall window first keeps the notice fragment closed before the real
       // block below opens or continues.
       noteActivity()
+      if (OUTPUT_UPDATES.has(updateType)) statusOwed = false
 
       if (updateType === "agent_message_chunk") {
         const text = (update.content as { text?: string } | undefined)?.text
@@ -3951,6 +4060,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const attachPromise = (promptPromise: Promise<{ stopReason: string }>): void => {
       promptPromise
         .then(async (result) => {
+          while (heldOutput) await undefined
           if (result.stopReason === "cancelled") this.markCancelledTurn(sessionId, affinityId, promptAbort)
           if (endedUnanswered) {
             this.config.turns?.release(promptAbort)
@@ -4113,6 +4223,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           await writer.close()
         })
         .catch(async (err: unknown) => {
+          while (heldOutput) await undefined
+          retellStall = true
+          endStall()
+          noticeWithheld = false
+          reportedNotice = undefined
           const waiting = this.pendingTurns.get(sessionId)
           // A replay without any PDF is the last one, whatever Kiro answers to it.
           const exhausted = pdfs.final === true && pdfs.rejection !== err && isKiroReply(err) && !isKiroNotLoggedInError(err)
@@ -4241,7 +4356,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
     }
 
-    return { readable, onUpdate, onToolCall, attachPromise, replayCarry, answered: () => gaveAnswer }
+    return { readable, onUpdate, onToolCall, attachPromise, replayCarry, stopStallTracking, answered: () => gaveAnswer }
   }
 
   private cancelledStreamResult(): LanguageModelV3StreamResult {
@@ -4908,7 +5023,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     if (turn.settled || !hasMedia) {
       // Original path: send tool results with content as-is
-      const { readable, onUpdate, onToolCall, attachPromise, replayCarry } = this.createPromptStream({
+      const { readable, onUpdate, onToolCall, attachPromise, replayCarry, stopStallTracking } = this.createPromptStream({
         sessionId,
         promptAbort: turn.promptAbort,
         initialOutputCharCount: turn.outputCharCount,
@@ -4937,37 +5052,42 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         },
       })
 
-      const laneRouter = this.client.getLaneRouter(), alreadySettled = turn.settled
-      if (!turn.settled) {
-        laneRouter?.updateHandler(sessionId, onToolCall)
-        this.client.setPromptCallback(sessionId, onUpdate)
-      }
-      replayCarry()
-
-      // Observe prompt settlement before steering; a settled or aborted turn cannot accept user text.
-      let promptOpen = !turn.promptAbort.signal.aborted
-      void turn.promptPromise.then(() => { promptOpen = false }, () => { promptOpen = false })
-      await Promise.resolve()
-      await this.steeringLedger.steerMessages(steeringKey, midRun, this.client, sessionId,
-        () => promptOpen && !turn.promptAbort.signal.aborted
-          && ![...turn.pendingToolCalls.keys()].some(id => this.client.getIPCServer()?.hasRetiredCall(id)))
-
-      if (!turn.settled) {
-        for (const result of withPdfTexts(toolResults, selected.texts)) {
-          this.sendToolResult(result.toolCallId, result.result, result.isError === true, result.content)
+      try {
+        const laneRouter = this.client.getLaneRouter(), alreadySettled = turn.settled
+        if (!turn.settled) {
+          laneRouter?.updateHandler(sessionId, onToolCall)
+          this.client.setPromptCallback(sessionId, onUpdate)
         }
-      }
+        replayCarry()
 
-      const unsent = engineFor(this.client).scopedTools && !alreadySettled && !turn.promptAbort.signal.aborted &&
-        this.pendingTurns.get(sessionId) === turn && !turn.failure &&
-        turn.settled && turn.settled.stopReason !== "cancelled"
-      if (!unsent) this.markSeen(sessionId, turn.affinityId, options.prompt)
-      attachPromise(unsent ? Promise.reject(endedEarly) : turn.promptPromise)
+        // Observe prompt settlement before steering; a settled or aborted turn cannot accept user text.
+        let promptOpen = !turn.promptAbort.signal.aborted
+        void turn.promptPromise.then(() => { promptOpen = false }, () => { promptOpen = false })
+        await Promise.resolve()
+        await this.steeringLedger.steerMessages(steeringKey, midRun, this.client, sessionId,
+          () => promptOpen && !turn.promptAbort.signal.aborted
+            && ![...turn.pendingToolCalls.keys()].some(id => this.client.getIPCServer()?.hasRetiredCall(id)))
 
-      return {
-        stream: readable,
-        request: { body: "[tool result resumption]" },
-        response: { headers: {} },
+        if (!turn.settled) {
+          for (const result of withPdfTexts(toolResults, selected.texts)) {
+            this.sendToolResult(result.toolCallId, result.result, result.isError === true, result.content)
+          }
+        }
+
+        const unsent = engineFor(this.client).scopedTools && !alreadySettled && !turn.promptAbort.signal.aborted &&
+          this.pendingTurns.get(sessionId) === turn && !turn.failure &&
+          turn.settled && turn.settled.stopReason !== "cancelled"
+        if (!unsent) this.markSeen(sessionId, turn.affinityId, options.prompt)
+        attachPromise(unsent ? Promise.reject(endedEarly) : turn.promptPromise)
+
+        return {
+          stream: readable,
+          request: { body: "[tool result resumption]" },
+          response: { headers: {} },
+        }
+      } catch (error) {
+        stopStallTracking()
+        throw error
       }
     }
 
@@ -5086,6 +5206,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       promptAbort,
       initialOutputCharCount: 0,
       streamSegment: 0,
+      initialStall: { stalledMs: turn.stalledMs, hint: turn.stallHint, reason: turn.stallReason },
       options,
       recoverPrompt: engineFor(this.client).scopedTools
         ? (error, partial) => this.recoverPromptStream(sessionId, options, promptAbort, error, 1, replayMedia, partial)
@@ -5266,7 +5387,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
 
     const flushReasoning = (partMetadata?: SharedV3ProviderMetadata): void => {
-      if (reasoningParts.length > 0) {
+      if (reasoningParts.length > 0 || partMetadata) {
         content.push({
           type: "reasoning",
           text: reasoningParts.join(""),

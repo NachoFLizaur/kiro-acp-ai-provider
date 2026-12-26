@@ -10,6 +10,7 @@ import {
 import { observeSubClients } from "./subclient-lifecycle"
 import { engineFor } from "./kiro-engine"
 import { firstValidWindow } from "./replay-budget"
+import type { KiroACPStallListener } from "./stall-signals"
 
 // ---------------------------------------------------------------------------
 // Types
@@ -83,6 +84,14 @@ export interface KiroACPProvider {
   cancelTurn(options: CancelTurnOptions): boolean
   /** Subscribe before host work so neither engine's cancellation can race the listener. */
   onToolCallCancelled?(listener: (callId: string) => void): () => void
+  /**
+   * Hear of every stall that starts from now on. Requests without tools send no events, whether plain chats, titles,
+   * summaries or subagents, except one without `x-session-affinity` and `x-parent-session-id` that resumes `sessionId`.
+   * With `live: "reasoning"`, a listener that answers a `start` with `true` shows the stall itself: the stream then has
+   * no text about it. While an answer is pending the notice waits; without one by the end of the stall it is written then.
+   * After unsubscribing, a listener still hears a stall that it knows up to its `end`. `afterMs: 0` turns the events off.
+   */
+  onStall?(listener: KiroACPStallListener): () => void
 }
 
 // ---------------------------------------------------------------------------
@@ -101,6 +110,7 @@ export interface KiroACPProvider {
  */
 export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPProvider {
   const cancellationListeners = new Set<(callId: string) => void>()
+  const stallListeners = new Set<KiroACPStallListener>()
   const clientOptions: ACPClientOptions = {
     cwd: settings.cwd ?? process.cwd(),
     engine: settings.engine,
@@ -186,6 +196,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
         settings.efforts?.[modelId] ??
         settings.effort,
       stall: settings.stall,
+      stallListeners,
       getEphemeralClient,
       affinityPrompts,
       affinityStore,
@@ -207,6 +218,11 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       cancellationListeners.delete(listener)
     }
   }
+  provider.onStall = listener => {
+    stallListeners.add(listener); return () => {
+      stallListeners.delete(listener)
+    }
+  }
 
   const shutdown = async (): Promise<void> => {
     const owned = [...models]
@@ -220,6 +236,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       Promise.allSettled(owned.map(model => model.shutdownSubClients())),
     ])
     cancellationListeners.clear()
+    stallListeners.clear()
     const failed = stopped.find(result => result.status === "rejected")
     if (failed) throw failed.reason
   }

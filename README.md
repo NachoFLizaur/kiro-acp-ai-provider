@@ -198,6 +198,22 @@ const kiro = createKiroAcp({
 
 v3's reports do not name their turn. If several turns of one kiro-cli process wait for the model, or a compaction runs or a session closes beside a turn, no turn shows them and only the timer applies.
 
+A host with a user interface can follow stalls as events and show them itself:
+
+```typescript
+const off = kiro.onStall?.(event => {
+  if (event.state === "end") return hideStatus(event.id)
+  showStatus(event.id, event.sessionId, event.notice) // "start" and "change"
+  return true                                         // the host shows it: no notice in the stream
+})
+```
+
+Each stall sends one `start`, a `change` for every new notice, and one `end` when output resumes, tool calls go to the host, or the turn ends, fails or is cancelled. All its events have the same `id`, and `sessionId` if the request sent `x-opencode-session-id`. `notice` is the text of the live notice; while Kiro reports no problem, it is sent again with the new seconds each time another `afterMs` passes. `since` is the time of the last activity before the stall, in epoch milliseconds.
+
+If a listener answers `start` with `true` or a promise of it, the stream gets no notice of that stall and the model's own text is not split. If the turn then ends without any output of its own, an empty reasoning part carries the metadata below, unless `live` is `"off"`. While a promise is pending the notice waits. If the stall ends first, it is written then, before the output that follows, and a later answer changes nothing. After a cancelled turn the notice is not written; a request aborted before any output still gets the empty part with the metadata, but `cancelTurn` writes none. With any other answer, or without a listener, the stream is the same as before. `live: "off"` sends the events without any notice, and `afterMs: 0` turns both off. A listener that unsubscribes during a stall still gets the rest of it, up to its `end`.
+
+Requests without tools send no events, whether they are plain chats, titles, summaries or subagents; their notice stays in the stream. The only exception is a request without `x-session-affinity` and `x-parent-session-id` that resumes the configured `sessionId`.
+
 Whenever a turn stalled (regardless of `live`), the turn's final `text-end` or `reasoning-end` part carries `providerMetadata.kiro.status` next to the credits:
 
 ```typescript

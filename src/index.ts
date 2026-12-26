@@ -75,6 +75,7 @@ export type { KiroEffort } from "./kiro-effort"
 // invariant above (no new `create*` root export).
 export { verifyAuth, verifyAuthAsync, type AuthStatus, type VerifyAuthOptions } from "./kiro-auth"
 export { stallReason } from "./kiro-log-hint"
+export type { KiroACPStallEvent, KiroACPStallListener } from "./stall-signals"
 export {
   listModels,
   type ListModelsOptions,

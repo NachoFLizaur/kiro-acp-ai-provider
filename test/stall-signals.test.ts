@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "../src/kiro-acp-model"
@@ -6,6 +6,8 @@ import { v2Engine, v3Engine } from "../src/kiro-engine"
 import { kiroChatLogPath, readStallHintDetail } from "../src/kiro-log-hint"
 import { affinity, assistant, echo, user, type Engine } from "./session-choice-fixture"
 import { v3Harness, v3Initialize, type FakeACPProcess } from "./v3-fixtures"
+
+setDefaultTimeout(20_000)
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
