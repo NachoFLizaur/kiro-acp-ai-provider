@@ -3201,6 +3201,7 @@ describe("KiroACPLanguageModel", () => {
       let callCount = 0
       const client = createMockClient({
         prompt: mock(async (opts: PromptOptions) => {
+          callCount++
           opts.onUpdate({
             sessionUpdate: "agent_message_chunk",
             content: { text: "response" },
@@ -3208,7 +3209,6 @@ describe("KiroACPLanguageModel", () => {
           return { stopReason: "end_turn" }
         }),
         getMetadata: mock(() => {
-          callCount++
           return {
             sessionId: "sess-1",
             contextUsagePercentage: 0.05 * callCount,

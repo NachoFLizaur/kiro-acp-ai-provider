@@ -26,6 +26,7 @@ import {
   endedForGood,
   type ACPClient,
   type ACPSession,
+  type PromptOptions,
   type SessionUpdate,
   type ContentBlock,
   type SessionMetadata
@@ -464,11 +465,14 @@ function mapStopReason(stopReason: string): LanguageModelV3FinishReason {
  */
 const KIRO_METERING_UNIT = "credit"
 
-/** The credits of a whole turn from ACP session metadata, if known. */
-function findCreditEntry(
-  metadata: SessionMetadata | undefined,
-): { unit: string; value: number } | undefined {
-  const value = sumCredits(metadata?.meteringUsage)
+/** Add the report of a prompt to its turn; one without credits adds nothing. */
+function addCredits(turn: PdfTurn | undefined, report: SessionMetadata["meteringUsage"]): void {
+  const credits = sumCredits(report)
+  if (turn && credits !== undefined) turn.credits = (turn.credits ?? 0) + credits
+}
+
+/** The credits of a whole turn, if known. */
+function findCreditEntry(value: number | undefined): { unit: string; value: number } | undefined {
   return value === undefined ? undefined : { unit: KIRO_METERING_UNIT, value }
 }
 
@@ -1243,6 +1247,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    */
   private ephemeralModel: KiroACPLanguageModel | null = null
   private readonly onSessionRetired = (sessionId: string, keepTurn: boolean): void => {
+    this.creditCounts.get(sessionId)?.()
     this.oneShotSessions.delete(sessionId)
     this.sessionToolsFiles.delete(sessionId)
     this.promptAborts.delete(sessionId)
@@ -1263,6 +1268,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   private readonly oneShotSessions = new Set<string>()
+  /** Adds the credits of a session's running prompt to its turn, once. */
+  private readonly creditCounts = new Map<string, () => void>()
   private readonly outputBudgets = new WeakMap<
     ReadableStream<LanguageModelV3StreamPart>,
     { parts: number; bytes: number; peakParts: number; peakBytes: number }
@@ -2625,6 +2632,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const replay: InternalCallOptions = {
           ...options,
           abortSignal: anyAbortSignal(options.abortSignal, lost.signal),
+          [pdfTurn]: lost.pdfs,
           [forkedContinuation]: lost.detached,
           [conversationOwner]: lost.conversationAffinity,
           headers: { ...options.headers, "x-session-affinity": lost.affinityId }
@@ -3991,18 +3999,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
           const cancelled = result.stopReason === "cancelled"
 
-          // Turn metering is known here — the ACP prompt has settled. Read it
-          // ONCE: this credit entry is the single source for both the
-          // part-level metadata below and the finish-event mirror. Skipped on
-          // cancel, where metering would be absent or stale (kiro-cli reports
-          // it at turn end).
+          // Turn metering is known here — the ACP prompt has settled, and
+          // `sendTurnPrompt` has added up every prompt of the turn. This credit
+          // entry is the single source for both the part-level metadata below
+          // and the finish-event mirror. Skipped on cancel: an interrupted turn
+          // reports no credits.
           const metadata = cancelled
             ? undefined
             : initialSettled
               ? initialSettled.metadata
               : this.client.getMetadata(sessionId)
           model.rememberReplayWindow(metadata)
-          const creditEntry = findCreditEntry(metadata)
+          const creditEntry = cancelled ? undefined : findCreditEntry(pdfs.credits)
 
           // DUAL EMISSION (deliberate): attach the SAME
           // `{ kiro: { credits, creditsUnit, status } }` object to BOTH the
@@ -4059,6 +4067,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           }
 
           this.totalCredits += creditEntry?.value ?? 0
+          // The calls of a lost turn can be replayed in several requests, and only one may report these.
+          pdfs.credits = undefined
 
           // Finish-event mirror (kept deliberately): some hosts (e.g.
           // opencode) consume finish metadata for cost accounting and DROP it
@@ -4072,8 +4082,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           // - `turnWallMs` (@since 3.2.0) is measured here: wall clock from
           //   the moment this segment's prompt (or tool results) were sent
           //   until the finish event. It is always present, even when kiro-cli
-          //   reported no session metadata at all, in which case it is the
-          //   only key under `kiro`.
+          //   reported no session metadata at all, in which case only known
+          //   credits stand beside it.
           const turnWallMs = Date.now() - promptStartedAt
           if (params.warnings?.length) ensureStreamStarted()
           writePart({
@@ -4089,7 +4099,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
                   credits: creditEntry?.value ?? null,
                   creditsUnit: creditEntry?.unit ?? null,
                 }
-                : { turnWallMs },
+                : { turnWallMs, ...creditsProviderMetadata(creditEntry)?.kiro },
             },
           })
 
@@ -4618,7 +4628,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         : undefined
       this.noteSentPdfs(sessionId, turnPdfs, pdfs, model)
       const wasSent = watchPromptSend(this.client, sessionId)
-      const promptPromise = this.client.prompt({
+      const promptPromise = this.sendTurnPrompt(turnPdfs, {
         sessionId,
         prompt: promptBlocks,
         onUpdate,
@@ -4640,7 +4650,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
       }
       if (sent && late && detached === !!late.detached) this.dropParkedTurn(late)
-      else if (sent && late) late.usedBeside = true
+      else if (sent && late) {
+        late.usedBeside = true
+        // This request reports the credits so far, not the one that takes the turn over later.
+        late.pdfs = { ...late.pdfs, credits: undefined }
+      }
       const replayed = replayLostTurns(
         this.client, hasHistory ? lostResults : [], promptPromise, promptAbort.signal, this.config.turns)
       // The client clears the marker of the session it prompts; one that was replaced is cleared here.
@@ -4685,6 +4699,35 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (created) await this.discardUnsentSession(session.sessionId, sessionAffinity)
       throw error
     }
+  }
+
+  /** Send a prompt and add what Kiro reports for it to its turn, when it ends or before its session is forgotten. */
+  private sendTurnPrompt(turn: PdfTurn, options: PromptOptions): Promise<{ stopReason: string }> {
+    const { sessionId } = options, { unreportedTurns } = this.client, before = this.client.getMetadata(sessionId)
+    const late = this.client.takePromptReports?.(sessionId) ?? []
+    if (late.length > 0) {
+      addCredits(unreportedTurns.get(sessionId), late.at(-1))
+      unreportedTurns.delete(sessionId)
+    }
+    const count = (result?: { stopReason: string }): void => {
+      if (this.creditCounts.get(sessionId) !== count) return
+      this.creditCounts.delete(sessionId)
+      const reports = this.client.takePromptReports?.(sessionId), metadata = this.client.getMetadata(sessionId)
+      // A prompt that was refused before it was sent leaves the metadata of the one before.
+      if (!reports) return metadata === before ? undefined : addCredits(turn, metadata?.meteringUsage)
+      // Kiro 2 reports a prompt just before its reply, but a cancelled one after it, maybe during the next one.
+      const cancelled = result?.stopReason === "cancelled", unreported = unreportedTurns.get(sessionId)
+      const own = reports.splice(result && !cancelled ? -1 : unreported ? 1 : 0)
+      // Of several reports of one prompt, the last one counts.
+      addCredits(unreported, reports.at(-1))
+      addCredits(turn, own.at(-1))
+      if (cancelled && own.length === 0) unreportedTurns.set(sessionId, turn)
+      else unreportedTurns.delete(sessionId)
+    }
+    this.creditCounts.set(sessionId, count)
+    const prompt = this.client.prompt(options)
+    void prompt.then(count, () => count())
+    return prompt
   }
 
   /** The model that serves the turn decides, not the one that received the call. */
@@ -4755,9 +4798,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         : !hasLostPrompt(this.client, turn.sessionId)
     )
       return
-    const { sessionId, detached } = turn
+    const { sessionId, detached, pdfs } = turn
     rememberLostTurn(
-      this.client, turn.pendingToolCalls.keys(), { ...this.ownerOf(turn), sessionId, detached }, this.config.turns)
+      this.client, turn.pendingToolCalls.keys(), { ...this.ownerOf(turn), sessionId, detached, pdfs }, this.config.turns)
   }
 
   private assertHistoryCurrent(sessionId: string): void {
@@ -4810,15 +4853,17 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const separate: InternalCallOptions = {
       ...options,
       abortSignal: signal,
+      [pdfTurn]: turn.pdfs,
       [forkedContinuation]: true,
       [conversationOwner]: turn.conversationAffinity,
       headers: { ...options.headers, "x-session-affinity": undefined }
     }
     try {
-      return await withConversationLocks(this.client, this.conversationKeys(options), () =>
-        this.pendingTurns.get(turn.sessionId) === turn
-          ? this.doStreamUnlocked(options)
-          : this.startFreshPrompt(separate, true), signal)
+      return await withConversationLocks(this.client, this.conversationKeys(options), () => {
+        if (this.pendingTurns.get(turn.sessionId) === turn) return this.doStreamUnlocked(options)
+        turn.pdfs = { ...turn.pdfs, credits: undefined }
+        return this.startFreshPrompt(separate, true)
+      }, signal)
     } catch (error) { if (signal.aborted) return this.cancelledStreamResult(); throw error }
   }
 
@@ -5104,7 +5149,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
     this.noteSentPdfs(sessionId, turn.pdfs, pdfs, model)
     const wasSent = watchPromptSend(this.client, sessionId)
-    followUpPromise = this.client.prompt({
+    followUpPromise = this.sendTurnPrompt(turn.pdfs, {
       sessionId,
       prompt: followUpBlocks,
       onUpdate,

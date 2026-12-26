@@ -1,5 +1,6 @@
 import type { ContinuationHistory } from "./continuation-history"
 import type { PendingToolCall } from "./ipc-server"
+import type { PdfTurn } from "./pdf-documents"
 import type { TurnRegistry } from "./turn-registry"
 
 /** The conversation that made a tool call; copies of a conversation keep the same call ids. */
@@ -16,6 +17,7 @@ export interface CallOwner {
 export interface LostTurn extends CallOwner {
   sessionId: string
   detached?: boolean
+  pdfs?: PdfTurn
   signal?: AbortSignal
 }
 

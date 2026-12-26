@@ -44,7 +44,7 @@ import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
-import type { SessionMedia } from "./pdf-documents"
+import type { PdfTurn, SessionMedia } from "./pdf-documents"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
 import {
   checkEngineCompatibility,
@@ -513,6 +513,10 @@ export class ACPClient {
   private kiroVersion = "unknown"
   private embeddedContext = false
   private readonly sessionMedia = new Map<string, SessionMedia>()
+  private readonly promptReports = new Map<string, Array<SessionMetadata["meteringUsage"]>>()
+  /** The turn whose cancelled v2 prompt has not been reported yet, by session, for every model object.
+   * @internal */
+  readonly unreportedTurns = new Map<string, PdfTurn>()
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
@@ -1379,6 +1383,8 @@ export class ACPClient {
     this.rejectStoppedRequests()
     forgetLostPrompts(this)
     this.metadata.clear()
+    this.promptReports.clear()
+    this.unreportedTurns.clear()
     this.sessionUsage.clear()
     this.logDirectory = undefined
     this.promptCallbacks.clear()
@@ -1730,6 +1736,8 @@ export class ACPClient {
     this.promptCallbacks.delete(sessionId)
     this.promptTokens.delete(sessionId)
     this.metadata.delete(sessionId)
+    this.promptReports.delete(sessionId)
+    this.unreportedTurns.delete(sessionId)
     this.sessionMedia.delete(sessionId)
     this.sessionUsage.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
@@ -1849,6 +1857,7 @@ export class ACPClient {
       })
     }
 
+    this.promptReports.delete(sessionId)
     const token = Symbol()
     this.promptTokens.set(sessionId, token)
     this.promptCallbacks.set(sessionId, onUpdate)
@@ -2265,6 +2274,15 @@ export class ACPClient {
 
   getMetadata(sessionId: string): SessionMetadata | undefined {
     return this.metadata.get(sessionId)
+  }
+
+  /** Take the credits of v2 prompts since the last call; the report of a cancelled one comes after its reply.
+   * @internal */
+  takePromptReports(sessionId: string): Array<SessionMetadata["meteringUsage"]> | undefined {
+    if (engineFor(this).scopedTools) return
+    const reports = this.promptReports.get(sessionId) ?? []
+    this.promptReports.delete(sessionId)
+    return reports
   }
 
   /** Read the reported context size from cached state.
@@ -3312,5 +3330,9 @@ export class ACPClient {
       meteringUsage: params.meteringUsage as SessionMetadata["meteringUsage"],
       turnDurationMs: params.turnDurationMs as number | undefined,
     })
+    // Other metadata tells only the context; the report that ends a prompt has a duration, credits or both.
+    if (typeof params.turnDurationMs !== "number" && !Array.isArray(params.meteringUsage)) return
+    const reports = this.promptReports.get(sessionId) ?? []
+    this.promptReports.set(sessionId, [...reports, params.meteringUsage as SessionMetadata["meteringUsage"]])
   }
 }

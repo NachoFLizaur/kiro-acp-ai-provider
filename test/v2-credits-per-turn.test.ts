@@ -82,6 +82,25 @@ test("credits that arrive after a cancelled turn are not added to the next one",
   } finally { await h.dispose() }
 })
 
+test("credits of a cancelled turn that arrive during the next one are not added to it", async () => {
+  const h = await afterTools()
+  try {
+    const abort = new AbortController()
+    h.next((message, process) => {
+      h.onCancel(() => process.reply(message.id, { stopReason: "cancelled" }))
+      abort.abort()
+    })
+    await h.send([user("stop")], { abortSignal: abort.signal })
+    h.next((message, process) => {
+      const { sessionId } = message.params
+      h.report(sessionId, [credit(9)]); h.say(sessionId); h.report(sessionId, [credit(0.5)])
+      process.reply(message.id, { stopReason: "end_turn" })
+    })
+    expect(kiroOf((await h.send([user("more")])).parts, "finish").credits).toBe(0.5)
+    expect(h.total()).toBeCloseTo(1.8421, 10)
+  } finally { await h.dispose() }
+})
+
 test("other units are ignored", async () => {
   const h = await conversation()
   try {
@@ -101,6 +120,7 @@ for (const [name, bad] of Object.entries({ "negative": [credit(-0.1)], "not a nu
         // Set directly, because JSON cannot carry every value.
         const metadata = Reflect.get(h.client, "metadata")
         metadata.set(sessionId, { ...metadata.get(sessionId), meteringUsage: metering })
+        Reflect.get(h.client, "promptReports").set(sessionId, [metering])
         process.reply(message.id, { stopReason: "end_turn" })
       })
       const { parts } = await h.send([user("more")])
