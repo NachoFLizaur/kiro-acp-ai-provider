@@ -104,6 +104,7 @@
     "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
+    "test/turn-credits.test.ts": "Pins both engines itself; full-suite coverage.",
     "test/bridge-tools-file-removal.test.ts": "Bridge file checks do not depend on the engine; full-suite coverage.",
     "test/bridge-closed-pipes.test.ts": "Runs both bridge kinds itself without an engine; full-suite coverage.",
     "test/bridge-shipped-build.test.ts": "The packaged bridge build runs in the full suite.",

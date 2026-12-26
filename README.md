@@ -219,7 +219,7 @@ providerMetadata.kiro.turnWallMs // ms from sending the prompt until finish, alw
 providerMetadata.kiro.turnDurationMs // kiro-cli's own figure, passed through unchanged (null when not reported)
 ```
 
-When `kiro-cli` reports no session metadata for a turn, the `kiro` object on `finish` contains `turnWallMs` only.
+While `kiro-cli` has reported nothing for the session, the `kiro` object on `finish` contains `turnWallMs` only, plus the credits if earlier prompts of the turn reported some. Otherwise all keys are present, and values that are not known are `null`.
 
 ## Provider Methods
 
@@ -330,7 +330,7 @@ Storage is bounded to 500,000 characters per result, 2,000,000 characters in tot
 
 ### Credits and token estimates
 
-v3 uses turn completion for per-turn credits, session usage for retained-session quota snapshots, and context usage for the context percentage. Text-end, reasoning-end and finish may mirror the **same** turn total; deduplicate per assistant message instead of adding the copies. `getQuota` is not an account balance or a lifetime total. Until Kiro first reports a v3 session's usage, that session counts as 0 credits. Isolated toolless clients report their own finish metadata; the main client's totals do not aggregate them.
+v3 uses turn completion for per-turn credits, session usage for retained-session quota snapshots, and context usage for the context percentage. Text-end, reasoning-end and finish may mirror the **same** turn total; deduplicate per assistant message instead of adding the copies. A turn's credits are the sum of all prompts the SDK sent for it, including one it cancelled for a follow-up with images or PDFs and those it repeated in a new session. Missing are requests that Kiro never reported, for example because it crashed, and interrupted or failed turns, which report no credits. Also left out are the earlier credits of a turn that is replayed for a caller without session headers after its history was rewritten, and those of a v2 prompt that ended while its tool was still running. `getQuota` is not an account balance or a lifetime total. Until Kiro first reports a v3 session's usage, that session counts as 0 credits. Isolated toolless clients report their own finish metadata; the main client's totals do not aggregate them.
 
 Output tokens are estimated from character count. v3 input stays unknown unless a configured window or a full-capacity runtime total is known; rounded category shares are not used to guess a window. Estimated output is subtracted from that context total, not counted twice. Known input is also reported in `noCache`; the cache split remains unknown. v2 keeps its 1M fallback estimate.
 

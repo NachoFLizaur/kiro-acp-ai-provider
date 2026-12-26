@@ -189,6 +189,8 @@ export interface PdfTurn {
   /** What a replay says about PDFs of earlier messages, until Kiro gives output. */
   note?: { text: string; warning: SharedV3Warning }
   rejection?: unknown
+  /** What Kiro reported so far for the prompts of this turn. */
+  credits?: number
 }
 
 /** Base64 characters that a session was sent, as Kiro keeps every copy. */
