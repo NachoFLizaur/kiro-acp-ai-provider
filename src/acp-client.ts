@@ -44,6 +44,7 @@ import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
+import type { SessionMedia } from "./pdf-documents"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
 import {
   checkEngineCompatibility,
@@ -69,10 +70,12 @@ export { KiroACPError, KiroACPConnectionError } from "./acp-errors"
 // ---------------------------------------------------------------------------
 
 export interface ContentBlock {
-  type: "text" | "image"
+  type: "text" | "image" | "resource"
   text?: string
   data?: string
   mimeType?: string
+  /** The embedded document of a `resource` block. */
+  resource?: { uri: string; mimeType: string; blob: string }
 }
 
 export interface Mode {
@@ -107,6 +110,15 @@ export interface SessionConfigOption {
 export interface SessionUpdate {
   sessionUpdate: string
   [key: string]: unknown
+}
+
+/** Whether a compaction dropped the files sent so far; the one that Kiro makes as a last resort can keep some. */
+function dropsMedia(update: SessionUpdate, loading: boolean): boolean {
+  const kiro = (update._meta as
+    { kiro?: { kind?: unknown; summarization?: { status?: unknown }; compaction?: { tier?: unknown } } } | undefined)?.kiro
+  return update.sessionUpdate === "session_info_update" &&
+    kiro?.kind === (loading ? "summarization_separator" : "summarization_completed") &&
+    (kiro.summarization?.status ?? "success") === "success" && kiro.compaction?.tier !== "brute_force"
 }
 
 /** Return the exact user text confirmed by a steering injection update. */
@@ -499,6 +511,8 @@ export class ACPClient {
   private lifetime = new AbortController()
   private starting?: { signal: AbortSignal; result: Promise<InitializeResult> }
   private kiroVersion = "unknown"
+  private embeddedContext = false
+  private readonly sessionMedia = new Map<string, SessionMedia>()
 
   private sessionMcpEntries = new Map<string, AcpStdioMcpServer[]>()
   private readonly sessionBridgePaths = new Map<string, string>()
@@ -825,6 +839,8 @@ export class ACPClient {
   ): Promise<InitializeResult> {
     this.stderrBuffer = ""
     this.kiroVersion = "unknown"
+    this.embeddedContext = false
+    this.sessionMedia.clear()
 
     // Validate cwd is an absolute path to an existing directory
     const cwd = this.options.cwd
@@ -1076,6 +1092,8 @@ export class ACPClient {
     }
     this.logDirectory = engineFor(this).logDir(result)
     if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
+    const prompts = initResult.agentCapabilities?.promptCapabilities
+    this.embeddedContext = isRecord(prompts) && prompts.embeddedContext === true
     try { this.privateAgent?.verify() } catch (error) {
       throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
     }
@@ -1481,6 +1499,7 @@ export class ACPClient {
       ? this.v3Sessions.begin(sessionId, inlineAgentId(this.options), mcpServers[0]?.name, true)
       : undefined
     if (entry && effectivePath && mcpServers.length) this.sessionBridgePaths.set(sessionId, effectivePath)
+    if (entry) this.sessionMedia.set(sessionId, { pdfChars: 0, imageChars: 0, loaded: true })
     try {
       const result = await this.sendRequest(
         "session/load",
@@ -1711,6 +1730,7 @@ export class ACPClient {
     this.promptCallbacks.delete(sessionId)
     this.promptTokens.delete(sessionId)
     this.metadata.delete(sessionId)
+    this.sessionMedia.delete(sessionId)
     this.sessionUsage.delete(sessionId)
     this.sessionMcpEntries.delete(sessionId)
     this.sessionBridgePaths.delete(sessionId)
@@ -1859,6 +1879,7 @@ export class ACPClient {
     }
 
     try {
+      if (engineFor(this).scopedTools) for (const block of prompt) this.countMedia(sessionId, block)
       // No timeout — tool execution can take arbitrarily long.
       // The abort signal is the proper cancellation mechanism.
       const result = await this.sendRequest(
@@ -2264,6 +2285,27 @@ export class ACPClient {
    * @internal */
   getStallLog(): { path: string; format: "text" | "jsonl" } | undefined {
     return engineFor(this).stallLog(this.logDirectory)
+  }
+
+  /** Read whether the running Kiro takes documents in a prompt; only v3 does.
+   * @internal */
+  acceptsDocuments(): boolean {
+    return engineFor(this).scopedTools && this.embeddedContext
+  }
+
+  private countMedia(sessionId: string, block: unknown): void {
+    if (!isRecord(block)) return
+    const { type, data, resource } = block as unknown as ContentBlock
+    const media = this.sessionMedia.get(sessionId) ?? { pdfChars: 0, imageChars: 0, loaded: false }
+    if (type === "image" && typeof data === "string") media.imageChars += data.length
+    if (type === "resource" && typeof resource?.blob === "string") media.pdfChars += resource.blob.length
+    this.sessionMedia.set(sessionId, media)
+  }
+
+  /** Read how much media a v3 session holds, rejected and repeated files included.
+   * @internal */
+  getSessionMedia(sessionId: string): Readonly<SessionMedia> | undefined {
+    return this.sessionMedia.get(sessionId)
   }
 
   // -------------------------------------------------------------------------
@@ -3164,6 +3206,11 @@ export class ACPClient {
     const update = params.update as SessionUpdate | undefined
 
     if (!update) return
+    // A load replays earlier prompts, also those from before a compaction, before its session is ready.
+    const loading = this.v3Sessions.get(sessionId ?? "")?.status.kind === "loading"
+    if (loading && update.sessionUpdate === "user_message_chunk") this.countMedia(sessionId!, update.content)
+    const media = this.sessionMedia.get(sessionId ?? "")
+    if (media && dropsMedia(update, loading)) Object.assign(media, { pdfChars: 0, imageChars: 0 })
     if (engineFor(this).scopedTools && (!sessionId || !this.outputUsable(sessionId))) return
     if (
       !engineFor(this).scopedTools && this.options.agent && sessionId && this.sessionMcpEntries.has(sessionId) &&

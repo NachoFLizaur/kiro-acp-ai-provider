@@ -5,6 +5,8 @@ export interface ReplayWindow {
   reportedContextWindow?: number
   /** Images attached to the prompt; they take room from the history only. */
   images?: number
+  /** Room for attached documents in characters, taken in the same way. */
+  documentChars?: number
 }
 
 /** One escaped field: the head is always kept, the body can be shortened. */
@@ -37,6 +39,13 @@ export function firstValidWindow(...windows: Array<number | undefined>): number 
 
 function knownWindow(window: ReplayWindow): number | undefined {
   return firstValidWindow(window.contextWindow, window.reportedContextWindow)
+}
+
+function attachmentCost(window: ReplayWindow): number {
+  const { images = 0, documentChars = 0 } = window
+  // The page count comes from the file, so documents must leave room; the cap for unknown windows is far below the real ones.
+  const share = knownWindow(window) === undefined ? 1 / 2 : 3 / 4
+  return images * IMAGE_REPLAY_CHARS + Math.min(documentChars, replayWindowChars(window) * share)
 }
 
 // Most text outside ASCII needs about one token per character instead of a quarter.
@@ -163,7 +172,7 @@ export function boundMissed(entries: ReplayEntry[], rest: string, window: Replay
   if (!groups.length) return ""
   const full = replayWindowChars(window), weighted = knownWindow(window) !== undefined
   const limit = Math.min(
-    Math.floor(full / (weighted ? 4 : 2)), full - textCost(rest, weighted) - (window.images ?? 0) * IMAGE_REPLAY_CHARS)
+    Math.floor(full / (weighted ? 4 : 2)), full - textCost(rest, weighted) - attachmentCost(window))
   const kept: string[] = []
   let size = textCost(render([HISTORY_MARKER]), weighted)
   for (const { text } of groups.reverse()) {
@@ -197,7 +206,7 @@ export function boundReplay(
   const weighted = knownWindow(window) !== undefined
   const protectedCost = textCost(protectedText, weighted)
   const historyLimit = Math.max(0, Math.min(
-    fullLimit - protectedCost - (window.images ?? 0) * IMAGE_REPLAY_CHARS,
+    fullLimit - protectedCost - attachmentCost(window),
     weighted ? Math.floor(fullLimit / 2) : fullLimit
   ))
   const limit = protectedCost + historyLimit

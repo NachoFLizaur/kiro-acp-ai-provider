@@ -9,7 +9,7 @@ import { runChecks, SETTLE_MS, type Options, type Report } from "./harness"
 import { guardScript } from "./guard"
 
 export function parse(args: string[]): Options {
-  const options: Options = { model: "claude-haiku-5.5", effort: "low", maxPrompts: 24, timeout: 60000, only: [], dryRun: false, report: `live-report-${Date.now()}.json` }
+  const options: Options = { model: "claude-haiku-5.5", effort: "low", maxPrompts: 30, timeout: 60000, only: [], dryRun: false, report: `live-report-${Date.now()}.json` }
   for (let i = 0; i < args.length; i++) {
     const flag = args[i]!
     if (["--dry-run", "--list", "--help"].includes(flag)) { options.dryRun = true; continue }

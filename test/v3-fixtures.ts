@@ -18,6 +18,13 @@ export const v3Initialize = {
   },
 }
 
+/** Let every fake Kiro v3 take documents, as the real one does, until the returned function is called. */
+export function acceptDocuments(): () => void {
+  const capabilities: Record<string, unknown> = v3Initialize.agentCapabilities
+  capabilities.promptCapabilities = { image: true, embeddedContext: true }
+  return () => { delete capabilities.promptCapabilities }
+}
+
 export function v3ConfigOptions(model = "model", effort = "medium") {
   return [{ id: "model", currentValue: model, options: [
     { value: "model", name: "Model", description: "A tool-capable model", _meta: { kiro: { hasEffort: true, effortLevels: ["low", "medium", "high"], defaultEffortLevel: "medium" } } },
@@ -50,7 +57,7 @@ export class FakeACPProcess extends EventEmitter {
     }
     this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n")
   }
-  error(id: number, code: number, message: string) { this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n") }
+  error(id: number, code: number, message: string, data?: unknown) { this.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message, data } }) + "\n") }
   notify(method: string, params: unknown) { this.stdout.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n") }
   exit(code: number) { this.stdout.end(); this.emit("exit", code, null); this.emit("close", code, null) }
   kill() { this.exit(0); return true }

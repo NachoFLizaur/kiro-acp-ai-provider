@@ -327,11 +327,11 @@ describe("trailing user messages (#7)", () => {
     expect(text).toContain(`reminder\n[Image: image/png]${separator}request\n[Image: image/jpeg]`)
   })
 
-  test("fresh PDF-only messages do not add leading, doubled, or trailing text separators", async () => {
+  test("fresh file-only messages do not add leading, doubled, or trailing text separators", async () => {
     const { calls, send } = fixture()
     for (const index of [0, 1, 2]) {
       const prompt = [user("reminder"), user("request")]
-      prompt.splice(index, 0, fileUser("application/pdf"))
+      prompt.splice(index, 0, fileUser("text/csv"))
       await send(prompt)
     }
     expect(calls.map((opts) => opts.prompt)).toEqual(Array.from({ length: 3 }, () => [
@@ -339,12 +339,12 @@ describe("trailing user messages (#7)", () => {
     ]))
   })
 
-  test("fresh image-only users count as blocks while PDF-only users add no separator blocks", async () => {
+  test("fresh image-only users count as blocks while file-only users add no separator blocks", async () => {
     const { calls, send } = fixture()
     await send([
-      fileUser("application/pdf"), user("reminder"), fileUser("application/pdf"),
-      fileUser("image/png", "native-image"), fileUser("application/pdf"),
-      user("request"), fileUser("application/pdf"),
+      fileUser("text/csv"), user("reminder"), fileUser("text/csv"),
+      fileUser("image/png", "native-image"), fileUser("text/csv"),
+      user("request"), fileUser("text/csv"),
     ])
     expect(calls[0].prompt).toEqual([
       { type: "text", text: "reminder" }, { type: "text", text: "---" },
@@ -355,13 +355,13 @@ describe("trailing user messages (#7)", () => {
 
   test("all-empty fresh groups send an empty prompt without separators", async () => {
     const { calls, send } = fixture()
-    await send([fileUser("application/pdf"), user(), user("")])
+    await send([fileUser("text/csv"), user(), user("")])
     expect(calls[0].prompt).toEqual([{ type: "text", text: "" }])
   })
 
-  test("single PDF-only and empty-text messages send an empty text block; two empty parts send a newline", async () => {
+  test("single file-only and empty-text messages send an empty text block; two empty parts send a newline", async () => {
     const { calls, send } = fixture()
-    await send([fileUser("application/pdf")])
+    await send([fileUser("text/csv")])
     await send([user("")])
     await send([user("", "")])
     expect(calls.map((opts) => opts.prompt)).toEqual([
@@ -4296,7 +4296,7 @@ describe("KiroACPLanguageModel", () => {
                 {
                   type: "file",
                   data: new Uint8Array([0x25, 0x50]),
-                  mediaType: "application/pdf",
+                  mediaType: "text/csv",
                 },
               ],
             },
@@ -4313,7 +4313,7 @@ describe("KiroACPLanguageModel", () => {
       const textContent = (capturedPrompt[0] as { text: string }).text
       expect(textContent).toContain("check this file")
       expect(textContent).not.toContain("[Image:")
-      expect(textContent).toContain("[File: application/pdf]")
+      expect(textContent).toContain("[File: text/csv]")
     })
   })
 
@@ -4609,13 +4609,13 @@ describe("KiroACPLanguageModel", () => {
             role: "user",
             content: [
               { type: "text", text: "check this" },
-              { type: "file", data: "pdfdata", mediaType: "application/pdf" },
+              { type: "file", data: "csvdata", mediaType: "text/csv" },
             ],
           },
         ]),
       )
 
-      // Only the text block should be sent; PDF is silently skipped
+      // Only the text block should be sent; the file is silently skipped
       expect(capturedPrompt).toHaveLength(1)
       expect(capturedPrompt[0]).toEqual({ type: "text", text: "check this" })
     })
