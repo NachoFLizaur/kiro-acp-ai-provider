@@ -8,6 +8,22 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file was introduced after 3.1.0 was published; the 3.1.0 entry below is
 retroactive and earlier releases are recorded by their git tags only.
 
+## [4.2.0] - 2026-12-26
+
+### Added
+
+- `provider.onStall(listener)` reports the start, the changes and the end of a stall. A
+  listener that answers `true` shows the stall itself, and the stream then has no notice.
+  Without a listener nothing changes.
+
+### Fixed
+
+- A turn's credits include every prompt the SDK sent for it, such as one it cancelled to
+  pass on an image or a PDF from a tool. The total was too low before.
+- If v2 reports no credits for a turn, it no longer shows those of the turn before.
+- After a tool returns an image or a PDF, `kiro.status` also counts the stall time from
+  before it.
+
 ## [4.1.0] - 2026-12-25
 
 ### Added
@@ -319,6 +335,7 @@ These issues are pre-existing, with fixes planned for the next release:
 See the [v3.0.0 tag](https://github.com/NachoFLizaur/kiro-acp-ai-provider/releases/tag/v3.0.0)
 and its commit history for the changes in this release.
 
+[4.2.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.0...v4.0.1
 [4.0.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v3.3.2...v4.0.0
