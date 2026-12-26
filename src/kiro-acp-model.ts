@@ -56,6 +56,7 @@ import {
 } from "./continuation-history"
 import { releaseToolCallArguments } from "./tool-call-identity"
 import { isOverloadReason, readStallHintDetail } from "./kiro-log-hint"
+import { STALL_UPDATES, stallNotice } from "./stall-signals"
 import { INSTRUCTION_DELIVERY_HIGH_WATER_PERCENT } from "./delivery-ledger"
 import { steeringLedgerFor, type SteeringLedger } from "./steering-ledger"
 import type { TurnRegistry } from "./turn-registry"
@@ -263,15 +264,17 @@ interface SubClientEntry {
 }
 
 /**
- * Stall watchdog settings. A turn is "stalled" when kiro-cli has sent no
- * session/update for `afterMs`; notices attribute overload only with log evidence.
+ * Stall watchdog settings. A turn is "stalled" when Kiro reports a problem with
+ * its request to the model, or stays silent for `afterMs` without an explanation.
+ * Notices attribute overload only to Kiro's report or its log.
  *
  * @since 3.2.0
  */
 export interface KiroACPStallSettings {
   /**
-    * Silence (ms) after which a turn counts as stalled. Default: 10_000.
-   * `0` disables the watchdog: no live fragments, no `kiro.status` metadata.
+   * Unexplained silence (ms) after which a turn counts as stalled. Default: 300_000.
+   * `0` disables the watchdog, including Kiro's reports: no live fragments, no
+   * `kiro.status` metadata.
    */
   afterMs?: number
   /**
@@ -474,8 +477,17 @@ function creditsProviderMetadata(
 // Stall status
 // ---------------------------------------------------------------------------
 
-/** Default silence before a turn counts as stalled (ms). */
-const STALL_AFTER_MS_DEFAULT = 10_000
+/** Default unexplained silence before a turn counts as stalled (ms). */
+const STALL_AFTER_MS_DEFAULT = 300_000
+
+// Shortest limit while v2 writes a tool call, which is silent for minutes when healthy.
+const TOOL_CALL_STALL_AFTER_MS = 600_000
+
+// Longer delays make setTimeout fire at once.
+const MAX_TIMER_MS = 2_147_483_647
+
+// Updates that end the silence after a `tool_call_chunk`.
+const OUTPUT_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"])
 
 /** Stall summary attached as `kiro.status` on the turn's final part ends. */
 interface StallStatus {
@@ -3015,6 +3027,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let streamStarted = false
     let textStarted = false
     let reasoningStarted = false
+    // Stays set when a stall notice closes the model's own blocks.
+    let modelOutput = false
     let outputCharCount = initialOutputCharCount
     let recoveryText = "", recoveryTextTruncated = false
     let streamClosed = false
@@ -3264,27 +3278,27 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Stall watchdog
     // -----------------------------------------------------------------------
     //
-    // Reads: the arrival of session/update notifications (any kind) and IPC
-    // tool calls, each of which counts as activity. The watchdog is armed
-    // when this stream is created (immediately before the prompt or tool
-    // results are sent), re-armed on every activity, and stopped on every
-    // exit path: finish, cancel, error and tool-call flush. A single timer
-    // handle is owned by this stream; no exit path leaves it armed.
+    // Reads: session/update notifications and IPC tool calls, which count as
+    // activity, and Kiro's reports about its model request, which do not. The
+    // timer is armed when this stream is created (immediately before the
+    // prompt or tool results are sent), re-armed on every activity, with a
+    // longer limit while Kiro writes a tool call, and stopped on every exit
+    // path: finish, cancel, error and tool-call flush.
     //
-    // A stall window opens retroactively at the last activity time when the
-    // timer fires and closes at the next activity (or at turn end). The sum
-    // of all windows is `stalledMs`, carried across tool-call segments via
-    // the pending-turn state and reported as `kiro.status` on the turn's
-    // final part ends. With `live: "reasoning"`, each window is also
-    // narrated as a reasoning fragment with its own id (never mixed into the
-    // model's own reasoning block): one notice when the timer fires, one
-    // every further `afterMs` of silence, and a closing line when output
-    // resumes or the turn ends.
+    // A stall window opens retroactively at the last activity time when Kiro
+    // reports a problem or the timer fires. It closes at the next output,
+    // without a report at any activity, or at turn end. The sum of all windows
+    // is `stalledMs`, carried across tool-call segments via the pending-turn
+    // state and reported as `kiro.status` on the turn's final part ends. With
+    // `live: "reasoning"`, each window is also narrated as a reasoning
+    // fragment with its own id (never mixed into the model's own block): a
+    // line for the report or timer that opened it, for each new report or log
+    // reason, and when output resumes or the turn ends.
     //
     // Fail directions: the timer callback and the hint lookup never reject
     // and never touch the stream after it closed; a missing or unreadable
     // kiro-cli log just yields no `hint`. `afterMs: 0` disables everything
-    // (no timer, no fragments, no `kiro.status`).
+    // (no timer, no reports, no fragments, no `kiro.status`).
     const stallAfterMs = this.config.stall?.afterMs ?? STALL_AFTER_MS_DEFAULT
     const stallEnabled = Number.isFinite(stallAfterMs) && stallAfterMs > 0
     const stallLive = this.config.stall?.live ?? "reasoning"
@@ -3297,14 +3311,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     let lastActivityAt = promptStartedAt
     /** Start of the open stall window, or null when output is flowing. */
     let stallWindowStart: number | null = null
-    /** Notices emitted for the open window (drives the interval wording). */
-    let stallNotices = 0
     /** Distinct id per narrated window so a resumed turn never re-opens a closed part. */
     let stallWindows = 0
     let stallFragmentId: string | null = null
     let noticeReason: string | undefined = undefined
+    let reportedNotice: string | undefined = undefined
     // Turn-level reasons survive output; notice wording must not reuse them.
     let windowReason: string | undefined = undefined
+    // Kiro sends no output between the start of a tool call and the complete call.
+    let writingToolCall = false
 
     const clearStallTimer = (): void => {
       if (stallTimer) {
@@ -3316,13 +3331,15 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const armStallTimer = (): void => {
       clearStallTimer()
       if (!stallEnabled || streamClosed) return
-      stallTimer = setTimeout(onStallTick, stallAfterMs)
+      const limit = writingToolCall ? Math.max(stallAfterMs, TOOL_CALL_STALL_AFTER_MS) : stallAfterMs
+      stallTimer = setTimeout(onStallTick, Math.min(limit, MAX_TIMER_MS))
     }
 
     /**
      * Capture the newest qualifying ERROR line and its full reason on each
-     * stall tick. After the read, check for a closed stream or missing detail
-     * before updating either value; in those cases keep the previous pair.
+     * stall tick and report, and when a window closes. After the read, check
+     * for a closed stream or missing detail before updating either value; in
+     * those cases keep the previous pair.
      * The lookup is best-effort and is not run when the watchdog is disabled.
      * The pre-read window start owns narration: if the window changes, keep
      * turn-level evidence but omit the window reason.
@@ -3344,18 +3361,47 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         })
     }
 
+    const openStallWindow = (): number => stallWindowStart ??= lastActivityAt
+
+    const writeStallNotice = (notice: string): void => {
+      if (stallFragmentId !== null) {
+        writePart({ type: "reasoning-delta", id: stallFragmentId, delta: `\n${notice}` })
+        return
+      }
+      // Close whatever real block is open so the notice never lands inside
+      // the model's own text or reasoning; the next real chunk re-opens it.
+      if (reasoningStarted) {
+        reasoningStarted = false
+        writePart({ type: "reasoning-end", id: reasoningId })
+      }
+      if (textStarted) {
+        textStarted = false
+        writePart({ type: "text-end", id: textId })
+      }
+      stallWindows += 1
+      stallFragmentId = `stall-${streamSegment}-${stallWindows}`
+      ensureStreamStarted()
+      writePart({ type: "reasoning-start", id: stallFragmentId })
+      writePart({ type: "reasoning-delta", id: stallFragmentId, delta: notice })
+    }
+
+    // A report is not activity: the timer keeps measuring from the last one.
+    const reportStall = (notice: string): void => {
+      if (!stallEnabled || streamClosed || promptAbort.signal.aborted) return
+      openStallWindow()
+      if (stallLive === "reasoning" && notice !== reportedNotice) writeStallNotice(notice)
+      reportedNotice = notice
+      captureStallHint()
+    }
+
     const onStallTick = (): void => {
       stallTimer = null
-      if (streamClosed) return
+      if (streamClosed || promptAbort.signal.aborted) return
 
-      if (stallWindowStart === null) {
-        stallWindowStart = lastActivityAt
-        stallNotices = 0
-      }
-      stallNotices += 1
+      const windowStart = openStallWindow()
 
       if (stallLive === "reasoning") {
-        const silence = formatSeconds(stallNotices * stallAfterMs)
+        const silence = formatSeconds(Math.max(0, Date.now() - windowStart))
         const evidence = windowReason
         const notice =
           evidence === undefined
@@ -3364,25 +3410,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
               ? `Kiro: no output for ${silence} - kiro-cli logged ${evidence}; the model may be overloaded and kiro-cli is retrying.`
               : `Kiro: no output for ${silence} - kiro-cli logged ${evidence}.`
         const hasNewEvidence = evidence !== undefined && evidence !== noticeReason
-        if (stallFragmentId === null) {
-          // Close whatever real block is open so the notice never lands inside
-          // the model's own text or reasoning; the next real chunk re-opens it.
-          if (reasoningStarted) {
-            reasoningStarted = false
-            writePart({ type: "reasoning-end", id: reasoningId })
-          }
-          if (textStarted) {
-            textStarted = false
-            writePart({ type: "text-end", id: textId })
-          }
-          stallWindows += 1
-          stallFragmentId = `stall-${streamSegment}-${stallWindows}`
-          ensureStreamStarted()
-          writePart({ type: "reasoning-start", id: stallFragmentId })
-          writePart({ type: "reasoning-delta", id: stallFragmentId, delta: notice })
-          noticeReason = evidence
-        } else if (hasNewEvidence) {
-          writePart({ type: "reasoning-delta", id: stallFragmentId, delta: `\n${notice}` })
+        if (stallFragmentId === null || hasNewEvidence) {
+          writeStallNotice(notice)
           noticeReason = evidence
         }
       }
@@ -3394,12 +3423,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     /** Close the open stall window; returns its length (0 when none was open). */
     const endStallWindow = (now: number): number => {
       if (stallWindowStart === null) return 0
-      const windowMs = Math.max(0, now - stallWindowStart)
+      // A report can open and output can close a window within one millisecond.
+      const windowMs = Math.max(1, now - stallWindowStart)
       stalledMs += windowMs
       stallWindowStart = null
-      stallNotices = 0
       noticeReason = undefined
       windowReason = undefined
+      reportedNotice = undefined
       return windowMs
     }
 
@@ -3421,6 +3451,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const reason = engineFor(this.client).scopedTools ? windowReason : stallReason
       const now = Date.now()
       lastActivityAt = now
+      if (stallWindowStart !== null) captureStallHint()
       const windowMs = endStallWindow(now)
       if (windowMs > 0) {
         closeStallFragment(`output resumed after ${formatSeconds(windowMs)}${formatReasonSuffix(reason)}`)
@@ -3538,6 +3569,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         textStarted = false
         writePart({ type: "text-end", id: textId })
       }
+      modelOutput = false
 
       ensureStreamStarted()
       const calls = bufferedToolCalls
@@ -3618,6 +3650,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         return
       }
       // kiro-cli invoking a tool is output; the flush that follows stops the watchdog.
+      writingToolCall = false
       noteActivity()
       bufferedToolCalls.push(pendingCall)
 
@@ -3713,19 +3746,36 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         return
       }
 
-      // Every session/update is activity, whatever its kind. Settling the
+      const updateType = update.sessionUpdate
+      if (STALL_UPDATES.has(updateType)) {
+        const notice = stallNotice(update)
+        if (writingToolCall) {
+          if (updateType === "stream_stall_notice") return
+          // A retry or a discard means that the call being written is lost.
+          if (notice || updateType === "stream_discarded") {
+            writingToolCall = false
+            armStallTimer()
+          }
+        }
+        if (notice) reportStall(notice)
+        return
+      }
+      if (updateType === "tool_call_chunk") writingToolCall = true
+      else if (OUTPUT_UPDATES.has(updateType)) writingToolCall = false
+      // Kiro may report a problem only once, so the notice stays until there is output.
+      else if (reportedNotice !== undefined) return
+
+      // Every other session/update is activity, whatever its kind. Settling the
       // stall window first keeps the notice fragment closed before the real
       // block below opens or continues.
       noteActivity()
-
-      const updateType = update.sessionUpdate
 
       if (updateType === "agent_message_chunk") {
         const text = (update.content as { text?: string } | undefined)?.text
         if (text) {
           outputCharCount += text.length
           if (!textStarted) {
-            textStarted = true
+            textStarted = modelOutput = true
             ensureStreamStarted()
             writePart({ type: "text-start", id: textId })
           }
@@ -3739,7 +3789,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             writePart({ type: "text-end", id: textId })
           }
           if (!reasoningStarted) {
-            reasoningStarted = true
+            reasoningStarted = modelOutput = true
             ensureStreamStarted()
             writePart({ type: "reasoning-start", id: reasoningId })
           }
@@ -3768,7 +3818,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       if (!separate) return
       if (reasoningStarted) writePart({ type: "reasoning-end", id: reasoningId })
       if (textStarted) writePart({ type: "text-end", id: textId })
-      reasoningStarted = textStarted = gaveAnswer = false
+      reasoningStarted = textStarted = modelOutput = gaveAnswer = false
     }
 
     const attachPromise = (promptPromise: Promise<{ stopReason: string }>): void => {
@@ -3950,12 +4000,12 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           // A stopped client closes its sessions, so an interrupted one loads again in the next process.
           const stopped = promptAbort.signal.aborted && !this.client.isRunning() && !hasLostProcess(this.client)
           const recovers = !streamClosed && !!params.recoverPrompt && !promptAbort.signal.aborted &&
-            (err instanceof KiroModeError || params.recoverAfterOutput || !textStarted && !reasoningStarted)
+            (err instanceof KiroModeError || params.recoverAfterOutput || !modelOutput)
           // A recovery retires the session itself, while it keeps the conversation busy.
           if (
             !recovers &&
             engineFor(this.client).scopedTools &&
-            (textStarted || reasoningStarted) &&
+            modelOutput &&
             !stopped &&
             sessionNeedsRecovery(this.client, sessionId, err)
           ) {

@@ -17,6 +17,7 @@ import { generateToollessAgentConfig } from "./agent-config"
 import { kiroChatLogPath } from "./kiro-log-hint"
 import { KiroACPError, KiroModeError } from "./acp-errors"
 import type { V3SessionEvent } from "./v3-session-registry"
+import { v3StallUpdate } from "./stall-signals"
 export { KiroModeError } from "./acp-errors"
 
 export interface KiroEngine {
@@ -26,6 +27,7 @@ export interface KiroEngine {
   checkInitialize(result: unknown): string | undefined
   logDir(result: unknown): string | undefined
   stallLog(logDir?: string): { path: string; format: "text" | "jsonl" } | undefined
+  stallUpdate?(method: string, params: Record<string, unknown>): SessionUpdate | undefined
   usageEvent?(update: SessionUpdate): KiroUsageEvent | undefined
   historyCommand?(
     command: string,
@@ -217,6 +219,7 @@ export const v3Engine: KiroEngine = {
   stallLog(logDir) {
     return logDir && isAbsolute(logDir) ? { path: join(logDir, "kiro.log"), format: "jsonl" } : undefined
   },
+  stallUpdate: v3StallUpdate,
   usageEvent(update) {
     if (update.sessionUpdate !== "session_info_update") return
     const kiro = record(update._meta) && record(update._meta.kiro) ? update._meta.kiro : undefined

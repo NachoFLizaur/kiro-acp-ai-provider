@@ -110,3 +110,29 @@ for (const windows of [1, 2]) test(`v3 watchdog reads the process log and keeps 
   if (windows === 2) expect(closing.at(-1)).not.toContain("ModelOverloaded")
   expect(h.client.getStallLog()).toEqual({ path: join(h.cwd, "kiro.log"), format: "jsonl" })
 })
+
+for (const kind of ["agent_message_chunk", "agent_thought_chunk", undefined] as const)
+  test(`a crash after a stall notice ${kind ? `behind a partial ${kind} ends the turn` : "without any output repeats the prompt"}`, async () => {
+    const h = v3Harness()
+    cleanups.push(() => h.dispose())
+    let prompts = 0, crashed = false
+    h.handle((message, process) => {
+      if (message.method !== "session/prompt") return
+      const say = (sessionUpdate: string, text: string) =>
+        process.notify("session/update", { sessionId: message.params.sessionId, update: { sessionUpdate, content: { text } } })
+      if (++prompts === 1) { if (kind) say(kind, "partial"); return true }
+      say("agent_message_chunk", "answer")
+    })
+    const model = new KiroACPLanguageModel("model", { client: h.client, stall: { afterMs: 30 } }), parts: any[] = []
+    for await (const part of (await model.doStream({ prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] })).stream) {
+      parts.push(part)
+      const partial = !kind || parts.some(part => part.delta === "partial")
+      if (crashed || !partial || part.type !== "reasoning-delta" || !part.delta.startsWith("Kiro: ")) continue
+      crashed = true
+      while (!prompts) await Bun.sleep(1)
+      h.processes[0]!.exit(1)
+    }
+    expect(crashed).toBe(true)
+    expect(prompts).toBe(kind ? 1 : 2)
+    expect(parts.some(part => part.type === "error")).toBe(!!kind)
+  })

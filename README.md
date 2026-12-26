@@ -108,7 +108,7 @@ const kiro = createKiroAcp({
   },
   mcpTimeout: 45,                 // Time limit for one tool call, in minutes (default: 45)
   stall: {                        // Stall watchdog (see Stall detection below)
-    afterMs: 10_000,              // Silence threshold in ms (default: 10_000; 0 disables)
+    afterMs: 300_000,             // Unexplained silence in ms (default: 300_000; 0 disables)
     live: "reasoning",            // "reasoning" (default) shows a live notice while stalled; "off" shows nothing
   },
   sessionId: "previous-id",       // Resume an existing session
@@ -182,19 +182,21 @@ Text-only messages sent while tools run go into the same turn, including in suba
 
 ### Stall detection
 
-When the model backend is overloaded, `kiro-cli` retries silently and the stream can go quiet for a long time. The `stall` setting makes that visible:
+A turn can go quiet because Kiro's request to the model paused, failed or was delayed. Kiro reports such problems itself, and the SDK shows them at once. The timer is only for silence that Kiro does not explain, which is why its default is long:
 
 ```typescript
 const kiro = createKiroAcp({
   stall: {
-    afterMs: 10_000,    // default; a turn counts as stalled after 10s without output
+    afterMs: 300_000,   // default; unexplained silence counts as a stall after 300s
     live: "reasoning",  // default; set to "off" to keep the transcript clean
   },
 })
 ```
 
-- **`afterMs`** (default `10_000`): how long `kiro-cli` may stay silent during a turn before it counts as stalled. The timer starts when the prompt (or a batch of tool results) is sent, resets on every update from `kiro-cli`, and is cleared when the turn finishes, errors, or hands tool calls back to your application. `0` turns stall detection off: no live notice and no `status` metadata.
-- **`live`** (default `"reasoning"`): streams a small reasoning fragment, separate from the model's own reasoning, while the turn is stalled. It opens with a neutral notice ("still waiting for output"). It mentions overload only when kiro-cli's log gives an overload reason such as `ModelOverloaded` during this silence, and quotes other reasons plainly ("kiro-cli logged Io"). It closes with `output resumed after Ns`, or `turn ended after Ns without further output`, followed by the reason in parentheses if one is known. With `"off"`, the stall is only recorded in the metadata below.
+- **`afterMs`** (default `300_000`): how long `kiro-cli` may stay silent without an explanation before the turn counts as stalled. The timer starts when the prompt (or a batch of tool results) is sent, resets on every update from `kiro-cli` except reports of a problem, after which only output resets it, and is cleared when the turn finishes, errors, or hands tool calls back to your application. On v2, while Kiro writes a tool call, the limit is 10 minutes, or `afterMs` if that is longer, and Kiro's pause message shows no notice, but a retry does. v3 does not announce that it writes one, so a call that takes longer than `afterMs` to write still looks silent there. The default leaves time for roughly 100,000 characters; a shorter value can show the notice during a healthy long call on v3. `0` turns stall detection off, including Kiro's reports: no live notice and no `status` metadata.
+- **`live`** (default `"reasoning"`): streams a small reasoning fragment, separate from the model's own reasoning, while the turn is stalled. It opens with the problem Kiro reported, in the SDK's words (`Kiro: the request to the model is delayed - Kiro reports high load.`), and adds a line for each different report. If the timer opens it, the notice is neutral ("still waiting for output"). The timer mentions overload only when kiro-cli's log gives an overload reason such as `ModelOverloaded` during this silence, and quotes other reasons plainly ("kiro-cli logged Io"). It closes with `output resumed after Ns`, or `turn ended after Ns without further output`, followed by the reason in parentheses if one is known. With `"off"`, the stall is only recorded in the metadata below.
+
+v3's reports do not name their turn. If several turns of one kiro-cli process wait for the model, or a compaction runs or a session closes beside a turn, no turn shows them and only the timer applies.
 
 Whenever a turn stalled (regardless of `live`), the turn's final `text-end` or `reasoning-end` part carries `providerMetadata.kiro.status` next to the credits:
 
