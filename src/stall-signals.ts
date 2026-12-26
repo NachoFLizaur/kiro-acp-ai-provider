@@ -1,5 +1,17 @@
 import type { SessionUpdate } from "./acp-client"
 
+/**
+ * A stall of one request, as told to `onStall` listeners: one `start`, a `change` for each new notice, and one `end`.
+ * `id` is unique to the stall, `sessionId` is the request's `x-opencode-session-id`, `notice` is the text that the
+ * stream would show, and `since` is the time of the last activity before the stall (epoch ms).
+ */
+export type KiroACPStallEvent =
+  | { id: string; sessionId?: string; state: "start" | "change"; notice: string; since: number }
+  | { id: string; sessionId?: string; state: "end" }
+
+/** Answers a `start` with `true`, or a promise of it, to show the stall instead of the stream. */
+export type KiroACPStallListener = (event: KiroACPStallEvent) => boolean | void | Promise<boolean | void>
+
 /** Updates about Kiro's request to the model. None of them is output of the turn. */
 export const STALL_UPDATES: ReadonlySet<string> = new Set(["stream_stall_notice", "retry_warning", "stream_discarded"])
 

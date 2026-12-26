@@ -2894,8 +2894,9 @@ export class ACPClient {
     }
   }
 
-  // Log nothing from the error because it can repeat model output.
-  private callHost(name: string, run: () => void): void {
+  /** Log nothing from the error because it can repeat model output.
+   * @internal */
+  callHost(name: string, run: () => void): void {
     try { run() } catch {
       if (this.reportedCallbacks.has(name)) return
       this.reportedCallbacks.add(name)
