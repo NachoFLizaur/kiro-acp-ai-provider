@@ -27,6 +27,8 @@ test("built declarations hide implementation-only client state and accept provid
     "getStallLog",
     "acceptsDocuments",
     "getSessionMedia",
+    "setRequestEffort",
+    "takeBackEffort",
     "takePromptReports",
     "unreportedTurns",
     "callHost"
