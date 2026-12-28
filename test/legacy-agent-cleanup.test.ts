@@ -57,7 +57,7 @@ for (const inherited of [false, true]) test(`a Bun-as-node helper never preloads
   const marker = join(h.cwd, "preloaded"), preload = join(h.cwd, "preload.mjs")
   fs.writeFileSync(preload, `import{writeFileSync}from'node:fs';writeFileSync(${JSON.stringify(marker)},'unsafe preload')`)
   fs.writeFileSync(join(h.agents, "bunfig.toml"), `preload = [${JSON.stringify(preload)}]\n`)
-  const values = { PATH: bin, NODE_OPTIONS: inherited ? `--import=${preload}` : "", NODE_PATH: inherited ? h.cwd : "", NODE_REPL_EXTERNAL_MODULE: inherited ? preload : "", BUN_OPTIONS: inherited ? `--preload=${preload}` : "" }
+  const values = { PATH: bin, NODE_OPTIONS: inherited ? `--import=${preload}` : "", NODE_PATH: inherited ? h.cwd : "", NODE_REPL_EXTERNAL_MODULE: inherited ? preload : "", BUN_OPTIONS: inherited ? `--preload=${preload}` : "", KIRO_API_KEY: inherited ? "made-up-key" : "" }
   const before = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]))
   try {
     Object.assign(process.env, values)

@@ -23,7 +23,7 @@ import { tmpdir } from "node:os"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
-const clearedEnvironment = { NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: "" }
+const clearedEnvironment = { NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: "", KIRO_API_KEY: "" }
 
 describe("getMcpServerName", () => {
   const cases = [

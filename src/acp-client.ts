@@ -31,7 +31,11 @@ import { createIPCServer, type IPCServer, type PendingToolCall } from "./ipc-ser
 import { deriveToolTimeLimits, type ToolTimeLimits } from "./tool-time-limit"
 import type { LaneRouter } from "./lane-router"
 import type { KiroEffort } from "./kiro-effort"
-import { verifyWorkspaceAuth } from "./kiro-auth"
+import {
+  effectiveApiKey, hostDirectories, maskApiKey, rejectedKeyError, rememberApiKey, startedApiKey, withoutPartialKey
+} from "./api-key"
+import { keyRejected } from "./kiro-log-hint"
+import { verifyStartedAuth } from "./kiro-auth"
 import { embeddedBridge, hasBytes } from "./bridge-launch"
 import {
   consumeLostPrompt,
@@ -541,7 +545,8 @@ export class ACPClient {
     entry.args.splice(3, 0, "--cwd", this.options.cwd)
     if (this.bridgeVerificationStub)
       entry.args.unshift("--input-type=module", "-e", this.bridgeVerificationStub, "--", "-")
-    const env = Object.entries(CLEARED_BRIDGE_ENVIRONMENT).map(([name, value]) => ({ name, value }))
+    const env = Object.entries({ ...CLEARED_BRIDGE_ENVIRONMENT, ...hostDirectories(this, this.options.env) })
+      .map(([name, value]) => ({ name, value }))
     return [{ name: getMcpServerName(this.agentName, toolsFilePath), command: entry.command, args: entry.args, env }]
   }
 
@@ -918,6 +923,7 @@ export class ACPClient {
     // must therefore change generation on every spawn, not just on stop().
     this.instructionDelivery.advanceGeneration()
     const env = { ...process.env, ...this.options.env }
+    rememberApiKey(this, effectiveApiKey(this.options.env))
     if (this.privateAgent) env.KIRO_AGENT_CONFIG_DIR = this.privateAgent.agentsDirectory
     if (this.privateAgent || engineFor(this).scopedTools) {
       // These CLI test overrides bypass normal agent/settings discovery. Strip
@@ -970,7 +976,8 @@ export class ACPClient {
     proc.stderr?.on("data", (chunk: Buffer) => {
       evidence.stderr(chunk)
       if (this.process !== proc) return
-      this.stderrBuffer += chunk.toString()
+      // Mask before the cut, which could leave a part of the key.
+      this.stderrBuffer = maskApiKey(this.stderrBuffer + chunk.toString(), startedApiKey(this))
       if (this.stderrBuffer.length > 4096) {
         this.stderrBuffer = this.stderrBuffer.slice(-4096)
       }
@@ -1937,6 +1944,7 @@ export class ACPClient {
       return
     }
     const { success, message } = await this.executeCommand(sessionId, "model", { value: modelId })
+    if (!success && /Failed to fetch models/.test(message) && await keyRejected(this)) throw rejectedKeyError()
     if (!success)
       throw new KiroACPError(`Model selection was not confirmed: ${message}`, -1, { reason: "model-not-confirmed" })
     this.forgetContextWindow(sessionId)
@@ -1951,15 +1959,22 @@ export class ACPClient {
 
   /** Wait for settled catalogue evidence so an unresolved model id cannot authorize a send.
    * @internal */
-  async waitForModelOption(sessionId: string, requestedModel?: string): Promise<void> {
+  async waitForModelOption(sessionId: string, requestedModel?: string, signal?: AbortSignal): Promise<void> {
     const config = engineFor(this).config
     if (!config) return
-    const ready = await this.waitForConfig(sessionId, session => config.catalogReady(session))
-    const session = this.v3Sessions.get(sessionId)?.session
-    this.assertSessionMode(sessionId)
-    const models = session?.models.availableModels ?? []
-    if (!ready && !(requestedModel !== undefined && models.length === 1 && models[0]?.modelId === requestedModel)) {
-      throw new KiroACPError("Model options did not become available within 2000ms", -1, {
+    let models: Model[] = [], ready = false
+    // With a key the log tells a rejection from a slow list, so a slow one gets more time.
+    const waits = startedApiKey(this) ? [2000, 6000] : [2000]
+    for (const timeoutMs of waits) {
+      ready = await this.waitForConfig(sessionId, session => config.catalogReady(session), timeoutMs, signal)
+      this.assertSessionMode(sessionId)
+      models = this.v3Sessions.get(sessionId)?.session?.models.availableModels ?? []
+      ready ||= requestedModel !== undefined && models.length === 1 && models[0]?.modelId === requestedModel
+      if (ready) break
+      if (await keyRejected(this)) throw rejectedKeyError()
+    }
+    if (!ready) {
+      throw new KiroACPError(`Model options did not become available within ${waits.reduce((sum, ms) => sum + ms)}ms`, -1, {
         reason: "model-options-unavailable"
       })
     }
@@ -1971,7 +1986,8 @@ export class ACPClient {
   private waitForConfig(
     sessionId: string,
     ready: (session: ACPSession) => boolean,
-    timeoutMs = 2000
+    timeoutMs = 2000,
+    signal?: AbortSignal
   ): Promise<boolean> {
     this.assertSessionMode(sessionId)
     const entry = this.v3Sessions.get(sessionId)!
@@ -1979,15 +1995,18 @@ export class ACPClient {
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout>
       let unsubscribe = () => {}
+      const onAbort = () => check()
+      const stop = () => { clearTimeout(timer); unsubscribe(); signal?.removeEventListener("abort", onAbort) }
       const check = (expired = false) => {
         try {
+          signal?.throwIfAborted()
           this.assertSessionAction(sessionId, entry)
           if (!expired && (!entry.session || !ready(entry.session))) return
-          clearTimeout(timer)
-          unsubscribe()
+          stop()
           resolve(!expired)
-        } catch (error) { clearTimeout(timer); unsubscribe(); reject(error) }
+        } catch (error) { stop(); reject(error) }
       }
+      signal?.addEventListener("abort", onAbort)
       unsubscribe = this.v3Sessions.watch(entry, () => check())
       timer = setTimeout(() => check(true), timeoutMs)
       check()
@@ -2196,11 +2215,11 @@ export class ACPClient {
           const result = await this.sendSessionRequest(history.method, { ...history.params, sessionId: target })
           if (!isRecord(result) || result.success !== undefined && typeof result.success !== "boolean")
             throw new KiroACPError("Invalid response from session compact: invalid success field", -1)
-          return {
+          return this.maskFailedCommand({
             ...result,
             success: result.success !== false,
             message: typeof result.message === "string" ? result.message : ""
-          }
+          })
         } finally { this.compactingSessions.delete(target) }
       }).finally(() => { if (history.kind === "clear") this.queuedClears.delete(current) })
     }
@@ -2219,7 +2238,11 @@ export class ACPClient {
     // Kiro v2 drops the effort when a model is selected; without a value both commands only ask.
     if (commandResult.success && args.value && (command === "effort" || command === "model" && !engineFor(this).config))
       this.requestEfforts.delete(sessionId)
-    return commandResult
+    return this.maskFailedCommand(commandResult)
+  }
+
+  private maskFailedCommand(result: CommandResult): CommandResult {
+    return result.success ? result : maskApiKey(result, startedApiKey(this))
   }
 
   /** Resolve a clear replacement without loading the superseded session.
@@ -2409,11 +2432,11 @@ export class ACPClient {
   }
 
   getStderr(): string {
-    return this.stderrBuffer
+    return withoutPartialKey(this.stderrBuffer, startedApiKey(this))
   }
 
   private formatRecentStderr(): string {
-    const stderr = this.stderrBuffer.trim()
+    const stderr = this.getStderr().trim()
     return stderr ? `\n\nkiro-cli stderr:\n${stderr}` : ""
   }
 
@@ -2865,8 +2888,8 @@ export class ACPClient {
              * definitive installed, logged-out result permits the marker;
              * all other results fall through to the generic timeout with stderr.
              */
-            const auth = verifyWorkspaceAuth(this.options.cwd, this.options.env)
-            if (auth.installed && !auth.authenticated && !auth.inconclusive) {
+            const auth = verifyStartedAuth(this, this.options.cwd, this.options.env)
+            if (auth?.installed && !auth.authenticated && !auth.inconclusive) {
               reject(new KiroACPError(NOT_LOGGED_IN_MESSAGE, -1, { reason: KIRO_NOT_LOGGED_IN_REASON }))
               return
             }
@@ -2986,6 +3009,7 @@ export class ACPClient {
     this.pending.delete(msg.id)
 
     if (msg.error) {
+      msg.error = maskApiKey(msg.error, startedApiKey(this))
       let errorMessage = typeof msg.error.message === "string" && msg.error.message
         ? msg.error.message : `JSON-RPC error (code: ${msg.error.code ?? "unknown"})`
       // -32603 is the generic JSON-RPC "Internal error"; the real cause is in
@@ -3161,6 +3185,10 @@ export class ACPClient {
     return { outcome: { outcome: "cancelled" } }
   }
 
+  private tellExtension(method: string, params: Record<string, unknown>): void {
+    this.callHost("onExtension", () => this.options.onExtension?.(method, maskApiKey(params, startedApiKey(this))))
+  }
+
   private handleNotification(msg: JsonRpcNotification): void {
     // Only the closes of a stop are still of interest; their side effects must not retire a session.
     if (this.closingSessions) return
@@ -3170,7 +3198,7 @@ export class ACPClient {
     if (engineFor(this).scopedTools) {
       const sessionId = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined
       if (!sessionId) {
-        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
+        this.tellExtension(msg.method, params)
         this.reportStall(msg.method, params)
         return
       }
@@ -3185,7 +3213,7 @@ export class ACPClient {
       const meta = update && isRecord(update._meta) && isRecord(update._meta.kiro) ? update._meta.kiro : undefined
       if (["_kiro/policy/changed", "_kiro/sessions/changed", "_kiro/display_error"].includes(msg.method) ||
         (update?.sessionUpdate === "session_info_update" && meta?.kind === "display_error")) {
-        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
+        this.tellExtension(msg.method, params)
         return
       }
       if (msg.method === "_kiro/mcp/status") {
@@ -3203,7 +3231,7 @@ export class ACPClient {
           this.invalidateSession(sessionId, "bridge-status-failed")
         else if (own.some(server => !["connected", "connecting"].includes(server.status)))
           this.invalidateSession(sessionId, "malformed-bridge-status")
-        else this.callHost("onExtension", () => this.options.onExtension?.(msg.method, { ...params, servers: own }))
+        else this.tellExtension(msg.method, { ...params, servers: own })
         return
       }
       if (event) {
@@ -3235,7 +3263,7 @@ export class ACPClient {
       case "_kiro.dev/compaction/status":
       case "_kiro.dev/clear/status":
         this.handleHistoryStatus(msg.method, params)
-        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
+        this.tellExtension(msg.method, params)
         break
 
       case "_kiro.dev/commands/available": {
@@ -3251,7 +3279,7 @@ export class ACPClient {
       }
 
       default:
-        this.callHost("onExtension", () => this.options.onExtension?.(msg.method, params))
+        this.tellExtension(msg.method, params)
         this.reportStall(msg.method, params, params.sessionId as string | undefined)
         break
     }

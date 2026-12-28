@@ -1,9 +1,11 @@
 import { describe, test, expect, spyOn, beforeEach, afterEach } from "bun:test"
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
-import { join } from "node:path"
+import * as fs from "node:fs"
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { delimiter, join } from "node:path"
 import * as os from "node:os"
 import * as childProcess from "node:child_process"
 import { verifyAuth, verifyAuthAsync, resetAuthCache, type AuthStatus } from "../src/kiro-auth"
+import { resolveKiroExecutable } from "../src/kiro-command"
 import { bin as kiroTestBin } from "./setup-kiro-path"
 
 // ---------------------------------------------------------------------------
@@ -395,13 +397,77 @@ describe("verifyAuth: whoami --format json detection rule", () => {
       expect(undecided.inconclusive).toBe(true)
     })
 
-    test("any other version failure => installed false and never inconclusive", () => {
+    test("a missing kiro-cli => installed false and never inconclusive", () => {
       const err = Object.assign(new Error("spawn kiro-cli ENOENT"), { code: "ENOENT", status: null })
       spies.push(mockKiroCli({ version: err, whoami: WHOAMI_LOGGED_IN }))
       mockHome()
 
       expect(verifyAuth()).toEqual({ installed: false, authenticated: false })
     })
+  })
+})
+
+// A kiro-cli that exists but could not be run says nothing about its login.
+describe("inconclusive marker of a failed version probe (sync and async)", () => {
+  const restore: Array<() => void> = []
+  beforeEach(resetAuthCache)
+  afterEach(() => { while (restore.length) restore.pop()!() })
+
+  async function probeBoth(version: Error) {
+    const sync = mockKiroCli({ version, whoami: WHOAMI_LOGGED_IN }), async = mockKiroCliAsync({ version, whoami: WHOAMI_LOGGED_IN })
+    restore.push(() => sync.mockRestore(), () => async.spy.mockRestore())
+    const results = [verifyAuth(), await verifyAuthAsync({ fresh: true })]
+    expect(async.calls.some(call => call.args.includes("whoami"))).toBe(false)
+    return results
+  }
+
+  const failures: Array<[string, Record<string, unknown>]> = [
+    ...["EAGAIN", "EMFILE", "EBUSY", "EPERM", "EACCES"].map((code): [string, Record<string, unknown>] =>
+      [code, { code, syscall: "spawn kiro-cli", status: null }]),
+    ["SIGKILL", { code: null, signal: "SIGKILL", killed: true, status: null }],
+    ["a nonzero exit", { code: 1, status: 1 }],
+    ["an unreadable current directory", { code: "ENOENT", syscall: "uv_cwd" }],
+  ]
+  for (const [name, fields] of failures) test(`${name} => installed false, inconclusive true`, async () => {
+    for (const status of await probeBoth(Object.assign(new Error("failed"), fields)))
+      expect(status).toEqual({ installed: false, authenticated: false, inconclusive: true })
+  })
+
+  test("a spawn that finds no executable is definitive", async () => {
+    for (const status of await probeBoth(Object.assign(new Error("spawn kiro-cli ENOENT"), { code: "ENOENT", syscall: "spawn kiro-cli" })))
+      expect(status).toEqual({ installed: false, authenticated: false })
+  })
+
+  test.skipIf(process.platform === "win32")("a kiro-cli without execute permission is inconclusive, an unreadable directory beside it is not", async () => {
+    const root = mkdtempSync(join(os.tmpdir(), "kiro-permission-")), closed = join(root, "closed"), empty = join(root, "empty"), bin = join(root, "bin")
+    restore.push(() => { chmodSync(closed, 0o700); rmSync(root, { recursive: true, force: true }) })
+    for (const directory of [closed, empty, bin]) mkdirSync(directory)
+    writeFileSync(join(bin, "kiro-cli"), "#!/bin/sh\nexit 0\n", { mode: 0o600 })
+    chmodSync(closed, 0)
+    const message = "No kiro-cli executable on an absolute PATH entry outside the current directory"
+    for (const [PATH, code] of [[[closed, bin, empty], "EACCES"], [[closed, empty, join(root, "absent")], "ENOENT"]] as const) {
+      const env = { PATH: PATH.join(delimiter) }
+      expect(() => resolveKiroExecutable(env, root)).toThrow(expect.objectContaining({ message, code }))
+      const expected = { installed: false, authenticated: false, ...(code === "EACCES" ? { inconclusive: true as const } : {}) }
+      expect(verifyAuth({ env })).toEqual(expected)
+      expect(await verifyAuthAsync({ env, fresh: true })).toEqual(expected)
+    }
+  })
+
+  test("a passing error during the search is inconclusive", () => {
+    const realpath = spyOn(fs.realpathSync, "native")
+    restore.push(() => realpath.mockRestore())
+    realpath.mockImplementation(((path: string) => {
+      if (path === "/busy") throw Object.assign(new Error("too many open files"), { code: "EMFILE" })
+      return path
+    }) as typeof fs.realpathSync.native)
+    expect(() => resolveKiroExecutable({ PATH: "/busy" }, "/workspace")).toThrow(expect.objectContaining({ code: "EMFILE" }))
+  })
+
+  test("a PATH without kiro-cli is definitive", async () => {
+    const env = { PATH: os.tmpdir() }
+    expect(verifyAuth({ env })).toEqual({ installed: false, authenticated: false })
+    expect(await verifyAuthAsync({ env, fresh: true })).toEqual({ installed: false, authenticated: false })
   })
 })
 
@@ -522,7 +588,7 @@ describe("verifyAuthAsync: async probe, shared memo, coalescing", () => {
     // Pathological: no code, no signal, no captured output on either spawn.
     mockAsync({ version: new Error("boom"), whoami: new Error("kaboom") })
 
-    await expect(verifyAuthAsync()).resolves.toEqual({ installed: false, authenticated: false })
+    await expect(verifyAuthAsync()).resolves.toEqual({ installed: false, authenticated: false, inconclusive: true })
   })
 
   test("tokenPath is reported only when the token file exists", async () => {
@@ -720,7 +786,7 @@ describe("verifyAuthAsync: async probe, shared memo, coalescing", () => {
       mockHome()
       mockAsync({ version: new Error("boom"), whoami: new Error("kaboom") })
 
-      await expect(verifyAuthAsync({ fresh: true })).resolves.toEqual({ installed: false, authenticated: false })
+      await expect(verifyAuthAsync({ fresh: true })).resolves.toEqual({ installed: false, authenticated: false, inconclusive: true })
     })
   })
 
@@ -804,7 +870,7 @@ describe("verifyAuthAsync: async probe, shared memo, coalescing", () => {
       expect(undecided.inconclusive).toBe(true)
     })
 
-    test("any other version failure => installed false and never inconclusive", async () => {
+    test("a missing kiro-cli => installed false and never inconclusive", async () => {
       mockHome()
       const err = Object.assign(new Error("spawn kiro-cli ENOENT"), { code: "ENOENT" })
       const { calls } = mockAsync({ version: err, whoami: WHOAMI_LOGGED_IN })

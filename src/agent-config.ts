@@ -66,9 +66,9 @@ export interface McpServerConfigEntry {
   env?: Record<string, string>
 }
 
-/** Inherited variables that would load code into the bridge or change its runtime. */
+/** Inherited variables that would load code into the bridge or change its runtime, and the API key it does not need. */
 export const CLEARED_BRIDGE_ENVIRONMENT = {
-  NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: ""
+  NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: "", KIRO_API_KEY: ""
 }
 
 /** Share bridge command arguments between agent configs and session requests. */

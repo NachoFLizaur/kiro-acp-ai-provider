@@ -32,7 +32,8 @@ import {
   type SessionMetadata
 } from "./acp-client"
 import type { KiroEffort } from "./kiro-effort"
-import { verifyWorkspaceAuth } from "./kiro-auth"
+import { startedApiKey } from "./api-key"
+import { verifyStartedAuth } from "./kiro-auth"
 import {
   persistSession,
   loadPersistedSession,
@@ -554,7 +555,7 @@ function formatReasonSuffix(reason: string | undefined): string {
 // Stream error construction
 // ---------------------------------------------------------------------------
 
-function buildStreamError(err: unknown, workspace: string, env?: Record<string, string>): Error {
+function buildStreamError(err: unknown, client: ACPClient): Error {
   if (
     err instanceof KiroACPError &&
     (err.data as { reason?: unknown } | undefined)?.reason === KIRO_NOT_LOGGED_IN_REASON
@@ -575,8 +576,8 @@ function buildStreamError(err: unknown, workspace: string, env?: Record<string, 
      * installed, logged-out result permits logout wording and the marker;
      * authenticated, inconclusive or missing-CLI results keep the generic error.
      */
-    const auth = verifyWorkspaceAuth(workspace, env)
-    if (auth.installed && !auth.authenticated && !auth.inconclusive) {
+    const auth = verifyStartedAuth(client, client.getCwd(), clientEnvironment(client))
+    if (auth?.installed && !auth.authenticated && !auth.inconclusive) {
       const originalData = typeof err.data === "object" && err.data !== null ? err.data : {}
       return new KiroACPError(
         `Kiro could not complete the request and does not appear logged in. Run 'kiro-cli whoami' to check auth and 'kiro-cli doctor' to diagnose installation, credential, or environment issues; then 'kiro-cli login' if needed (or /connect in opencode). Original: ${err.message}`,
@@ -1822,8 +1823,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
    * Update the session only after setModel resolves, preserving its model list.
    * Rejections propagate and prevent the prompt; no instance cache bypasses this.
    */
-  private async ensureModel(session: ACPSession, modelId = this.modelId): Promise<void> {
-    if (engineFor(this.client).config) await this.client.waitForModelOption(session.sessionId, modelId)
+  private async ensureModel(session: ACPSession, modelId = this.modelId, signal?: AbortSignal): Promise<void> {
+    if (engineFor(this.client).config) await this.client.waitForModelOption(session.sessionId, modelId, signal)
     // Validate before the current-id shortcut so an advertised catalogue cannot be bypassed.
     const advertised = session.models?.availableModels
     if (advertised?.length && !advertised.some(model => model.modelId === modelId)) {
@@ -3503,7 +3504,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
       const engine = engineFor(this.client)
       const log = engine.scopedTools ? this.client.getStallLog() : engine.stallLog()
       if (engine.scopedTools && !log) return
-      readStallHintDetail(readWindowStart ?? promptStartedAt, log?.path, log?.format)
+      readStallHintDetail(readWindowStart ?? promptStartedAt, log?.path, log?.format, startedApiKey(this.client))
         .then((detail) => {
           if (streamClosed || detail === undefined) return
           stallHint = detail.hint
@@ -4352,7 +4353,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
             })
           }
 
-          const error = buildStreamError(err, this.client.getCwd(), clientEnvironment(this.client))
+          const error = buildStreamError(err, this.client)
           const kind = tooLarge ? "too-large" : exhausted ? "last" : pdfs.rejection === err ? "refused" : undefined
           writePart({ type: "error", error: kind && isKiroReply(err) && !isKiroNotLoggedInError(error) ? pdfError(err, kind) : error })
 
@@ -4486,7 +4487,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         const retry = () => { this.retireReplacedBridge(previous) }
         void this.pendingTurns.get(previous)?.promptPromise.then(retry, retry)
       }
-      await this.ensureModel(acquired.session, model.modelId)
+      await this.ensureModel(acquired.session, model.modelId, options.abortSignal)
       await this.ensureEffort(acquired.session, model.resolveRequestedEffort(options), options.abortSignal)
       this.assertHistoryCurrent(acquired.session.sessionId)
       const lane = this.sessionToolsFiles.get(acquired.session.sessionId)

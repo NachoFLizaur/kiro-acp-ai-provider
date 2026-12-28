@@ -18,7 +18,7 @@ npm install kiro-acp-ai-provider @ai-sdk/provider
 ## Prerequisites
 
 - **Node.js 20+** (enforced via `engines.node`) or **Bun**
-- **kiro-cli** in a directory that `PATH` lists by its absolute path (skipped: relative entries, the workspace, the host's current directory, and their `node_modules/.bin` folders), and authenticated:
+- **kiro-cli** in a directory that `PATH` lists by its absolute path (skipped: relative entries, the workspace, the host's current directory, and their `node_modules/.bin` folders), and authenticated, or with an [API key](#api-key):
   ```bash
   kiro-cli login
   ```
@@ -43,6 +43,33 @@ for await (const text of result.textStream) {
 
 await kiro.shutdown()
 ```
+
+## API key
+
+Instead of a login, kiro-cli accepts an API key in `KIRO_API_KEY`. Kiro [documents it](https://kiro.dev/docs/cli/headless/) for non-interactive use, such as CI. It needs a paid plan, and in a managed subscription an administrator may have to allow keys first.
+
+Set the variable for your app, or pass it with `env`, which wins; an empty value means no key. `listModels()` takes the same `env`:
+
+```typescript
+const env = { KIRO_API_KEY: key }
+const kiro = createKiroAcp({ cwd: process.cwd(), env })
+const models = await listModels({ cwd: process.cwd(), env })
+```
+
+In GitHub Actions, for example:
+
+```yaml
+- run: curl -fsSL https://cli.kiro.dev/install | bash
+- run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+- run: node review.mjs
+  env:
+    KIRO_API_KEY: ${{ secrets.KIRO_API_KEY }}
+```
+
+- A stored login wins over the key. Run `kiro-cli logout` to use the key.
+- `kiro-cli whoami` does not check a key, so `verifyAuth()` and `verifyAuthAsync()` cannot tell whether it works. With `{ env: { KIRO_API_KEY: "" } }` they report the stored login alone. After errors and timeouts, the SDK does not ask `whoami` if kiro-cli was started with a key.
+- If Kiro sends no model list and its log says that it rejected the key, `listModels()` and requests fail with `data.reason === "api-key-rejected"`. A key that stops working in an open session gives Kiro's own error.
+- The SDK empties the variable for its bridge, which with a key gets the host's own `HOME` and `XDG_DATA_HOME` if `env` changes them, and masks the key in errors, stall hints, `onExtension` data and its debug file. Kiro's own child processes can inherit it.
 
 ## How it works
 
@@ -287,7 +314,10 @@ const quota = await getQuota({ client: kiro.getClient() })
 
 Both probes accept `{ env: { HOME: "..." } }` overrides, cached separately for each environment. Only `verifyAuthAsync` accepts `fresh`.
 
-`AuthStatus.inconclusive` (since 3.3.0, always `true` when present) tells you that `authenticated: false` is a default rather than evidence: kiro-cli is installed, but the `whoami` probe timed out or could not be spawned at all (an error such as `ENOENT` or `EACCES` with no exit status). It is absent whenever kiro-cli answered, including a non-zero exit that still printed output, and on every `installed: false` result. Consumers that act on a logout (for example by removing stored credentials) should ignore inconclusive results and probe again later. The `--version` step is unaffected: a timeout there still means `installed: true` and `whoami` decides, and any other failure still means `installed: false`.
+`AuthStatus.inconclusive` (since 3.3.0, always `true` when present) tells you that `authenticated: false` is a default rather than evidence. If you act on a logout, for example by removing stored credentials, ignore such a result and probe again later. There are two cases:
+
+- With `installed: true`, `whoami` timed out or could not be started.
+- With `installed: false` (since 4.2.1), `--version` failed although kiro-cli is not missing, for example because it has no execute permission. A timeout of `--version` counts as installed, and `whoami` decides.
 
 ## Models
 
@@ -296,6 +326,7 @@ starts a temporary private client and returns exact runtime IDs while it ends in
 It tries v3 first unless you pass `engine`, so pass the engine you force for the provider.
 v3 reads model/effort config options without switching through every model. v2
 queries each model's effort options and best-effort restores the original model.
+Since 4.2.1 it accepts `env`, with the same meaning as for the provider.
 
 Use an id that `listModels()` returns. v3 refuses any other id before the prompt with
 `data.reason === "unknown-model"`. If Kiro's model list is not ready in time, the reason is

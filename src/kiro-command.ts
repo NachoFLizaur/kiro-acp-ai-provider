@@ -3,7 +3,8 @@ import { tmpdir } from "node:os"
 import { delimiter, dirname, isAbsolute, join, parse, resolve, win32 } from "node:path"
 import { isInsideDirectory } from "./private-filesystem"
 
-function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
+/** Read a variable; Windows ignores the case of its name. */
+export function variable(env: NodeJS.ProcessEnv, name: string): string | undefined {
   if (process.platform !== "win32") return env[name]
   return Object.entries(env).findLast(([key]) => key.toLowerCase() === name.toLowerCase())?.[1]
 }
@@ -13,7 +14,11 @@ export function excludedDirectories(workspace: string): string[] {
   try { return [workspace, process.cwd()] } catch { return [workspace] }
 }
 
-/** Resolve outside `excluded` before spawn so PATH cannot run workspace code. Only its first directory must exist. */
+// Any other error of a PATH entry only means that nothing can be run from there, as for a shell.
+const PASSING_ERRORS = ["EMFILE", "ENFILE", "EAGAIN", "EBUSY", "EIO", "ENOMEM"]
+
+/** Resolve outside `excluded` before spawn so PATH cannot run workspace code. Only its first directory must exist.
+ * The error has the code `ENOENT`, unless a kiro-cli was found that cannot be used or the search failed for the moment. */
 export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excluded: string | readonly string[]): string {
   const windows = process.platform === "win32"
   const folded = (path: string) => windows ? path.toLowerCase() : path
@@ -28,6 +33,11 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excluded: string |
   const extensions = windows
     ? (variable(env, "PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(ext => /^\.(?:com|exe|bat|cmd)$/i.test(ext))
     : [""]
+  let cause = "ENOENT"
+  const failed = (error: unknown, found: boolean) => {
+    const { code } = error as NodeJS.ErrnoException
+    if (cause === "ENOENT" && code && (found || PASSING_ERRORS.includes(code))) cause = code
+  }
   for (const entry of (variable(env, "PATH") ?? "").split(windows ? ";" : delimiter)) {
     if (!isAbsolute(entry)) continue
     try {
@@ -39,20 +49,22 @@ export function resolveKiroExecutable(env: NodeJS.ProcessEnv, excluded: string |
           ? files!.find(file => file.toLowerCase() === `kiro-cli${extension}`.toLowerCase())
           : "kiro-cli"
         if (!name) continue
+        let found = windows
         try {
           const path = realpathSync.native(join(directory, name))
+          found = true
           if (same(dirname(path)) || !statSync(path).isFile()) continue
           if (windows && /\.(?:cmd|bat)$/i.test(path) && /["%!^\r\n]/.test(path)) continue
           if (windows) return path
           accessSync(path, constants.X_OK)
           // Multi-call shims dispatch on the name they are started under.
           return join(directory, name)
-        } catch { /* try the next executable or PATH entry */ }
+        } catch (error) { failed(error, found) /* try the next executable or PATH entry */ }
       }
-    } catch { /* missing or unreadable PATH entries are not candidates */ }
+    } catch (error) { failed(error, false) }
   }
   throw Object.assign(new Error("No kiro-cli executable on an absolute PATH entry outside the current directory"), {
-    code: "ENOENT"
+    code: cause
   })
 }
 
@@ -68,6 +80,9 @@ export function neutralKiroCwd(): string {
 /** Force Windows' search guard before spawn so executable lookup cannot fall back to cwd. */
 export function kiroLaunch(executable: string, environment: NodeJS.ProcessEnv = process.env) {
   const env: NodeJS.ProcessEnv = { ...environment }
+  // Node and Bun would quote the value in their own error.
+  if (variable(env, "KIRO_API_KEY")?.includes("\0"))
+    throw new Error("KIRO_API_KEY contains a NUL character. A key file must be saved as UTF-8, not UTF-16.")
   const windows = process.platform === "win32"
   if (windows) {
     const path = variable(env, "PATH")
