@@ -3,19 +3,18 @@ import { execFile, execFileSync } from "node:child_process"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { createHash } from "node:crypto"
+import { effectiveApiKey, startedApiKey } from "./api-key"
 import { kiroLaunch, neutralKiroCwd, resolveKiroExecutable } from "./kiro-command"
 
 export interface AuthStatus {
   installed: boolean
   authenticated: boolean
   /**
-   * Present (always `true`) when kiro-cli is installed but the whoami probe
-   * could not answer: it timed out, or it could not be spawned at all (a
-   * spawn error such as `ENOENT`/`EACCES` with no exit status). In that case
-   * `authenticated` is `false` by default rather than by evidence, so
-   * consumers deciding on a logout should not treat it as one. Absent when
-   * kiro-cli answered (including a non-zero exit that still printed output)
-   * and on every `installed: false` result.
+   * Present (always `true`) when `authenticated: false` is a default rather
+   * than evidence, so it must not be taken for a logout:
+   * - with `installed: true`, `whoami` timed out or could not be started;
+   * - with `installed: false` (since 4.2.1), `--version` failed although
+   *   kiro-cli is not missing, for example without execute permission.
    * @since 3.3.0
    */
   inconclusive?: true
@@ -151,6 +150,12 @@ function isSpawnError(err: unknown): boolean {
   return typeof e?.code === "string" && typeof e?.status !== "number"
 }
 
+/** True when there is no kiro-cli to run. A deleted current directory is an `ENOENT` too, but of another call. */
+function isMissingExecutable(err: unknown): boolean {
+  const e = err as { code?: unknown; syscall?: unknown }
+  return e?.code === "ENOENT" && (typeof e.syscall !== "string" || e.syscall.startsWith("spawn"))
+}
+
 // ---------------------------------------------------------------------------
 // Shared probe core. The sync (verifyAuth) and async (verifyAuthAsync) paths
 // differ only in spawn mechanics (execFileSync vs callback execFile); every
@@ -171,12 +176,13 @@ interface ExecOutcome {
 /**
  * Version step (install gate): success => installed with a trimmed version;
  * timeout => the command launched but did not answer quickly enough, so it is
- * not a missing install (version unknown); any other failure => not installed.
+ * not a missing install (version unknown); any other failure => not installed,
+ * and `inconclusive` unless the executable is really missing.
  */
-function deriveVersionStep(outcome: ExecOutcome): { installed: boolean; version?: string } {
+function deriveVersionStep(outcome: ExecOutcome): { installed: boolean; version?: string; inconclusive?: true } {
   if (outcome.error === undefined) return { installed: true, version: outcome.stdout.trim() }
   if (isTimeoutError(outcome.error)) return { installed: true }
-  return { installed: false }
+  return { installed: false, ...(isMissingExecutable(outcome.error) ? {} : { inconclusive: true as const }) }
 }
 
 /**
@@ -284,7 +290,7 @@ function execAsyncOutcome(
  */
 function probeAuth(env?: Record<string, string>, workspace?: string): AuthStatus {
   const versionStep = deriveVersionStep(execSyncOutcome(["--version"], VERSION_TIMEOUT_MS, env, workspace))
-  if (!versionStep.installed) return { installed: false, authenticated: false }
+  if (!versionStep.installed) return { ...versionStep, authenticated: false }
 
   const whoamiStep = deriveWhoamiStep(
     execSyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS, env, workspace),
@@ -299,7 +305,7 @@ function probeAuth(env?: Record<string, string>, workspace?: string): AuthStatus
  */
 async function probeAuthAsync(env?: Record<string, string>): Promise<AuthStatus> {
   const versionStep = deriveVersionStep(await execAsyncOutcome(["--version"], VERSION_TIMEOUT_MS, env))
-  if (!versionStep.installed) return { installed: false, authenticated: false }
+  if (!versionStep.installed) return { ...versionStep, authenticated: false }
 
   const whoamiStep = deriveWhoamiStep(
     await execAsyncOutcome(["whoami", "--format", "json"], WHOAMI_TIMEOUT_MS, env),
@@ -346,6 +352,13 @@ export function verifyWorkspaceAuth(workspace?: string, overrides: Record<string
   const value = probeAuth()
   authCache = { value, expiresAt: Date.now() + AUTH_CACHE_TTL_MS }
   return value
+}
+
+/** Ask about the login of a client's running process. With an API key whoami is slow and never reports a logout, so it is not asked. */
+export function verifyStartedAuth(client: object, workspace: string, env?: Record<string, string>): AuthStatus | undefined {
+  if (startedApiKey(client)) return
+  // A key that the host set after the start would hide the login.
+  return verifyWorkspaceAuth(workspace, effectiveApiKey(env) ? { ...env, KIRO_API_KEY: "" } : env)
 }
 
 // One in-flight async probe at a time. A caller polling every few seconds can

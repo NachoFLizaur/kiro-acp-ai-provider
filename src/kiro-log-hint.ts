@@ -2,6 +2,7 @@ import { lstat, open } from "node:fs/promises"
 import { constants } from "node:fs"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, resolve } from "node:path"
+import { apiKeyStartTime, maskStartedKeys } from "./api-key"
 
 // ---------------------------------------------------------------------------
 // kiro-cli chat log hint reader
@@ -91,31 +92,71 @@ export async function readStallHint(
  *
  * @param sinceEpochMs Lower bound (inclusive) for the line timestamp.
  * @param logPath Log file to read. Defaults to `kiroChatLogPath()`.
+ * @param ownKey Key of the asking client, masked however many others have started since.
  * @since 3.3.0
  */
 export async function readStallHintDetail(
   sinceEpochMs: number,
   logPath: string = kiroChatLogPath(),
   format: "text" | "jsonl" = "text",
+  ownKey?: string,
 ): Promise<StallHintDetail | undefined> {
   try {
-    const key = resolve(logPath)
-    let reading = inFlight.get(key)
-    if (!reading) {
-      if (inFlight.size >= MAX_READS) return undefined
-      reading = readTail(key, LOG_TAIL_BYTES).catch(() => undefined).finally(() => { inFlight.delete(key) })
-      inFlight.set(key, reading)
-    }
-    const tail = await reading
+    const tail = await readSharedTail(logPath)
     if (tail === undefined) return undefined
-    return format === "jsonl" ? pickJsonHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
-      : pickHintDetail(tail.text, tail.truncatedHead, sinceEpochMs)
+    return format === "jsonl" ? pickJsonHintDetail(tail.text, tail.truncatedHead, sinceEpochMs, ownKey)
+      : pickHintDetail(tail.text, tail.truncatedHead, sinceEpochMs, ownKey)
   } catch {
     return undefined
   }
 }
 
-function pickJsonHintDetail(text: string, truncatedHead: boolean, sinceEpochMs: number): StallHintDetail | undefined {
+async function readSharedTail(logPath: string): Promise<LogTail | undefined> {
+  const key = resolve(logPath)
+  let reading = inFlight.get(key)
+  if (!reading) {
+    if (inFlight.size >= MAX_READS) return undefined
+    reading = readTail(key, LOG_TAIL_BYTES).catch(() => undefined).finally(() => { inFlight.delete(key) })
+    inFlight.set(key, reading)
+  }
+  return reading
+}
+
+const REJECTED_KEY_V2 = /Failed to get governance config from API.* e=AccessDeniedError \[AccessDeniedException\]: Invalid token$/
+const REJECTED_KEY_V3 = ["The bearer token included in the request is invalid.", '"error":"Invalid token"']
+
+/**
+ * Whether Kiro's log says that it rejected the key the client's process started with. Any doubt is `false`.
+ * All v2 processes of the user share one log, so ask only when the model list is missing.
+ */
+export async function keyRejected(
+  client: { getStallLog(): { path: string; format: "text" | "jsonl" } | undefined },
+): Promise<boolean> {
+  const since = apiKeyStartTime(client)
+  const log = since === undefined ? undefined : client.getStallLog()
+  const tail = log && await readSharedTail(log.path)
+  if (since === undefined || !tail) return false
+  // The last line may be unfinished, and the first one a fragment.
+  return tail.text.split("\n").slice(tail.truncatedHead ? 1 : 0, -1).some(line => {
+    // The same exception with another text means no access, not a bad key.
+    if (!line.includes("AccessDeniedException")) return false
+    if (log.format === "text") {
+      const text = line.replace(ANSI_PATTERN, "").trimEnd()
+      return REJECTED_KEY_V2.test(text) && (parseLeadingTimestamp(text) ?? 0) >= since
+    }
+    try {
+      const { timestamp, message } = JSON.parse(line)
+      return REJECTED_KEY_V3.some(text => message.includes(text)) && (parseLeadingTimestamp(timestamp) ?? 0) >= since
+    } catch { return false }
+  })
+}
+
+function pickJsonHintDetail(
+  text: string,
+  truncatedHead: boolean,
+  sinceEpochMs: number,
+  ownKey?: string,
+): StallHintDetail | undefined {
   const lines = text.split(/\r?\n/)
   for (let i = lines.length - 1; i >= (truncatedHead ? 1 : 0); i--) {
     let entry: { timestamp?: unknown; level?: unknown; message?: unknown } | null
@@ -125,8 +166,8 @@ function pickJsonHintDetail(text: string, truncatedHead: boolean, sinceEpochMs: 
     if (TIMESTAMP_PATTERN.exec(entry.timestamp)?.[0] !== entry.timestamp) continue
     const timestamp = parseLeadingTimestamp(entry.timestamp)
     if (timestamp === undefined || timestamp < sinceEpochMs) continue
-    const normalized = `${entry.timestamp} ERROR ${entry.message}`.replace(ANSI_PATTERN, "")
-      .replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim()
+    const normalized = maskStartedKeys(`${entry.timestamp} ERROR ${entry.message}`.replace(ANSI_PATTERN, "")
+      .replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim(), ownKey)
     return { hint: truncate(normalized, STALL_HINT_MAX_CHARS), reason: stallReason(normalized) }
   }
 }
@@ -180,19 +221,21 @@ function pickHintDetail(
   text: string,
   truncatedHead: boolean,
   sinceEpochMs: number,
+  ownKey?: string,
 ): StallHintDetail | undefined {
   const lines = text.split(/\r?\n/)
   // The first line of a mid-file read is a fragment; never trust it.
   const firstIndex = truncatedHead ? 1 : 0
 
-  for (let i = lines.length - 1; i >= firstIndex; i--) {
+  // What follows the last line break is still being written and could end inside a key.
+  for (let i = lines.length - 2; i >= firstIndex; i--) {
     const line = lines[i].replace(ANSI_PATTERN, "")
     if (!line.includes(" ERROR ")) continue
 
     const timestamp = parseLeadingTimestamp(line)
     if (timestamp === undefined || timestamp < sinceEpochMs) continue
 
-    const normalized = line.replace(/\s+/g, " ").trim()
+    const normalized = maskStartedKeys(line.replace(/\s+/g, " ").trim(), ownKey)
     const reason = stallReason(normalized)
     return { hint: truncate(normalized, STALL_HINT_MAX_CHARS), reason }
   }

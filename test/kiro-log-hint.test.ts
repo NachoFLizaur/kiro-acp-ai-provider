@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test"
+import { rememberApiKey } from "../src/api-key"
 import { readStallHint, readStallHintDetail, pickHint, kiroChatLogPath, stallReason, STALL_HINT_MAX_CHARS } from "../src/kiro-log-hint"
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync, chmodSync } from "node:fs"
 import { join } from "node:path"
@@ -102,6 +103,27 @@ describe("readStallHint", () => {
     expect(hint).toContain("boundary failure")
   })
 
+  test("masks the key before the line is cut, in both log formats", async () => {
+    // Arrange
+    const since = Date.UTC(2026, 8, 3, 18, 21, 0), key = "made-up-key-0123456789"
+    const prefix = `${stamp(since)} ERROR `
+    const message = `${"x".repeat(STALL_HINT_MAX_CHARS - prefix.length - 13)}${key} kind: IoError`
+    const text = makeLogPath(coloured(since, "ERROR", message) + "\n")
+    const jsonl = makeLogPath(JSON.stringify({ timestamp: stamp(since), level: "ERROR", message }) + "\n")
+
+    rememberApiKey({}, key)
+
+    // Act
+    const details = [await readStallHintDetail(since, text), await readStallHintDetail(since, jsonl, "jsonl")]
+
+    // Assert
+    for (const detail of details) {
+      expect(detail!.hint).toHaveLength(STALL_HINT_MAX_CHARS)
+      expect(detail!.hint).toEndWith("x[redacted]...")
+      expect(detail!.reason).toBe("Io")
+    }
+  })
+
   test("truncates long lines to the maximum hint length with a marker", async () => {
     // Arrange
     const since = Date.UTC(2026, 8, 3, 18, 21, 0)
@@ -139,7 +161,7 @@ describe("readStallHint", () => {
     expect(detail!.hint).toMatch(/kind: Model[A-Za-z]+\.\.\.$/)
     expect(stallReason(detail!.hint)).toBeUndefined()
     expect(await readStallHint(since, path)).toBe(detail!.hint)
-    expect(pickHint(line, false, since)).toBe(detail!.hint)
+    expect(pickHint(line + "\n", false, since)).toBe(detail!.hint)
   })
 
   test("returns a detail without a reason when the ERROR line has no error token", async () => {
@@ -296,7 +318,7 @@ describe("pickHint", () => {
     const text = [
       coloured(since + 9_000, "ERROR", "possibly cut off at the front"),
       coloured(since - 1_000, "INFO", "nothing"),
-    ].join("\n")
+    ].join("\n") + "\n"
 
     // Act / Assert
     expect(pickHint(text, true, since)).toBeUndefined()
@@ -312,6 +334,13 @@ describe("pickHint", () => {
     ].join("\n")
 
     expect(pickHint(text, false, since)).toContain("the good one")
+  })
+
+  test("ignores a last line that is still being written", () => {
+    const whole = coloured(since + 1, "ERROR", "the finished one"), partial = coloured(since + 2, "ERROR", "token made-up-k")
+    expect(pickHint(`${whole}\n${partial}`, false, since)).toContain("the finished one")
+    expect(pickHint(partial, false, since)).toBeUndefined()
+    expect(pickHint(`${whole}\n${partial}\n`, false, since)).toContain("token made-up-k")
   })
 
   test("collapses internal whitespace and handles CRLF line endings", () => {

@@ -33,7 +33,7 @@ test("the verifier is a cached single-line template without double quotes", asyn
   const first = client.mcpEntriesForToolsFile("tools.json")[0]
   const next = client.mcpEntriesForToolsFile("other-tools.json")[0]
   expect(first.command).toBe("node")
-  expect(first.env).toEqual(["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS"].map(name => ({ name, value: "" })))
+  expect(first.env).toEqual(["NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE", "BUN_OPTIONS", "KIRO_API_KEY"].map(name => ({ name, value: "" })))
   expect(first.args.slice(0, 2)).toEqual(["--input-type=module", "-e"])
   expect(first.args[2]).not.toMatch(/["\r\n]/)
   expect(first.args[2]).toBe(next.args[2])

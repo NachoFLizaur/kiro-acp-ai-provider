@@ -2,7 +2,7 @@ import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { closeSync, fstatSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { basename, delimiter, isAbsolute, join, resolve } from "node:path"
-import { getMcpServerName } from "./agent-config"
+import { CLEARED_BRIDGE_ENVIRONMENT, getMcpServerName } from "./agent-config"
 import { createRequire } from "node:module"
 import { isInsideDirectory, openRegularFile, sameIdentity } from "./private-filesystem"
 import { createPrivateAgent } from "./private-agent"
@@ -194,7 +194,7 @@ export async function cleanupLegacyAgentConfigs(cwd: string): Promise<void> {
         launch.verify()
         await runDetached(node, ["--input-type=commonjs", "-e", REMOVE_VERIFIED], {
           cwd: launch.directory,
-          env: { ...process.env, NODE_OPTIONS: "", NODE_PATH: "", NODE_REPL_EXTERNAL_MODULE: "", BUN_OPTIONS: "" },
+          env: { ...process.env, ...CLEARED_BRIDGE_ENVIRONMENT },
         }, JSON.stringify({
           target: agents,
           directory: { dev: agentsInfo.dev, ino: agentsInfo.ino },
