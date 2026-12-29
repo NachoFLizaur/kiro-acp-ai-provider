@@ -8,6 +8,22 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file was introduced after 3.1.0 was published; the 3.1.0 entry below is
 retroactive and earlier releases are recorded by their git tags only.
 
+## [4.2.2] - 2026-12-29
+
+### Added
+
+- Structured output: `Output.object`, `array`, `choice` and `json` of the AI SDK work on both
+  engines, also with tools and images, and with PDFs on v3. The schema is an instruction to
+  the model, so catch `NoObjectGeneratedError`.
+- `deleteConversation({ sessionId })` deletes the Kiro sessions that were created for a
+  conversation. A session stays if something else may still use it.
+
+### Changed
+
+- On v3, temporary sessions, such as those for titles, are deleted after use. They stayed on
+  disk before.
+- The README says that the provider works with AI SDK 6 and 7. The tests run with 7 too.
+
 ## [4.2.1] - 2026-12-28
 
 ### Added
@@ -366,6 +382,7 @@ These issues are pre-existing, with fixes planned for the next release:
 See the [v3.0.0 tag](https://github.com/NachoFLizaur/kiro-acp-ai-provider/releases/tag/v3.0.0)
 and its commit history for the changes in this release.
 
+[4.2.2]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.2.1...v4.2.2
 [4.2.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.2.0...v4.2.1
 [4.2.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.1...v4.1.0
