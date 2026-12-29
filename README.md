@@ -1,6 +1,6 @@
 # kiro-acp-ai-provider
 
-[Kiro](https://kiro.dev) provider for the [Vercel AI SDK](https://sdk.vercel.ai/) that uses `kiro-cli` via the [Agent Client Protocol (ACP)](https://docs.kiro.dev/acp). Implements `LanguageModelV3` with streaming and tool calling.
+[Kiro](https://kiro.dev) provider for the [Vercel AI SDK](https://sdk.vercel.ai/) that uses `kiro-cli` via the [Agent Client Protocol (ACP)](https://docs.kiro.dev/acp). Implements `LanguageModelV3` with streaming and tool calling, and works with AI SDK 6 and 7.
 
 ## Install
 
@@ -17,7 +17,7 @@ npm install kiro-acp-ai-provider @ai-sdk/provider
 
 ## Prerequisites
 
-- **Node.js 20+** (enforced via `engines.node`) or **Bun**
+- **Node.js 20+** (enforced via `engines.node`) or **Bun**; AI SDK 7 itself needs Node.js 22 or later
 - **kiro-cli** in a directory that `PATH` lists by its absolute path (skipped: relative entries, the workspace, the host's current directory, and their `node_modules/.bin` folders), and authenticated, or with an [API key](#api-key):
   ```bash
   kiro-cli login
@@ -390,6 +390,30 @@ v3 uses turn completion for per-turn credits, session usage for retained-session
 
 Output tokens are estimated from character count. v3 input stays unknown unless a configured window or a full-capacity runtime total is known; rounded category shares are not used to guess a window. Estimated output is subtracted from that context total, not counted twice. Known input is also reported in `noCache`; the cache split remains unknown. v2 keeps its 1M fallback estimate.
 
+## Structured output
+
+Object, array, choice and JSON outputs of the AI SDK work, also together with host tools, images and PDFs:
+
+```typescript
+import { generateText, Output } from "ai"
+import { z } from "zod"
+
+const { output } = await generateText({
+  model: kiro("claude-sonnet-4.6"),
+  output: Output.object({
+    schema: z.object({ name: z.string(), ingredients: z.array(z.string()) }),
+  }),
+  prompt: "Invent a pizza",
+})
+```
+
+With `streamText`, `partialOutputStream` gives the object while it grows.
+
+- Kiro has no fixed output format, so the schema is an instruction in the prompt and the model can miss it. The AI SDK then throws a `NoObjectGeneratedError`: catch it or try again.
+- The SDK removes a code fence and text around an object or array, but never changes values. In other text, an array counts only on its own lines. A single string, number, boolean or `null` must stand alone, with or without a fence. If the SDK cannot tell which JSON is the answer, it leaves the text as it is.
+- Partial objects come only when the answer begins with JSON. In a code fence or after other text, the object comes at the end.
+- The instruction stays readable in Kiro's session, marked as valid for that message only.
+
 ## Image Support
 
 The provider supports images in two paths:
@@ -446,7 +470,7 @@ If a replay without any PDF fails before any output, the error starts with `Sess
 ## Known Limitations
 
 - **System prompt**: Kiro's own base context is always present and can't be replaced. The host's system prompt is sent in `<system_instructions>` tags on the first prompt of a kiro session, and again only when it changes, after kiro reports that it compacted or cleared the session, after kiro-cli restarts, after a cancelled or failed send, or on every prompt once context usage reaches 70%. If kiro compacts during a long tool loop below 70% usage, the instructions can be missing for the rest of that turn and are sent again with the next prompt.
-- **Limited per-turn options**: Temperature and similar sampling parameters are controlled by kiro-cli. Reasoning effort is the exception (see Reasoning effort)
+- **Limited per-turn options**: Temperature and similar sampling parameters are controlled by kiro-cli. Reasoning effort is the exception (see Reasoning effort). An output format is only an instruction to the model (see [Structured output](#structured-output))
 - **Undone answers**: If you undo an answer from Kiro and send the same message to another provider's model, Kiro doesn't notice when you switch back and still relies on its own earlier answer.
 - **Estimated token counts**: Not billing counts; v3 needs a known window to estimate input.
 - **Process model**: A main client, a separate client for isolated toolless flows, and separate child clients as needed.

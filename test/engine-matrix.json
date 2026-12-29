@@ -104,6 +104,9 @@
     "test/provider-restoration-eligibility.test.ts"
   ],
   "exclusions": {
+    "test/ai-sdk-7.test.ts": "Pins both engines itself; full-suite coverage.",
+    "test/structured-output.test.ts": "The filter for JSON answers does not depend on the engine; full-suite coverage.",
+    "test/structured-output-requests.test.ts": "Pins both engines itself; full-suite coverage.",
     "test/turn-credits.test.ts": "Pins both engines itself; full-suite coverage.",
     "test/bridge-tools-file-removal.test.ts": "Bridge file checks do not depend on the engine; full-suite coverage.",
     "test/bridge-closed-pipes.test.ts": "Runs both bridge kinds itself without an engine; full-suite coverage.",
