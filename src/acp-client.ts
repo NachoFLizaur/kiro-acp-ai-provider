@@ -21,7 +21,7 @@ import {
   rememberSessionMapping,
   unloadSession
 } from "./v3-turn-recovery"
-import { replacePersistedSessions, type ClearBoundary } from "./session-storage"
+import { recordOwnedReplacement, replacePersistedSessions, type ClearBoundary } from "./session-storage"
 import { prepareToolsDirectory } from "./tools-directory"
 import type { MCPToolDefinition } from "./mcp-bridge-tools"
 import { cleanupLegacyAgentConfigs } from "./legacy-agent-cleanup"
@@ -516,6 +516,7 @@ export class ACPClient {
   private starting?: { signal: AbortSignal; result: Promise<InitializeResult> }
   private kiroVersion = "unknown"
   private embeddedContext = false
+  private deletesSessions = false
   private readonly sessionMedia = new Map<string, SessionMedia>()
   private readonly promptReports = new Map<string, Array<SessionMetadata["meteringUsage"]>>()
   /** The turn whose cancelled v2 prompt has not been reported yet, by session, for every model object.
@@ -584,7 +585,8 @@ export class ACPClient {
       ipc: () => this.ipcServer,
       bridgePath: id => this.sessionBridgePaths.get(id),
       hasPrompt: id => this.promptTokens.has(id),
-      running: () => this.running, request: (method, params) => this.sendRequest(method, params, 5000),
+      running: () => this.running, deletes: () => this.deletesSessions,
+      request: (method, params) => this.sendRequest(method, params, 5000),
       notify: (method, params) => this.sendNotification(method, params),
       reject: (id, error) => this.rejectSessionRequests(id, error),
       forget: id => this.forgetSession(id), removeTools: path => this.removeSessionToolsFile(path),
@@ -850,7 +852,7 @@ export class ACPClient {
   ): Promise<InitializeResult> {
     this.stderrBuffer = ""
     this.kiroVersion = "unknown"
-    this.embeddedContext = false
+    this.embeddedContext = this.deletesSessions = false
     this.sessionMedia.clear()
 
     // Validate cwd is an absolute path to an existing directory
@@ -1107,6 +1109,8 @@ export class ACPClient {
     if (typeof initResult.agentInfo?.version === "string") this.kiroVersion = initResult.agentInfo.version
     const prompts = initResult.agentCapabilities?.promptCapabilities
     this.embeddedContext = isRecord(prompts) && prompts.embeddedContext === true
+    const sessions = initResult.agentCapabilities?.sessionCapabilities
+    this.deletesSessions = isRecord(sessions) && isRecord(sessions.delete)
     try { this.privateAgent?.verify() } catch (error) {
       throw this.failAgent(`Private agent profile changed during initialize: ${(error as Error).message}`)
     }
@@ -2333,6 +2337,7 @@ export class ACPClient {
       }
       replacement = session!.sessionId
       this.clearingSessions.add(replacement)
+      recordOwnedReplacement(this.options.cwd, previous, replacement)
       const failed: string[] = []
       const changed = replacePersistedSessions(
         this.options.cwd,

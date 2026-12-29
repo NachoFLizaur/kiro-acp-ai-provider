@@ -61,7 +61,7 @@ function hasFreshTimestamp(lastUsed: unknown): boolean {
   return age >= 0 && age <= SESSION_TTL_MS
 }
 
-function getSessionDir(cwd: string): string {
+export function getSessionDir(cwd: string): string {
   const cwdHash = createHash("md5").update(cwd).digest("hex").slice(0, 8)
   return join(getXdgDataHome(), APP_DIR, "sessions", cwdHash)
 }
@@ -120,7 +120,7 @@ function restoreStored(path: string, text: string | undefined): void {
   } catch {}
 }
 
-function readStored(path: string): string {
+export function readStored(path: string): string {
   const { fd } = openRegularFile(path)
   try { return readFileSync(fd, "utf8") } finally { closeSync(fd) }
 }
@@ -467,7 +467,11 @@ export function persistPromptHashes(
 export function claimConversation(cwd: string, affinityId: string, host: string): string {
   const record = loadPromptRecord(cwd, affinityId)
   if (record?.hostSessionId) return record.hostSessionId
-  const hostSessionId = record || loadPersistedSession(cwd, affinityId) ? affinityId : host
+  const hasRecord = (key: string) => !!(loadPromptRecord(cwd, key) || loadPersistedSession(cwd, key))
+  const known = !!record || hasRecord(affinityId), fork = `${affinityId}\0${host}`
+  // A fork with records of its own keeps its key when its source was deleted.
+  if (!known && (hasRecord(fork) || hasRecord(`${fork}:ephemeral`))) return affinityId
+  const hostSessionId = known ? affinityId : host
   try {
     const path = getPromptHashesFilePath(cwd, affinityId), temporary = temporaryPath(path)
     mkdirSync(getSessionDir(cwd), { recursive: true, mode: 0o700 })
@@ -517,6 +521,128 @@ export function loadPersistedSession(cwd: string, affinityId?: string): Persiste
   } catch {
     return null
   }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions created for a chat of the host: one file each, which is only created, renamed and removed
+// ---------------------------------------------------------------------------
+
+export interface OwnedSession {
+  id: string
+  engine: "v2" | "v3"
+  host: string
+  /** The affinity key it was saved under; a session beside a turn has none. */
+  key?: string
+  /** The Kiro home that has the session. */
+  store: string
+}
+
+const OWNED = ".owned.json", DELETED = ".deleted.json", SESSION_ID = /^\w[\w-]*$/
+/** Ids that the host resumed itself, and whether no file is left that records them for a chat. */
+const explicitIds = new Map<string, boolean>()
+/** Chats with a session that could not be recorded. */
+const unrecorded = new Set<string>()
+
+const shortHash = (text: string): string => sessionHash(text).slice(0, 32)
+const ownedName = (host: string, id: string, suffix: string): string => `~${shortHash(host)}.${shortHash(id)}${suffix}`
+
+/** Change every matching file in all workspaces; false when one may have been missed. */
+function changeOwned(matches: (name: string) => boolean, change: (path: string) => void): boolean {
+  const root = join(getSessionDir(""), "..")
+  let complete = true
+  const attempt = <T>(run: () => T): T | undefined => {
+    try { return run() } catch (error) {
+      if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) complete = false
+    }
+  }
+  for (const directory of attempt(() => readdirSync(root)) ?? [])
+    for (const name of attempt(() => readdirSync(join(root, directory))) ?? [])
+      if (matches(name)) attempt(() => change(join(root, directory, name)))
+  return complete
+}
+
+/** Record a session that was created for a chat; one that is not recorded is never deleted. */
+export function recordOwnedSession(cwd: string, session: OwnedSession, deleted = false): void {
+  if (explicitIds.has(session.id)) return
+  try {
+    if (!SESSION_ID.test(session.id)) throw new Error("Unusual session id")
+    const path = join(getSessionDir(cwd), ownedName(session.host, session.id, deleted ? DELETED : OWNED))
+    mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 })
+    const temporary = temporaryPath(path)
+    writeFileSync(temporary, JSON.stringify(session), { mode: 0o600 })
+    renameSync(temporary, path)
+  } catch { unrecorded.add(session.host) }
+}
+
+export function isOwnedSession(cwd: string, host: string, id: string): boolean {
+  return existsSync(join(getSessionDir(cwd), ownedName(host, id, OWNED)))
+}
+
+/** Read a record; undefined when its content does not fit its name. */
+export function readOwnedSession(cwd: string, name: string): OwnedSession | undefined {
+  try {
+    const data = JSON.parse(readStored(join(getSessionDir(cwd), name))) as OwnedSession
+    const { id, host, engine, key } = data
+    return SESSION_ID.test(id) && (engine === "v2" || engine === "v3") && typeof (key ?? "") === "string" &&
+      [OWNED, DELETED].some(suffix => name === ownedName(host, id, suffix)) ? data : undefined
+  } catch { return undefined }
+}
+
+/** The session that a clear creates belongs to the chat of the one it replaces. */
+export function recordOwnedReplacement(cwd: string, previous: string, replacement: string): void {
+  let names: string[] = []
+  try { names = readdirSync(getSessionDir(cwd)) } catch {}
+  for (const name of names) {
+    const session = name.includes(`.${shortHash(previous)}.`) ? readOwnedSession(cwd, name) : undefined
+    if (session) recordOwnedSession(cwd, { ...session, id: replacement })
+  }
+}
+
+/** Mark the sessions of a chat in every workspace; false when one could not be marked or was never recorded. */
+export function markDeletedChat(host: string): boolean {
+  return changeOwned(name => name.startsWith(`~${shortHash(host)}.`) && name.endsWith(OWNED),
+    path => renameSync(path, path.slice(0, -OWNED.length) + DELETED)) && !unrecorded.has(host)
+}
+
+/** Mark one session and return the name of its record; undefined when it is not recorded. */
+export function markDeletedSession(cwd: string, host: string, id: string): string | undefined {
+  const name = ownedName(host, id, DELETED), directory = getSessionDir(cwd)
+  try { renameSync(join(directory, ownedName(host, id, OWNED)), join(directory, name)); return name } catch { return undefined }
+}
+
+/** The records in a workspace that are marked, of one chat or of all. */
+export function markedSessions(cwd: string, host?: string): string[] {
+  const start = host === undefined ? "~" : `~${shortHash(host)}.`
+  try { return readdirSync(getSessionDir(cwd)).filter(name => name.startsWith(start) && name.endsWith(DELETED)) }
+  catch { return [] }
+}
+
+/** Leave a session to the host for good, in whatever workspace it was recorded. */
+export function disownSession(id: string): void {
+  if (explicitIds.get(id)) return
+  explicitIds.set(id, false)
+  explicitIds.set(id, changeOwned(name => name.includes(`.${shortHash(id)}.`), unlinkSync))
+}
+
+export function isExplicitSession(id: string): boolean { return explicitIds.has(id) }
+
+/** Remove what was saved for a deleted chat under a key, unless it names another host session or, with `id`, another session. */
+export function removeConversationRecords(cwd: string, host: string, key: string, id?: string): void {
+  const owner = (key: string) => loadPromptRecord(cwd, key)?.hostSessionId
+  if ((owner(key) ?? owner(key.replace(/:ephemeral$/, "")) ?? host) !== host) return
+  const path = getSessionFilePath(cwd, key)
+  const read = (file: string): PersistedSession | undefined => { try { return JSON.parse(readStored(file)) } catch { return } }
+  if (id !== undefined && read(path)?.kiroSessionId !== id) return
+  for (const file of [path, promptHashesPath(path)]) {
+    const record = read(file)
+    try { if (!record || ownsRecord(record, key)) unlinkSync(file) } catch {}
+  }
+}
+
+/** Remove what was saved for a deleted chat under its own id and these keys. */
+export function removeChatRecords(cwd: string, host: string, keys: string[]): void {
+  const own = loadPromptRecord(cwd, host)?.hostSessionId === host ? [host, `${host}:ephemeral`] : []
+  for (const key of new Set([...keys, ...own])) removeConversationRecords(cwd, host, key)
 }
 
 /** Forget clear intent recorded for a session the caller has explicitly replaced. */
