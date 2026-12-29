@@ -47,6 +47,7 @@
   },
   "devDependencies": {
     "@ai-sdk/provider": "^3.0.0",
+    "ai-sdk-7": "npm:ai@^7.1.22",
     "bun-types": "latest",
     "esbuild": "^0.27.0",
     "tsup": "^8.0.0",
