@@ -8,6 +8,37 @@ the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file was introduced after 3.1.0 was published; the 3.1.0 entry below is
 retroactive and earlier releases are recorded by their git tags only.
 
+## [4.2.1] - 2026-12-28
+
+### Added
+
+- Kiro API keys: `listModels()` accepts `env`, as `createKiroAcp()` does, and the README
+  explains `KIRO_API_KEY`.
+- If Kiro's log says that it rejected the key, `listModels()` and requests without a model
+  list fail with `data.reason === "api-key-rejected"`.
+
+### Changed
+
+- With an API key, errors and start timeouts no longer wait for `kiro-cli whoami`, which
+  can't tell whether a key works.
+- With an API key, v3 gets 8 seconds instead of 2 to send its model list. Cancelling a
+  request ends that wait.
+- On v2, `listModels()` fails with `data.reason === "model-options-unavailable"` if Kiro
+  sends no model list.
+
+### Security
+
+- The MCP bridge no longer gets `KIRO_API_KEY`, and the key is masked in errors, stall
+  hints, extension events and the debug file.
+
+### Fixed
+
+- `verifyAuth()` and `verifyAuthAsync()` report `inconclusive` if kiro-cli exists but
+  can't be run.
+- A reasoning effort set for one request (`providerOptions`, `effort` or `efforts`) no longer
+  stays when a later request in the same session chooses none. That happened on v2 with the
+  same model since 3.0.0, and on v3 also after a model change since 4.0.0.
+
 ## [4.2.0] - 2026-12-26
 
 ### Added
@@ -335,6 +366,7 @@ These issues are pre-existing, with fixes planned for the next release:
 See the [v3.0.0 tag](https://github.com/NachoFLizaur/kiro-acp-ai-provider/releases/tag/v3.0.0)
 and its commit history for the changes in this release.
 
+[4.2.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.2.0...v4.2.1
 [4.2.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.1.0...v4.2.0
 [4.1.0]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.1...v4.1.0
 [4.0.1]: https://github.com/NachoFLizaur/kiro-acp-ai-provider/compare/v4.0.0...v4.0.1
