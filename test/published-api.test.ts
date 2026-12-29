@@ -31,7 +31,8 @@ test("built declarations hide implementation-only client state and accept provid
     "takeBackEffort",
     "takePromptReports",
     "unreportedTurns",
-    "callHost"
+    "callHost",
+    "ConversationDeletion"
   ])
     expect(declarations).not.toMatch(new RegExp(`\\b${name}\\b`))
   const contract = spawnSync(process.execPath, ["node_modules/typescript/bin/tsc", "--noEmit", "-p", "test/published-api/tsconfig.json"], { cwd: process.cwd(), encoding: "utf8", timeout: 30000 })

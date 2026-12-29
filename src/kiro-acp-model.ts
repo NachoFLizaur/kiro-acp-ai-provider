@@ -44,6 +44,9 @@ import {
   replacedByClear,
   loadReplacement,
   persistReplacement,
+  disownSession,
+  isOwnedSession,
+  recordOwnedSession,
   persistSeen,
   type ClearBoundary
 } from "./session-storage"
@@ -83,6 +86,7 @@ import { engineFor, inlineAgentId, KiroModeError } from "./kiro-engine"
 import { sumCredits } from "./kiro-quota"
 import { withConversationLocks } from "./conversation-lock"
 import { cancelledPromptEnd, promptRunning, trackPrompt } from "./cancelled-prompts"
+import { kiroHome, lastDeletion, startingRequests, type ConversationDeletion } from "./conversation-deletion"
 import { anyAbortSignal } from "./abort-signals"
 import {
   observeSessionRetirement,
@@ -213,9 +217,11 @@ const answeredCalls = Symbol("answered-calls")
 const pdfTurn = Symbol("pdf-turn")
 /** The request's `responseFormat`; it goes along with every prompt, but not into the history. */
 const jsonFormat = Symbol("json-format")
+/** The last deletion of the request's chat when the request came. */
+const deletion = Symbol("deletion")
 type InternalCallOptions = LanguageModelV3CallOptions & {
   [jsonFormat]?: JsonFormat
-  [pdfTurn]?: PdfTurn
+  [pdfTurn]?: PdfTurn; [deletion]?: object
   [forkedContinuation]?: boolean; [supersededLegacySession]?: string; [conversationOwner]?: string
   [lockedClient]?: ACPClient; [answeredCalls]?: Set<string>; [lateTurn]?: PendingTurnState; [requestedModel]?: KiroACPLanguageModel; [besideTurn]?: boolean
 }
@@ -337,6 +343,8 @@ export interface KiroACPModelConfig {
   affinityPrompts?: Map<string, string[]>
   affinityStore?: AffinityHashStore
   turns?: TurnRegistry
+  /** @internal */
+  deletion?: ConversationDeletion
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,7 +1297,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     }
   }
 
-  private readonly oneShotSessions = new Set<string>()
+  /** Sessions of one request, with the host session they are recorded for. With `chat`, only if it has a session under that key. */
+  private readonly oneShotSessions = new Map<string, { host?: string; chat?: string }>()
   /** Adds the credits of a session's running prompt to its turn, once. */
   private readonly creditCounts = new Map<string, () => void>()
   private readonly outputBudgets = new WeakMap<
@@ -1302,6 +1311,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     this.modelId = modelId
     this.client = config.client
     this.config = config
+    if (config.sessionId) disownSession(config.sessionId)
     this.steeringLedger = steeringLedgerFor(this.client)
     observeSessionRetirement(this.client, this.onSessionRetired)
   }
@@ -1804,8 +1814,13 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
 
   private cleanupAfterStream(sessionId: string, affinityId: string | undefined): void {
     // Tool-call segments retain their request lifetime until continuation completes.
-    if (engineFor(this.client).scopedTools && this.oneShotSessions.delete(sessionId)) {
+    const helper = engineFor(this.client).scopedTools ? this.oneShotSessions.get(sessionId) : undefined
+    this.oneShotSessions.delete(sessionId)
+    const { host, chat } = helper ?? {}, cwd = this.client.getCwd()
+    // Another chat can have the key that belongs to a title, so the session has to be one of this host session.
+    if (helper && (chat === undefined || isOwnedSession(cwd, host!, loadPersistedSession(cwd, chat)?.kiroSessionId ?? ""))) {
       void retireSession(this.client, sessionId, { keepTurn: false }).catch(() => {})
+        .then(() => { if (host) this.config.deletion?.deleteHelper(host, sessionId) })
       return
     }
     if (affinityId && loadPersistedSession(this.client.getCwd(), affinityId)?.kiroSessionId === sessionId) {
@@ -2266,14 +2281,18 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     // Moved, so a model that this one hands the request to filters nothing.
     if (format) options = { ...options, responseFormat: undefined, [jsonFormat]: format } as InternalCallOptions
     if (host && (options.tools?.length || !getEphemeralClient)) turns?.track(abort, host, () => {})
+    const starting = { host }
+    startingRequests.add(starting)
     try {
-      const request: InternalCallOptions = this.interceptOptions({ [answeredCalls]: new Set(), ...options, abortSignal } as InternalCallOptions)
+      const request: InternalCallOptions = this.interceptOptions({
+        [answeredCalls]: new Set(), [deletion]: lastDeletion(host), ...options, abortSignal } as InternalCallOptions)
       const key = affinityFromOptions(request)
       const brought = this.extractToolResults(request.prompt).map(result => result.toolCallId).filter(id => !request[answeredCalls]?.has(id))
       if (key) turns?.starting.set(abortSignal, { key, beside: request[besideTurn], brought })
       const result = await this.doStreamInner(request)
       return format ? { ...result, stream: jsonAnswer(result.stream, format) } : result
     } finally {
+      startingRequests.delete(starting)
       turns?.release(abort)
       turns?.starting.delete(abortSignal)
     }
@@ -2847,6 +2866,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         // Propagate the provider default so ephemeral turns inherit it.
         effort: this.config.effort,
         stall: this.config.stall,
+        deletion: this.config.deletion,
       })
     }
     return this.ephemeralModel.doStream(options)
@@ -2891,6 +2911,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         stall: this.config.stall,
         stallListeners: this.config.stallListeners,
         turns: this.config.turns,
+        deletion: this.config.deletion,
       })
       entry = { client, model, timer: null, openStreams: 0 }
       this.subClients.set(affinityId, entry)
@@ -4257,6 +4278,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
           streamClosed = true
           await writeChain
           await writer.close()
+          this.config.deletion?.answered(this.client)
         })
         .catch(async (err: unknown) => {
           while (heldOutput) await undefined
@@ -4494,6 +4516,8 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
     const model = (options as InternalCallOptions)[requestedModel] ?? this
     const turnPdfs = (options as InternalCallOptions)[pdfTurn] ?? newPdfTurn()
     options = { ...options, [pdfTurn]: turnPdfs } as InternalCallOptions
+    // Without the host's id a fork cannot be told from its source.
+    const host = sessionAffinity || (options as InternalCallOptions)[conversationOwner] ? hostSessionFromOptions(options) : undefined
     let acquired: Awaited<ReturnType<KiroACPLanguageModel["acquireSession"]>> | undefined
     try {
       acquired = await this.acquireSession(
@@ -4504,6 +4528,9 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         undefined,
         detached && !preferredSessionId || (reset && !engineFor(this.client).scopedTools && "reset")
       )
+      if (acquired.created && host) recordOwnedSession(this.client.getCwd(), {
+        id: acquired.session.sessionId, engine: engineFor(this.client).id, host, key: sessionAffinity || undefined, store: kiroHome(this.client)
+      }, lastDeletion(host) !== (options as InternalCallOptions)[deletion])
       this.assertHistoryCurrent(acquired.session.sessionId)
       const previous = (options as InternalCallOptions)[supersededLegacySession] ?? acquired.replacedSessionId
       if (previous && previous !== acquired.session.sessionId && !this.retireReplacedBridge(previous)) {
@@ -4556,7 +4583,11 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         (!this.config.sessionId || detached) &&
         !preferredSessionId
       )
-        this.oneShotSessions.add(session.sessionId)
+        this.oneShotSessions.set(session.sessionId, { host })
+      // A toolless request that opens its history is a chat of its own, unless the chat works with tools: then it is a title.
+      else if (created && host && this.config.deletion && !options.tools?.length && sessionAffinity?.endsWith(":ephemeral") &&
+        !options.prompt.some(({ role }) => role === "assistant" || role === "tool"))
+        this.oneShotSessions.set(session.sessionId, { host, chat: sessionAffinity.slice(0, -":ephemeral".length) })
       const recoveringCrash = lostResults.length > 0 || hasLostPrompt(this.client, session.sessionId) ||
         (!!replacedSessionId && hasLostPrompt(this.client, replacedSessionId)) || (created && restartingProcess)
       if (options.abortSignal?.aborted) return await cancelled()

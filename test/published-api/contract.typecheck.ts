@@ -25,4 +25,6 @@ const legacy: KiroACPProvider = Object.assign((_id: string) => model, {
   cancelTurn: () => false,
 })
 legacy.onToolCallCancelled?.(() => {})
+const deleted: Promise<boolean> | undefined = legacy.deleteConversation?.({ sessionId: "host" })
+void deleted
 void [hiddenMethods, hiddenOptions, client.getEngineStatus()]

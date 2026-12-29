@@ -2,10 +2,11 @@ import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { ACPClient, endForGood, type ACPClientOptions, type PermissionRequest, type PermissionDecision } from "./acp-client"
 import { KiroACPLanguageModel, type KiroACPStallSettings } from "./kiro-acp-model"
 import type { KiroEffort } from "./kiro-effort"
+import { conversationDeletion } from "./conversation-deletion"
 import { TurnRegistry, type CancelTurnOptions } from "./turn-registry"
 import type { AffinityHashStore } from "./session-affinity"
 import {
-  claimConversation, loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation
+  claimConversation, disownSession, loadPersistedSession, loadPromptHashes, persistPromptHashes, loadPromptCancellation
 } from "./session-storage"
 import { observeSubClients } from "./subclient-lifecycle"
 import { engineFor } from "./kiro-engine"
@@ -82,6 +83,14 @@ export interface KiroACPProvider {
   getTotalCredits(): number
   /** Cancel open or held turns by x-opencode-session-id; return true if any local cancel was issued. */
   cancelTurn(options: CancelTurnOptions): boolean
+  /**
+   * Delete the Kiro sessions that were created for one host session, by its x-opencode-session-id, and what was saved
+   * for it. Call it when the user deletes the chat; children and forks are chats of their own. Sessions that anything
+   * else uses are kept. Starts no `kiro-cli acp`, but v2 runs a `kiro-cli chat` command per session. Never rejects:
+   * `true` means that nothing is left, or that what is left was noted and is tried again after the first answer of the
+   * next start; `false` that a session could not be noted or read.
+   */
+  deleteConversation?(options: { sessionId: string }): Promise<boolean>
   /** Subscribe before host work so neither engine's cancellation can race the listener. */
   onToolCallCancelled?(listener: (callId: string) => void): () => void
   /**
@@ -133,6 +142,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     },
   }
 
+  if (settings.sessionId) disownSession(settings.sessionId)
   const client = new ACPClient(clientOptions)
 
   // Lazy-init isolated ACPClient for ephemeral (toolless) flows — e.g.
@@ -148,6 +158,9 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
     }
     return ephemeralClient
   }
+
+  const deletion = conversationDeletion(client, () =>
+    [client, ephemeralClient].flatMap(own => own && !ended && own.getEngineStatus().ready ? [own] : []))
 
   let lastModel: KiroACPLanguageModel | null = null
   const models = new Set<KiroACPLanguageModel>()
@@ -201,6 +214,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
       affinityPrompts,
       affinityStore,
       turns,
+      deletion,
     })
     lastModel = model
     observeSubClients(model, active => { if (active) models.add(model); else models.delete(model) })
@@ -213,6 +227,7 @@ export function createKiroAcp(settings: KiroACPProviderSettings = {}): KiroACPPr
 
   provider.languageModel = createModel
   provider.cancelTurn = (options) => turns.cancel(options)
+  provider.deleteConversation = ({ sessionId }) => deletion.deleteConversation(sessionId)
   provider.onToolCallCancelled = listener => {
     cancellationListeners.add(listener); return () => {
       cancellationListeners.delete(listener)

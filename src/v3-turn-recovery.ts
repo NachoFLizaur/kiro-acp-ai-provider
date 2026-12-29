@@ -12,6 +12,8 @@ interface RetirementOwner {
   bridgePath(sessionId: string): string | undefined
   hasPrompt(sessionId: string): boolean
   running(): boolean
+  /** Whether the running Kiro said that it can delete sessions. */
+  deletes(): boolean
   request(method: string, params: { sessionId: string }): Promise<unknown>
   notify(method: string, params: { sessionId: string }): void
   reject(sessionId: string, error: Error): void
@@ -111,6 +113,19 @@ export function observeSessionRetirement(
 /** Read the client's own prompts, since every model on a client shares its native sessions. */
 export function sessionPrompting(owner: object, sessionId: string): boolean {
   return owners.get(owner)?.hasPrompt(sessionId) === true
+}
+
+/** Whether a session is being opened or closed, or has a tool call that waits for the host. */
+export function sessionChanging(owner: object, sessionId: string): boolean {
+  const context = owners.get(owner), entry = context?.registry.get(sessionId), path = context?.bridgePath(sessionId)
+  return !!entry && entry.status.kind !== "ready" || !!path && context?.ipc()?.hasPendingLane?.(path) === true
+}
+
+/** The request that deletes a session for good, while this client runs a Kiro that offers it. */
+export function sessionDeletion(owner: object): ((sessionId: string) => Promise<unknown>) | undefined {
+  const context = owners.get(owner)
+  if (context?.enabled() && context.running() && context.deletes())
+    return sessionId => context.request("session/delete", { sessionId })
 }
 
 /** Check cached retirement before load so forgotten sessions cannot be reused natively. */

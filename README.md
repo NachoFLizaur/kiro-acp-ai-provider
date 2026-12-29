@@ -181,6 +181,16 @@ This cancels held bridge calls and asks Kiro to stop that turn and every other r
 
 Hosts may subscribe before starting tool work with `kiro.onToolCallCancelled?.(callId => { /* stop matching host work */ })`. The method is optional in the type, so the unsubscribe function it returns can be `undefined`. Both engines report the ids of cancelled calls that were still unfinished. The host must bind that notification to its own tool cancellation; notification alone does not prove a running host tool stopped.
 
+### Deleting a conversation
+
+Call `await kiro.deleteConversation?.({ sessionId })` when the user deletes a chat, with the same id as for `cancelTurn`. The SDK deletes the Kiro sessions it created for exactly that chat in any workspace, and its own records of it. Subagents and forks are chats of their own. Host session ids must be unique per data directory. The method is optional in the type and never rejects. `true` means that nothing is left, or that what is left was noted and is tried again; `false` that a session could not be noted or read.
+
+Never deleted are sessions from before this version, those of requests without `x-opencode-session-id` or without an affinity, and any session that was passed as `sessionId`. A session that something else uses is kept for a later attempt. A cancelled turn gets up to five seconds to end.
+
+The later attempt comes after the first answer of the main client's next start in that workspace. That client starts only for requests with tools, so an app that never sends tools gets no later attempt. v2 sessions of the running kiro-cli go only then, and so do v3 sessions that another process, another provider or a recent subagent has open. No `kiro-cli acp` is started for a deletion, but v2 runs `kiro-cli chat --delete-session` once per session. v3 needs a kiro-cli that offers `session/delete`.
+
+On v3, the sessions of titles and of requests beside a running turn are deleted after use. Those of other requests without tools, such as an ordinary summary, stay until the chat is deleted.
+
 ### Session Reset (Revert / Fork)
 
 The exported `interceptSessionAffinity` helper resets affinity when the first normalized non-system message differs from its stored fingerprint.
@@ -276,6 +286,7 @@ kiro.getSessionId()                          // Get session ID for persistence
 await kiro.injectContext(summary)            // Rehydrate session context
 kiro.getTotalCredits()                       // Accumulated reported credits for the last model
 kiro.cancelTurn({ sessionId })               // Cancel one OpenCode session's open or held turn
+await kiro.deleteConversation?.({ sessionId }) // Delete the Kiro sessions of one deleted OpenCode session
 ```
 
 `shutdown()` is final: the provider refuses every later or waiting request, so create a new one to continue.
