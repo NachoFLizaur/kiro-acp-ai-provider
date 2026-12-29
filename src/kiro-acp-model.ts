@@ -627,13 +627,13 @@ function debugLogIntercept(
 }
 
 /**
- * Log a swallowed `setEffort` failure to `$KIRO_ACP_DEBUG_FILE` so it stays
+ * Log a swallowed effort failure to `$KIRO_ACP_DEBUG_FILE` so it stays
  * diagnosable. Best-effort, inert unless the env var is set; never throws.
  */
 function debugLogEffortFailure(
   modelId: string,
   sessionId: string,
-  requested: KiroEffort,
+  requested: KiroEffort | undefined,
   err: unknown,
 ): void {
   const file = process.env.KIRO_ACP_DEBUG_FILE
@@ -1852,19 +1852,31 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
   }
 
   // Propagate v3 safety failures so invalidated sessions cannot prompt despite optional effort.
-  private async ensureEffort(session: ACPSession, requested: KiroEffort | undefined): Promise<void> {
-    if (!requested) return
-
-    try {
-      const result = await this.client.setEffort(session.sessionId, requested)
-      const { config } = engineFor(this.client)
-      if (config && !result.success && config.supportsEffort(session) !== false)
-        debugLogEffortFailure(this.modelId, session.sessionId, requested, new Error(result.message))
-    } catch (err) {
+  private async ensureEffort(
+    session: ACPSession,
+    requested: KiroEffort | undefined,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const { sessionId } = session
+    const failed = (err: unknown) => {
       if (engineFor(this.client).scopedTools && err instanceof KiroModeError) throw err
-      // Swallow any setEffort error; log it env-gated for diagnosis.
-      debugLogEffortFailure(this.modelId, session.sessionId, requested, err)
+      // Swallow any effort error; log it env-gated for diagnosis.
+      debugLogEffortFailure(this.modelId, sessionId, requested, err)
     }
+    if (requested) {
+      try {
+        const result = await (this.client.setRequestEffort?.(sessionId, requested) ??
+          this.client.setEffort(sessionId, requested))
+        if (result.success) return
+        const { config } = engineFor(this.client)
+        if (config && config.supportsEffort(session) !== false) failed(new Error(result.message))
+      } catch (err) {
+        failed(err)
+        // Without an answer Kiro may have applied it.
+        if (!isKiroReply(err)) return
+      }
+    }
+    await this.client.takeBackEffort?.(sessionId, session.models.currentModelId, signal).catch(failed)
   }
 
   // -------------------------------------------------------------------------
@@ -4475,7 +4487,7 @@ export class KiroACPLanguageModel implements LanguageModelV3 {
         void this.pendingTurns.get(previous)?.promptPromise.then(retry, retry)
       }
       await this.ensureModel(acquired.session, model.modelId)
-      await this.ensureEffort(acquired.session, model.resolveRequestedEffort(options))
+      await this.ensureEffort(acquired.session, model.resolveRequestedEffort(options), options.abortSignal)
       this.assertHistoryCurrent(acquired.session.sessionId)
       const lane = this.sessionToolsFiles.get(acquired.session.sessionId)
       if (engineFor(this.client).scopedTools && lane?.generation)

@@ -44,7 +44,7 @@ import { removeTrackedToolsFile, toolsFilesFor, writeTrackedToolsFile } from "./
 import { observeEnvironment } from "./client-environment"
 import { InstructionDeliveryLedger, type InstructionDeliveryToken } from "./delivery-ledger"
 import { KiroACPError, KiroACPConnectionError } from "./acp-errors"
-import type { PdfTurn, SessionMedia } from "./pdf-documents"
+import { isKiroReply, type PdfTurn, type SessionMedia } from "./pdf-documents"
 import { bindEngine, engineFor, selectEngine, v2Engine, KiroModeError, KiroV3CompatibilityError } from "./kiro-engine"
 import {
   checkEngineCompatibility,
@@ -527,6 +527,8 @@ export class ACPClient {
   private readonly clearingSessions = new Set<string>()
   private readonly compactingSessions = new Set<string>()
   private readonly queuedClears = new Set<string>()
+  // Sessions whose effort comes from the SDK, not the host; they outlive the process, as the sessions do.
+  private readonly requestEfforts = new Set<string>()
 
   private mcpEntriesForToolsFile(toolsFilePath: string): AcpStdioMcpServer[] {
     if (!this.options.agent) return []
@@ -1743,6 +1745,8 @@ export class ACPClient {
     this.sessionMcpEntries.delete(sessionId)
     this.sessionBridgePaths.delete(sessionId)
     this.sessionTools.delete(sessionId)
+    // A forgotten v2 session can still be loaded again.
+    if (engineFor(this).scopedTools) this.requestEfforts.delete(sessionId)
     this.availableTools = [...this.sessionTools.values()].flat()
   }
 
@@ -2008,12 +2012,79 @@ export class ACPClient {
         : { success: false, message: "Effort options did not become available within 2000ms" }
       if (!effort.options?.some(option => option.value === level))
         return { success: false, message: `Unknown effort level: ${JSON.stringify(level)}` }
-      if (effort.currentValue !== level) await this.setConfigOption(sessionId, "effortLevel", level)
-      return config.effortOptions(session)?.baselineEffort === level
-        ? { success: true, message: "" }
-        : { success: false, message: `Effort selection was not confirmed: ${JSON.stringify(level)}` }
+      if (effort.currentValue !== level) await this.sendEffortOption(sessionId, level)
+      if (config.effortOptions(session)?.baselineEffort !== level)
+        return { success: false, message: `Effort selection was not confirmed: ${JSON.stringify(level)}` }
+      this.requestEfforts.delete(sessionId)
+      return { success: true, message: "" }
     }
     return this.executeCommand(sessionId, "effort", { value: level })
+  }
+
+  private async sendEffortOption(sessionId: string, level: KiroEffort): Promise<void> {
+    try { await this.setConfigOption(sessionId, "effortLevel", level) } catch (error) {
+      // Without an answer the level is unknown, so the next choice must not be skipped as already set.
+      const option = this.v3Sessions.get(sessionId)?.session?.configOptions?.find(option => option.id === "effortLevel")
+      if (option && !isKiroReply(error)) option.currentValue = ""
+      throw error
+    }
+  }
+
+  /** Set the effort of a request and remember that it is not the host's.
+   * @internal */
+  async setRequestEffort(sessionId: string, level: KiroEffort): Promise<CommandResult> {
+    const remember = () => {
+      this.requestEfforts.add(sessionId)
+      if (this.requestEfforts.size > 1024) this.requestEfforts.delete(this.requestEfforts.values().next().value!)
+    }
+    try {
+      const result = await this.setEffort(sessionId, level)
+      if (result.success) remember()
+      return result
+    } catch (error) {
+      // Without an answer Kiro may have applied it.
+      if (!isKiroReply(error) && !(error instanceof KiroModeError)) remember()
+      throw error
+    }
+  }
+
+  /** Take back the effort of an earlier request: v3 sets the model's listed default, v2 selects the model again.
+   * @internal */
+  async takeBackEffort(sessionId: string, modelId: string, signal?: AbortSignal): Promise<void> {
+    if (!this.requestEfforts.has(sessionId) || signal?.aborted) return
+    const config = engineFor(this).config
+    if (!config) {
+      // Not setModel: the model stays the same, and so does its context window.
+      const { success, message } = await this.sendBriefly(
+        () => this.executeCommand(sessionId, "model", { value: modelId }), signal)
+      if (!success) throw new KiroACPError(message, -1)
+      return
+    }
+    const session = this.v3Sessions.get(sessionId)?.session, current = session && config.effortOptions(session)
+    const level = session && config.listModels(session).find(model => model.modelId === modelId)?.baselineEffort
+    if (!level) return
+    if (!current) throw new KiroACPError("Effort options are not available yet", -1)
+    // The session stays marked, since v3 also keeps this default when the model changes.
+    if (current.baselineEffort === level) return
+    await this.sendBriefly(() => this.sendEffortOption(sessionId, level), signal)
+    if (config.effortOptions(session)?.baselineEffort !== level)
+      throw new KiroACPError(`Effort selection was not confirmed: ${JSON.stringify(level)}`, -1)
+  }
+
+  // Give a request up after ten seconds or a cancel; its late reply is then ignored.
+  private async sendBriefly<T>(send: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const id = this.nextId, work = send(), request = this.pending.get(id)
+    const giveUp = () => {
+      if (!request || !this.pending.delete(id)) return
+      clearTimeout(request.timer ?? undefined)
+      request.reject(new KiroACPError(`Request was given up: ${request.method}`, -1))
+    }
+    const timer = setTimeout(giveUp, 10_000)
+    signal?.addEventListener("abort", giveUp, { once: true })
+    try { return await work } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", giveUp)
+    }
   }
 
   async requestEffortOptions(
@@ -2145,6 +2216,9 @@ export class ACPClient {
       cancelLostTurns(this, sessionId)
       consumeLostPrompt(this, sessionId)
     }
+    // Kiro v2 drops the effort when a model is selected; without a value both commands only ask.
+    if (commandResult.success && args.value && (command === "effort" || command === "model" && !engineFor(this).config))
+      this.requestEfforts.delete(sessionId)
     return commandResult
   }
 

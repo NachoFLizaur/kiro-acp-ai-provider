@@ -329,8 +329,17 @@ if (runtimeModel && effort) {
 The same option works on `generateText`. You can explicitly configure a discovered
 value at the provider level, in the per-model `efforts` map, or in a model override;
 a nonempty per-request value wins. If neither the request nor configuration supplies
-a nonempty effort, the SDK sends no effort command. Rejected values and effort-command
-failures remain optional. Session-safety failures instead stop use of that session.
+a nonempty effort, the SDK only takes back a level that an earlier request chose.
+Rejected values and effort-command failures remain optional. Session-safety failures
+instead stop use of that session.
+
+To take a level back, v3 returns to the default that Kiro lists for the model, and v2
+selects the model again. The level stays if v3 lists no default or has not sent the
+model's effort options yet, or if Kiro refuses or does not answer; later requests try
+again. A level that you set with `client.setEffort()` stays until a request chooses its
+own level or, on v2, until the model changes. A new session starts at Kiro's own level.
+After your app restarts, the SDK cannot tell who set a level, so it stays until a request
+chooses one.
 
 ## Tools
 
